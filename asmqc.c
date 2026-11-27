@@ -224,6 +224,8 @@ static inline int64_t qa_gapcost(int64_t l)
 	return l <= 0? 0 : c1 < c2? c1 : c2;
 }
 
+static void qa_replace_r(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why);
+static void qa_stat_add(qa_stat_t *d, const qa_stat_t *x);
 static int qa_ksw(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int check_rep)
 {
 #define QA_KSW_B (QA_KSW_MIS - QA_KSW_A)
@@ -470,7 +472,7 @@ static int qa_diag(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, q
 static void qa_replace_or_rescue(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
 {
 	if (qa_rescue_on && lr >= 200 && la >= 200 && qa_diag(R, lr, A, la, b, st, r0)) return;
-	qa_replace(st, lr, A, la, b, r0, why);
+	qa_replace_r(R, lr, A, la, b, st, r0, why);
 }
 
 static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, int depth, qa_buf_t *b, qa_stat_t *st, int64_t r0)
@@ -496,7 +498,7 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 			else sr[ns] = (int64_t)(b->ka[i] & 0x3fffffff), sa[ns] = (int64_t)(b->kb[j] & 0x3fffffff), ++ns, ++i, ++j;
 		}
 	}
-	if (ns == 0) { free(sr); free(sa); if (!qa_diag(R, lr, A, la, b, st, r0) && qa_ksw(R, lr, A, la, b, st, r0, 1) != 1) qa_replace(st, lr, A, la, b, r0, 1); return; }
+	if (ns == 0) { free(sr); free(sa); if (!qa_diag(R, lr, A, la, b, st, r0) && qa_ksw(R, lr, A, la, b, st, r0, 1) != 1) qa_replace_r(R, lr, A, la, b, st, r0, 1); return; }
 	if (!chained) { // order by reference position, then longest increasing subsequence on assembly position
 		uint64_t *o = (uint64_t*)malloc(ns * sizeof(uint64_t));
 		int64_t *tr = (int64_t*)malloc(ns * sizeof(int64_t)), *ta = (int64_t*)malloc(ns * sizeof(int64_t));
@@ -549,6 +551,127 @@ static void qa_stat_add(qa_stat_t *d, const qa_stat_t *x)
 	}
 }
 
+
+/* ---- experimental: re-align replacements (env QA_REALN=1; off by default) ----
+ * A replacement (R deleted, A inserted) is re-aligned end to end with AnchorWave's scoring in a wider band
+ * (|lr-la| + max(QA_REALN_B, QA_REALN_BF * max(lr,la))). The alignment replaces the DEL+INS when
+ *   min(lr,la) >= QA_REALN_RATIO * max(lr,la), max(lr,la) <= QA_REALN_MAX, identity >= QA_REALN_MINID, and
+ *   either its AnchorWave penalty is <= the replacement's (QA_REALN_FORCE=0) or always (QA_REALN_FORCE=1).
+ * QA_REALN_DRY=1 computes and logs only. QA_REALN_LOG=FILE logs every attempt. Segments longer than
+ * QA_REALN_WIN (> 0) are cut into windows of that many bp, proportionally on both sides (AnchorWave -w style). */
+typedef struct { int on, dry, force, win; double ratio, minid, bf; int64_t maxlen, b0, cells; FILE *log; } qa_realn_opt_t;
+static qa_realn_opt_t qa_ro;
+static pthread_mutex_t qa_ro_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t qa_ro_n[4]; // attempts, accepted, accepted ref bp, attempted ref bp
+static const qa_realn_opt_t *qa_realn_opt(void)
+{
+	static volatile int init = 0;
+	if (!init) {
+		char *e;
+		pthread_mutex_lock(&qa_ro_lock);
+		if (!init) {
+			qa_ro.on = (e = getenv("QA_REALN"))? atoi(e) : 0;
+			qa_ro.dry = (e = getenv("QA_REALN_DRY"))? atoi(e) : 0;
+			qa_ro.force = (e = getenv("QA_REALN_FORCE"))? atoi(e) : 0;
+			qa_ro.win = (e = getenv("QA_REALN_WIN"))? atoi(e) : 0;
+			qa_ro.ratio = (e = getenv("QA_REALN_RATIO"))? atof(e) : 0.5;
+			qa_ro.minid = (e = getenv("QA_REALN_MINID"))? atof(e) : 0.0;
+			qa_ro.bf = (e = getenv("QA_REALN_BF"))? atof(e) : 0.1;
+			qa_ro.maxlen = (e = getenv("QA_REALN_MAX"))? atol(e) : 100000;
+			qa_ro.b0 = (e = getenv("QA_REALN_B"))? atol(e) : 500;
+			qa_ro.cells = (e = getenv("QA_REALN_CELLS"))? atol(e) : 2000000000LL;
+			if ((e = getenv("QA_REALN_LOG")) != 0) {
+				qa_ro.log = fopen(e, "w");
+				if (qa_ro.log) fprintf(qa_ro.log, "#r0\tlr\tla\tband\tpen_aln\tpen_rep\tidentity\tn_snp\tn_gap\tgap_bp\taccepted\twhy\n");
+			}
+			init = 1;
+		}
+		pthread_mutex_unlock(&qa_ro_lock);
+	}
+	return &qa_ro;
+}
+
+// one global alignment in a wider band; commits (SNPs / indels / aligned bp + gVCF states) only if accepted
+static int qa_ksw_try(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, const qa_realn_opt_t *o, int why)
+{
+	static const int8_t mat[25] = { QA_KSW_A,-QA_KSW_B,-QA_KSW_B,-QA_KSW_B,-1, -QA_KSW_B,QA_KSW_A,-QA_KSW_B,-QA_KSW_B,-1,
+		-QA_KSW_B,-QA_KSW_B,QA_KSW_A,-QA_KSW_B,-1, -QA_KSW_B,-QA_KSW_B,-QA_KSW_B,QA_KSW_A,-1, -1,-1,-1,-1,-1 };
+	int64_t mx = lr > la? lr : la, bw = (int64_t)(o->bf * mx), w = (lr > la? lr - la : la - lr) + (o->b0 > bw? o->b0 : bw);
+	int64_t i, j, k, n_snp = 0, n_m = 0, n_eq = 0, n_gap = 0, gap_bp = 0, pen, prep = qa_gapcost(lr) + qa_gapcost(la);
+	uint8_t *t, *qs;
+	ksw_extz_t ez;
+	int acc;
+	if (lr <= 0 || la <= 0 || lr > INT32_MAX / 4 || la > INT32_MAX / 4 || (lr + la) * (2 * w + 1) > o->cells) return 0;
+	t = (uint8_t*)malloc(lr + la + 2), qs = t + lr + 1;
+	for (i = 0; i < lr; ++i) t[i] = qa_acgt(R[i])? R[i] - 1 : 4;
+	for (i = 0; i < la; ++i) qs[i] = qa_acgt(A[i])? A[i] - 1 : 4;
+	memset(&ez, 0, sizeof(ez));
+	ksw_extd2_sse(0, (int)la, qs, (int)lr, t, 5, mat, QA_KSW_GO1, QA_KSW_GE1 - QA_KSW_A / 2, QA_KSW_GO2, QA_KSW_GE2 - QA_KSW_A / 2, (int)w, -1, 0, 0, &ez);
+	if (ez.score <= KSW_NEG_INF / 2 || ez.n_cigar == 0) { kfree(0, ez.cigar); free(t); return 0; }
+	pen = (QA_KSW_A / 2) * (lr + la) - ez.score;
+	for (k = 0, i = j = 0; k < ez.n_cigar; ++k) {
+		int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
+		if (op == 0) { for (z = 0; z < len; ++z, ++i, ++j) { ++n_m; if (t[i] == qs[j] && t[i] < 4) ++n_eq; else if (t[i] < 4 && qs[j] < 4) ++n_snp; } }
+		else if (op == 1) j += len, ++n_gap, gap_bp += len;
+		else if (op == 2) i += len, ++n_gap, gap_bp += len;
+	}
+	acc = (o->force || pen <= prep) && (n_m > 0 && (double)n_eq / n_m >= o->minid) && !o->dry;
+	if (o->log) {
+		pthread_mutex_lock(&qa_ro_lock);
+		fprintf(o->log, "%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%.4f\t%ld\t%ld\t%ld\t%d\t%d\n", (long)r0, (long)lr, (long)la, (long)w, (long)pen, (long)prep,
+				n_m? (double)n_eq / n_m : 0.0, (long)n_snp, (long)n_gap, (long)gap_bp, acc, why);
+		pthread_mutex_unlock(&qa_ro_lock);
+	}
+	if (acc) { // commit, exactly as qa_ksw does
+		int64_t *sp = (int64_t*)malloc((lr < la? lr : la) * sizeof(int64_t) + 8), ns = 0;
+		for (k = 0, i = j = 0; k < ez.n_cigar; ++k) {
+			int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
+			if (op == 0) {
+				for (z = 0; z < len; ++z, ++i, ++j) {
+					if (b->gst) qa_gset1(b, r0 + i, R[i], A[j]);
+					if (t[i] != qs[j] && t[i] < 4 && qs[j] < 4) {
+						sp[ns++] = r0 + i;
+						if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0 + i, 1, 1, R[i], A[j], QA_VSNP);
+					}
+				}
+				st->aln += len;
+			} else if (op == 1) { qa_event(st, len, 0, b, r0 + i, A + j); j += len; }
+			else if (op == 2) { qa_event(st, len, 1, b, r0 + i, 0); i += len; }
+		}
+		st->snp += ns, st->pen += 4 * ns;
+		qa_snp_classes(sp, ns, st);
+		free(sp);
+	}
+	kfree(0, ez.cigar); free(t);
+	return acc? 1 : (pen <= prep || o->force)? -2 : -1; // -1: computed, the replacement scores better; -2: rejected by the identity floor
+}
+
+static void qa_replace_r(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
+{
+	const qa_realn_opt_t *o = qa_realn_opt();
+	if (o->on && lr > 0 && la > 0) {
+		int64_t mx = lr > la? lr : la, mn = lr < la? lr : la;
+		__sync_fetch_and_add(&qa_ro_n[0], 1); __sync_fetch_and_add(&qa_ro_n[3], lr);
+		if (mn >= o->ratio * mx) {
+			if (o->win > 0 && mx > o->win) { // AnchorWave-style windows: proportional cuts on both sides
+				int64_t nw = (mx + o->win - 1) / o->win, x, n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
+				int ok = 1;
+				qa_stat_t t; memset(&t, 0, sizeof(t));
+				for (x = 0; x < nw && ok; ++x) {
+					int64_t r_a = lr * x / nw, r_b = lr * (x + 1) / nw, a_a = la * x / nw, a_b = la * (x + 1) / nw;
+					ok = qa_ksw_try(R + r_a, r_b - r_a, A + a_a, a_b - a_a, b, &t, r0 + r_a, o, why) == 1;
+				}
+				if (ok) { qa_stat_add(st, &t); free(t.hist); __sync_fetch_and_add(&qa_ro_n[1], 1); __sync_fetch_and_add(&qa_ro_n[2], lr); return; }
+				b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; free(t.hist); // base states are overwritten by the replacement
+			} else if (mx <= o->maxlen && qa_ksw_try(R, lr, A, la, b, st, r0, o, why) == 1) {
+				__sync_fetch_and_add(&qa_ro_n[1], 1); __sync_fetch_and_add(&qa_ro_n[2], lr);
+				return;
+			}
+		}
+	}
+	qa_replace(st, lr, A, la, b, r0, why);
+}
+
 /* Seed-split-and-recurse is a sequence of locally optimal choices; a chance seed between unrelated
  * sequences can make the sum worse than replacing the whole segment. Keep whichever has the lower
  * AnchorWave penalty (variant records of the discarded option are rolled back). */
@@ -558,9 +681,11 @@ static void qa_seeded_or_replace(const uint8_t *R, int64_t lr, const uint8_t *A,
 	int64_t n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
 	memset(&t, 0, sizeof(t));
 	qa_seeded(R, lr, A, la, depth, b, &t, r0);
+	{ static int nosr = -1; if (nosr < 0) { char *e = getenv("QA_NOSPLITREP"); nosr = e? atoi(e) : 0; }
+	  if (nosr) t.pen = 0; } // experimental (QA_NOSPLITREP=1): keep the seed-split result even when a replacement scores better
 	if (t.pen > qa_gapcost(lr) + qa_gapcost(la)) {
 		b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; // base states are overwritten by the replacement
-		qa_replace(st, lr, A, la, b, r0, 1);
+		qa_replace_r(R, lr, A, la, b, st, r0, 1);
 	} else qa_stat_add(st, &t);
 	free(t.hist);
 }
@@ -673,6 +798,19 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 		if (d > 0) qa_event(st, d, 0, b, ur + k, 0); else if (d < 0) qa_event(st, -d, 1, b, ur + k, 0);
 		b->gst_off--;
 		return;
+	}
+	{ // experimental (QA_GAPGLOBAL=MAXLEN): the whole inter-anchor gap as one global alignment with AnchorWave's
+	  // scoring (band |lr-la| + max(QA_REALN_B, QA_REALN_BF*max)), replacement when that scores better
+		static int64_t gmax = -1;
+		if (gmax < 0) { char *e = getenv("QA_GAPGLOBAL"); gmax = e? atol(e) : 0; }
+		if (gmax > 0 && lr > 0 && la > 0 && lr <= gmax && la <= gmax) {
+			qa_realn_opt_t o = *qa_realn_opt();
+			o.dry = 0, o.force = 0;
+			int r = qa_ksw_try(R, lr, A, la, b, st, ur + k, &o, 9);
+			if (r == 1) return;
+			if (r == -1) { qa_replace(st, lr, A, la, b, ur + k, 9); return; } // the replacement beats the in-band optimum
+			// 0 (too large) or -2 (below the identity floor): the usual breakpoint / seed path
+		}
 	}
 	qa_align(R, lr, A, la, 0, b, st, ur + k);
 }
@@ -1261,6 +1399,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 	// the main chain's gap only deletes what is left unclaimed.
 	if (q->seq && is_syn && n_ch > 0 && qc_soft_on())
 		for (i = 0; i < n_ch; ++i) qc_soften_chain(q, &ch[i], pts, rsid, csid, k, qb);
+	if (q->seq && is_syn && n_ch > 0 && getenv("QA_ONLY") && strcmp(qc_suffix(q->sid->name[rsid]), getenv("QA_ONLY")) != 0) n_ch = 0, is_syn = 0; // experiments: one chromosome
 	if (q->seq && is_syn && n_ch > 0) {
 		int64_t nb = q->sid->len[rsid] + 2, z;
 		if (qc_gvcf_dir) {
