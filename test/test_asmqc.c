@@ -305,7 +305,7 @@ static void test_names_and_intervals(void)
 	CHECK(qc_union(&x, 1u << QC_SYN_FWD, buf) == 20, "qc_union: overlapping spans counted once");
 	CHECK(qc_union(&x, 1u << QC_SYN_FWD | 1u << QC_SYN_INV, buf) == 30, "qc_union: class mask");
 	y.n_pts = 7; y.ins_max = 50; y.del_max = 3; y.b.snp = 4; y.b.pen = 16; y.b.del_max = 9;
-	qa_event(&y.b, 9, 1, 0, 0);
+	qa_event(&y.b, 9, 1, 0, 0, 0);
 	qc_add_ivl(&y, 100, 200, QC_OTHER);
 	x.ins_max = 10; x.b.snp = 1;
 	qc_acc_merge(&x, &y);

@@ -84,6 +84,24 @@ sed 's/^>CAND_chr/>CAND_ctg/' "$TMP/CAND.fa" > "$TMP/CTG.fa"
 check "$( grep -q "CTG: 0 bp in same-chromosome chains" "$TMP/ctg.log" && ! grep -q "same-chromosome chains" "$TMP/fa.log" && echo 1 || echo 0 )" \
 	"asmqc-fa: warns when an assembly has no same-chromosome chains but many elsewhere (and not otherwise)"
 
+# ---- FASTA mode, --gvcf ----
+mkdir -p "$TMP/gvcf"
+"$RB" asmqc-fa -t 2 --gvcf "$TMP/gvcf" "$TMP/REF.fa" "$TMP/CAND.fa" > "$TMP/fa2.tsv" 2> "$TMP/gvcf.log" \
+	|| { echo "FAIL: asmqc-fa --gvcf exited non-zero"; cat "$TMP/gvcf.log" >&2; exit 1; }
+check "$(cmp -s "$TMP/fa.tsv" "$TMP/fa2.tsv" && echo 1 || echo 0)" "asmqc-fa --gvcf: QC table unchanged by --gvcf"
+eval "$($PY check_asmqc_gvcf.py "$TMP")"
+check "$GVCF_SAMPLE" "gvcf: sample column named after the assembly taxon"
+check "$GVCF_SORTED" "gvcf: records sorted and non-overlapping"
+check "$GVCF_REFEQ" "gvcf: every REF matches the reference"
+check "$GVCF_CONTIG" "gvcf: chr1 covered without holes from the first anchor to the inversion"
+check "$GVCF_REBUILD" "gvcf: REF + records rebuild CAND chr1 exactly (SNPs, 3 bp indels, replacement, 5 kb ins, 20 kb del)"
+check "$GVCF_INV" "gvcf: the inverted 100 kb is covered and flagged INV"
+check "$GVCF_TRANSLOC_MISSING" "gvcf: the translocated 100 kb of chr2 is left uncovered (missing)"
+check "$GVCF_LTR_DEL" "gvcf: the deleted part of the chr3 LTR element is a deletion record"
+if command -v bcftools >/dev/null 2>&1; then
+	check "$(bcftools view -H "$TMP/gvcf/CAND.g.vcf" 2>/dev/null | wc -l | awk '{print ($1 > 1000)}')" "gvcf: bcftools parses it"
+fi
+
 # ---- lift mode: build a two-genome index, lift, asmqc ----
 sed 's/^>/>REF_/' "$TMP/REF.fa" > "$TMP/REFp.fa"
 cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"

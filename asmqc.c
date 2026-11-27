@@ -42,6 +42,7 @@
 #include "rb3priv.h"
 #include "io.h"
 #include "lift.h"
+#include <unistd.h>
 #include "ketopt.h"
 #include "kthread.h"
 #define HAVE_KALLOC
@@ -50,6 +51,7 @@
 
 static FILE *qc_chain_fp = 0; // --chains output (NULL = off)
 static FILE *qc_var_fp = 0;   // --variants output (NULL = off)
+static char *qc_gvcf_dir = 0; // --gvcf output directory (NULL = off)
 static pthread_mutex_t qc_chain_lock = PTHREAD_MUTEX_INITIALIZER;
 static const char *qc_cls_name[] = { "syn", "syn_inv", "other_chr", "scaffold" };
 
@@ -93,11 +95,50 @@ typedef struct {
 	int dump;                               // --variants: collect SNP / replacement records
 	struct qa_var_s *v;                     // variant records
 	int64_t n_v, m_v;
+	// --gvcf: per-reference-base state (NULL = off), indexed by absolute reference position
+	uint8_t *gst; int64_t gst_len;
+	uint8_t gst_flag;                        // QA_G_MINUS / QA_G_NONDOM of the chain being aligned
+	int gst_off;                             // > 0: do not record (ambiguous overlapping-anchor gaps)
+	struct qa_gins_s *gi; int64_t n_gi, m_gi; // insertions: assembly bases before a reference position
+	uint8_t *gpool; int64_t n_gp, m_gp;      // their sequences (nt6)
 } qa_buf_t;
 #define QA_VSNP 0
 #define QA_VREP 1
 #define QA_VINS 2
 #define QA_VDEL 3
+
+/* --gvcf base states (low 3 bits) and chain flags */
+#define QA_G_NONE  0   // not aligned: no call
+#define QA_G_MATCH 1   // aligned, equal to the reference
+#define QA_G_SNP   2   // 2..5: aligned, assembly base A/C/G/T (nt6 code + 1)
+#define QA_G_DEL   6   // reference base absent from the assembly (deleted / replaced)
+#define QA_G_UNK   7   // aligned to or containing N: no call
+#define QA_G_MINUS  0x40 // aligned on the assembly's reverse strand
+#define QA_G_NONDOM 0x80 // from a chain against the chromosome's dominant orientation (an inversion)
+typedef struct qa_gins_s { int64_t pos, off, len; } qa_gins_t; // inserted before reference pos
+
+static inline void qa_gset(qa_buf_t *b, int64_t pos, int64_t len, uint8_t v)
+{
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0) return;
+	if (pos < 0) len += pos, pos = 0;
+	if (pos + len > b->gst_len) len = b->gst_len - pos;
+	if (len > 0) memset(b->gst + pos, v | b->gst_flag, len);
+}
+
+static inline void qa_gset1(qa_buf_t *b, int64_t pos, uint8_t r, uint8_t a) // one aligned column
+{
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || pos < 0 || pos >= b->gst_len) return;
+	b->gst[pos] = (r >= 1 && r <= 4 && a >= 1 && a <= 4? (r == a? QA_G_MATCH : QA_G_SNP + a - 1) : QA_G_UNK) | b->gst_flag;
+}
+
+static void qa_gins(qa_buf_t *b, int64_t pos, const uint8_t *a, int64_t len)
+{
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0 || a == 0) return;
+	if (b->n_gi == b->m_gi) b->m_gi = b->m_gi? b->m_gi * 2 : 1024, b->gi = (qa_gins_t*)realloc(b->gi, b->m_gi * sizeof(qa_gins_t));
+	if (b->n_gp + len > b->m_gp) { b->m_gp = (b->n_gp + len) * 2; b->gpool = (uint8_t*)realloc(b->gpool, b->m_gp); }
+	b->gi[b->n_gi].pos = pos, b->gi[b->n_gi].off = b->n_gp, b->gi[b->n_gi].len = len, b->n_gi++;
+	memcpy(b->gpool + b->n_gp, a, len); b->n_gp += len;
+}
 
 static inline void qa_var_push(qa_var_t **v, int64_t *n, int64_t *m, int64_t pos, int64_t rlen, int64_t alen, uint8_t r, uint8_t a, uint8_t type)
 {
@@ -116,11 +157,14 @@ typedef struct {
 static void qa_buf_free(qa_buf_t *b)
 {
 	free(b->rc); free(b->ka); free(b->kb); free(b->v);
+	free(b->gi); free(b->gpool); // gst is owned by the caller
 	memset(b, 0, sizeof(*b));
 }
 
-static inline void qa_event(qa_stat_t *st, int64_t len, int is_del, qa_buf_t *b, int64_t pos) // pos: reference position (0-based)
+// pos: reference position (0-based); aseq: the inserted assembly bases (insertions, for --gvcf; may be NULL)
+static inline void qa_event(qa_stat_t *st, int64_t len, int is_del, qa_buf_t *b, int64_t pos, const uint8_t *aseq)
 {
+	if (len > 0 && b) { if (is_del) qa_gset(b, pos, len, QA_G_DEL); else qa_gins(b, pos, aseq, len); }
 	if (len > 0 && b && b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, pos, is_del? len : 0, is_del? 0 : len, 0, 0, is_del? QA_VDEL : QA_VINS);
 	int64_t bin = len < QA_HIST? len : QA_HIST - 1;
 	if (len <= 0) return;
@@ -131,11 +175,13 @@ static inline void qa_event(qa_stat_t *st, int64_t len, int is_del, qa_buf_t *b,
 	else { st->ins_n++, st->ins_bp += len; if (len > st->ins_max) st->ins_max = len; }
 }
 
-static void qa_replace(qa_stat_t *st, int64_t lr, int64_t la, qa_buf_t *b, int64_t r0, int why)
+static void qa_replace(qa_stat_t *st, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int64_t r0, int why)
 {
 	if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0, lr, la, (uint8_t)why, 0, QA_VREP);
-	if (lr > 0) qa_event(st, lr, 1, 0, r0); // the REP record already describes it
-	if (la > 0) qa_event(st, la, 0, 0, r0);
+	qa_gset(b, r0, lr, QA_G_DEL);
+	qa_gins(b, r0, A, la);
+	if (lr > 0) qa_event(st, lr, 1, 0, r0, 0); // the REP record already describes it
+	if (la > 0) qa_event(st, la, 0, 0, r0, 0);
 	if (lr > 0 && la > 0) st->rep_n++;
 }
 
@@ -205,14 +251,15 @@ static int qa_ksw(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa
 		int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
 		if (op == 0) { // M: target i, query j
 			for (z = 0; z < len; ++z, ++i, ++j) {
+				if (b->gst) qa_gset1(b, r0 + i, R[i], A[j]);
 				if (t[i] != qs[j] && t[i] < 4 && qs[j] < 4) {
 					sp[n_snp++] = r0 + i;
 					if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0 + i, 1, 1, R[i], A[j], QA_VSNP);
 				}
 			}
 			st->aln += len;
-		} else if (op == 1) { qa_event(st, len, 0, b, r0 + i); j += len; } // I: assembly has extra bases
-		else if (op == 2) { qa_event(st, len, 1, b, r0 + i); i += len; }   // D: reference bases missing
+		} else if (op == 1) { qa_event(st, len, 0, b, r0 + i, A + j); j += len; } // I: assembly has extra bases
+		else if (op == 2) { qa_event(st, len, 1, b, r0 + i, 0); i += len; }      // D: reference bases missing
 	}
 	st->snp += n_snp, st->pen += 4 * n_snp;
 	qa_snp_classes(sp, n_snp, st);
@@ -411,8 +458,8 @@ static int qa_diag(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, q
 	r = ref_long? qa_ksw(R + ws, we - ws, A, la, b, st, r0 + ws, 1)
 	             : qa_ksw(R, lr, A + ws, we - ws, b, st, r0, 1);
 	if (r != 1) return 0;
-	if (ref_long) { if (ws > 0) qa_event(st, ws, 1, b, r0); if (ll - we > 0) qa_event(st, ll - we, 1, b, r0 + we); }
-	else { if (ws > 0) qa_event(st, ws, 0, b, r0); if (ll - we > 0) qa_event(st, ll - we, 0, b, r0 + lr); }
+	if (ref_long) { if (ws > 0) qa_event(st, ws, 1, b, r0, 0); if (ll - we > 0) qa_event(st, ll - we, 1, b, r0 + we, 0); }
+	else { if (ws > 0) qa_event(st, ws, 0, b, r0, A); if (ll - we > 0) qa_event(st, ll - we, 0, b, r0 + lr, A + we); }
 	return 1;
 }
 
@@ -423,7 +470,7 @@ static int qa_diag(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, q
 static void qa_replace_or_rescue(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
 {
 	if (qa_rescue_on && lr >= 200 && la >= 200 && qa_diag(R, lr, A, la, b, st, r0)) return;
-	qa_replace(st, lr, la, b, r0, why);
+	qa_replace(st, lr, A, la, b, r0, why);
 }
 
 static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, int depth, qa_buf_t *b, qa_stat_t *st, int64_t r0)
@@ -449,7 +496,7 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 			else sr[ns] = (int64_t)(b->ka[i] & 0x3fffffff), sa[ns] = (int64_t)(b->kb[j] & 0x3fffffff), ++ns, ++i, ++j;
 		}
 	}
-	if (ns == 0) { free(sr); free(sa); if (!qa_diag(R, lr, A, la, b, st, r0) && qa_ksw(R, lr, A, la, b, st, r0, 1) != 1) qa_replace(st, lr, la, b, r0, 1); return; }
+	if (ns == 0) { free(sr); free(sa); if (!qa_diag(R, lr, A, la, b, st, r0) && qa_ksw(R, lr, A, la, b, st, r0, 1) != 1) qa_replace(st, lr, A, la, b, r0, 1); return; }
 	if (!chained) { // order by reference position, then longest increasing subsequence on assembly position
 		uint64_t *o = (uint64_t*)malloc(ns * sizeof(uint64_t));
 		int64_t *tr = (int64_t*)malloc(ns * sizeof(int64_t)), *ta = (int64_t*)malloc(ns * sizeof(int64_t));
@@ -477,11 +524,12 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 	for (i = 0; i < nl; ++i) {
 		int64_t r0 = sr[keep[i]], a0 = sa[keep[i]], r1 = r0 + sk, a1 = a0 + sk;
 		if (r0 < pr || a0 < pa) {
-			if (r0 - a0 == pr - pa && r1 > pr) { st->aln += r1 - pr; pr = r1, pa = a1; } // same diagonal: extend
+			if (r0 - a0 == pr - pa && r1 > pr) { st->aln += r1 - pr; qa_gset(b, rb + pr, r1 - pr, QA_G_MATCH); pr = r1, pa = a1; } // same diagonal: extend
 			continue;
 		}
 		qa_align(R + pr, r0 - pr, A + pa, a0 - pa, depth + 1, b, st, rb + pr);
 		st->aln += sk;
+		qa_gset(b, rb + r0, sk, QA_G_MATCH); // shared k-mer: exact match
 		pr = r1, pa = a1;
 	}
 	qa_align(R + pr, lr - pr, A + pa, la - pa, depth + 1, b, st, rb + pr);
@@ -507,12 +555,12 @@ static void qa_stat_add(qa_stat_t *d, const qa_stat_t *x)
 static void qa_seeded_or_replace(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, int depth, qa_buf_t *b, qa_stat_t *st, int64_t r0)
 {
 	qa_stat_t t;
-	int64_t n_v0 = b->n_v;
+	int64_t n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
 	memset(&t, 0, sizeof(t));
 	qa_seeded(R, lr, A, la, depth, b, &t, r0);
 	if (t.pen > qa_gapcost(lr) + qa_gapcost(la)) {
-		b->n_v = n_v0;
-		qa_replace(st, lr, la, b, r0, 1);
+		b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; // base states are overwritten by the replacement
+		qa_replace(st, lr, A, la, b, r0, 1);
 	} else qa_stat_add(st, &t);
 	free(t.hist);
 }
@@ -545,14 +593,15 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 {
 	int64_t i, Lr, La, Rr, Ra;
 	if (lr <= 0 && la <= 0) return;
-	if (lr <= 0) { qa_event(st, la, 0, b, r0); return; }
-	if (la <= 0) { qa_event(st, lr, 1, b, r0); return; }
+	if (lr <= 0) { qa_event(st, la, 0, b, r0, A); return; }
+	if (la <= 0) { qa_event(st, lr, 1, b, r0, 0); return; }
 	if (lr == la) { // gapless fast path
 		int64_t mm = 0, lim = (int64_t)(QA_GAPLESS_MM * lr);
 		for (i = 0; i < lr && mm <= lim; ++i)
 			if (R[i] != A[i] && qa_acgt(R[i]) && qa_acgt(A[i])) ++mm;
 		if (mm <= lim) {
 			st->aln += lr, st->snp += mm, st->pen += 4 * mm;
+			if (b->gst) for (i = 0; i < lr; ++i) qa_gset1(b, r0 + i, R[i], A[i]);
 			if (mm) {
 				int64_t *sp = (int64_t*)malloc(mm * sizeof(int64_t)), n = 0;
 				for (i = 0; i < lr; ++i)
@@ -579,8 +628,8 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 	}
 	if (Lr >= lr || La >= la) { // one side used up: aligned piece, then the rest of the other side is one indel
 		if (qa_ksw(R, Lr, A, La, b, st, r0, 0) != 1) qa_replace_or_rescue(R, Lr, A, La, b, st, r0, 3);
-		if (lr > Lr) qa_event(st, lr - Lr, 1, b, r0 + Lr);
-		if (la > La) qa_event(st, la - La, 0, b, r0 + Lr);
+		if (lr > Lr) qa_event(st, lr - Lr, 1, b, r0 + Lr, 0);
+		if (la > La) qa_event(st, la - La, 0, b, r0 + Lr, A + La);
 		return;
 	}
 	qa_extend(R + Lr, lr - Lr, A + La, la - La, 1, &Rr, &Ra);
@@ -590,8 +639,8 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 		const uint8_t *MR = R + Lr, *MA = A + La;
 		int64_t mr = lr - Lr - Rr, ma = la - La - Ra, m0 = r0 + Lr;
 		if (mr <= 0 || ma <= 0) { // a clean indel (one side empty)
-			if (mr > 0) qa_event(st, mr, 1, b, m0);
-			if (ma > 0) qa_event(st, ma, 0, b, m0);
+			if (mr > 0) qa_event(st, mr, 1, b, m0, 0);
+			if (ma > 0) qa_event(st, ma, 0, b, m0, MA);
 			return;
 		}
 		if (depth >= 3 || (Lr == 0 && Rr == 0 && depth > 0)) { // nothing more to find: best of alignment vs replacement
@@ -620,7 +669,9 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 	}
 	if (lr < 0 || la < 0) { // anchors overlap on one side: net indel only
 		int64_t d = la - lr; // = delta_asm - delta_ref
-		if (d > 0) qa_event(st, d, 0, b, ur + k); else if (d < 0) qa_event(st, -d, 1, b, ur + k);
+		b->gst_off++; // ambiguous placement: counted, but no base states / gVCF records
+		if (d > 0) qa_event(st, d, 0, b, ur + k, 0); else if (d < 0) qa_event(st, -d, 1, b, ur + k, 0);
+		b->gst_off--;
 		return;
 	}
 	qa_align(R, lr, A, la, 0, b, st, ur + k);
@@ -658,7 +709,12 @@ typedef struct {
 	int64_t *ref_nb;        // [r] number of stride bins
 	qc_acc_t *acc;          // [t * n_ref + r]
 	const uint8_t **seq;    // [sid] nt6 sequences; NULL = anchors only (lift mode)
+	char **taxa;            // [t] taxon names
+	int32_t ref_plen;       // length of the reference prefix ("B73_") stripped for gVCF contig names
+	struct qc_gpart_s *gp; int32_t n_gp, m_gp; // --gvcf part files written by the workers
 } qc_ctx_t;
+
+typedef struct qc_gpart_s { int32_t t, rsid, csid; int64_t covered; } qc_gpart_t;
 
 static pthread_mutex_t qc_acc_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -800,6 +856,244 @@ static void qc_soften_chain(const qc_ctx_t *q, qc_chain_t *c, const qc_pt_t *pts
 	memcpy(c->idx, kp, nk * sizeof(int32_t));
 	c->n_idx = nk;
 	free(kp);
+}
+
+
+/* ---- --gvcf: per-assembly gVCF from the base states of the syntenic chains ----
+ *
+ * Conventions follow the AnchorWave -> maf-to-gvcf-converter gVCFs: haploid GT, ref blocks
+ * "<NON_REF>" with END, SNPs "X,<NON_REF>", indels anchored on the preceding reference base with
+ * literal sequence (deletion REF = anchor + deleted bases, ALT = anchor), the anchor base consumed
+ * by the indel record. Indels are left-aligned. A replacement (reference segment deleted, assembly
+ * segment inserted at the same point) is a deletion record followed by an insertion anchored on the
+ * first aligned base after it. Unaligned reference bases (no chain, other-chromosome / scaffold
+ * blocks, N) get no record = missing. */
+static int qa_cmp_gins(const void *a, const void *b)
+{
+	const qa_gins_t *x = (const qa_gins_t*)a, *y = (const qa_gins_t*)b;
+	if (x->pos != y->pos) return x->pos < y->pos? -1 : 1;
+	return x->off < y->off? -1 : x->off > y->off;
+}
+
+static int qa_has_ins(const qa_gins_t *gi, int64_t ni, int64_t lo, int64_t hi) // any insertion pos in [lo,hi]
+{
+	int64_t a0 = 0, a1 = ni;
+	while (a0 < a1) { int64_t m = (a0 + a1) >> 1; if (gi[m].pos < lo) a0 = m + 1; else a1 = m; }
+	return a0 < ni && gi[a0].pos <= hi;
+}
+
+static void qa_put_seq(FILE *fp, const uint8_t *s, int64_t l)
+{
+	static const char nt[] = "NACGTN";
+	char buf[65536];
+	int64_t i, n = 0;
+	for (i = 0; i < l; ++i) {
+		buf[n++] = nt[s[i] < 6? s[i] : 5];
+		if (n == (int64_t)sizeof(buf)) fwrite(buf, 1, n, fp), n = 0;
+	}
+	if (n) fwrite(buf, 1, n, fp);
+}
+
+#define QA_GV(x) (g[x] & 7)
+static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const uint8_t *R, int64_t len, uint8_t *g, qa_buf_t *b, int64_t cnt[8])
+{
+	static const char nt[] = "NACGTN";
+	qa_gins_t *gi = b->gi;
+	int64_t ni = b->n_gi, x, j, ns = 0;
+	uint8_t *tmp = 0; int64_t m_tmp = 0;
+	qsort(gi, ni, sizeof(qa_gins_t), qa_cmp_gins);
+	// 1) left-align deletions: shift a run left while the base before it equals its last base
+	for (x = 0; x < len; ) {
+		int64_t p, e, e0;
+		if (QA_GV(x) != QA_G_DEL) { ++x; continue; }
+		for (e = x; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+		p = x, e0 = e;
+		while (p > 0 && QA_GV(p - 1) == QA_G_MATCH && R[p - 1] == R[e - 1] && qa_acgt(R[p - 1]) && !qa_has_ins(gi, ni, p - 1, e)) {
+			g[p - 1] = QA_G_DEL | (g[p - 1] & 0xc0);
+			g[e - 1] = QA_G_MATCH | (g[e - 1] & 0xc0);
+			--p, --e, ++ns;
+		}
+		x = e0;
+	}
+	// 2) left-align insertions (rotate the inserted sequence)
+	for (j = 0; j < ni; ++j) {
+		uint8_t *S = b->gpool + gi[j].off;
+		int64_t L = gi[j].len, q = gi[j].pos, t = 0, r;
+		while (q - 1 - t >= 1 && QA_GV(q - 1 - t) == QA_G_MATCH && qa_acgt(R[q - 1 - t]) && R[q - 1 - t] == S[(L - 1 - (t % L))]
+			   && QA_GV(q - 2 - t) >= 1 && QA_GV(q - 2 - t) <= 5 && !(j > 0 && gi[j - 1].pos >= q - 1 - t)) ++t;
+		if (t == 0) continue;
+		r = t % L; // the new sequence = last r bases moved to the front
+		if (r) {
+			if (L > m_tmp) m_tmp = L, tmp = (uint8_t*)realloc(tmp, L);
+			memcpy(tmp, S + L - r, r); memcpy(tmp + r, S, L - r); memcpy(S, tmp, L);
+		}
+		gi[j].pos = q - t, ++ns;
+	}
+	// 3) where each insertion goes: after its preceding base when that base is aligned and is not the
+	// anchor of a deletion; an insertion inside or next to a deleted run (a replacement) is carried by
+	// the run's last base instead (REF = that base, ALT = the inserted sequence), which keeps the
+	// record sequence-exact; elsewhere (no aligned base before it) it is dropped
+	for (j = 0; j < ni; ++j) {
+		int64_t q = gi[j].pos, a = q - 1, e;
+		if (a >= 0 && QA_GV(a) >= 1 && QA_GV(a) <= 5 && !(a + 1 < len && QA_GV(a + 1) == QA_G_DEL)) { gi[j].pos = a; continue; }
+		if (q < len && QA_GV(q) == QA_G_DEL) {
+			for (e = q; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+			gi[j].pos = e - 1, cnt[7]++;
+		} else if (a >= 0 && QA_GV(a) == QA_G_DEL) gi[j].pos = a, cnt[7]++;
+		else gi[j].pos = -1, cnt[6]++;
+	}
+	qsort(gi, ni, sizeof(qa_gins_t), qa_cmp_gins);
+	for (j = 0; j < ni && gi[j].pos < 0; ++j) {}
+	// 4) records
+	for (x = 0; x < len; ) {
+		int v = QA_GV(x);
+		uint8_t fl = g[x] & 0xc0;
+		const char *strand = fl & QA_G_MINUS? "-" : "+", *inv = fl & QA_G_NONDOM? ";INV" : "";
+		if (v == QA_G_DEL) { // a deleted run: x - 1 is its anchor (already written) unless it had none
+			int64_t e, carrier;
+			int anchored = x > 0 && QA_GV(x - 1) >= 1 && QA_GV(x - 1) <= 5;
+			for (e = x; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+			while (j < ni && gi[j].pos < e - 1) ++j, cnt[6]++; // (cannot happen: carriers sit on the run's last base)
+			carrier = j < ni && gi[j].pos == e - 1? e - 1 : -1;
+			if (!anchored) cnt[5] += (carrier >= 0? e - 1 : e) - x;
+			if (carrier >= 0) { // replacement: last deleted base carries the inserted sequence
+				fl = g[carrier] & 0xc0, strand = fl & QA_G_MINUS? "-" : "+", inv = fl & QA_G_NONDOM? ";INV" : "";
+				fprintf(fp, "%s\t%ld\t.\t%c\t", chrom, (long)carrier + 1, nt[R[carrier]]);
+				for (; j < ni && gi[j].pos == carrier; ++j) qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len);
+				fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n", asm_lab, strand, inv);
+				cnt[2]++;
+			}
+			x = e;
+			continue;
+		}
+		if (j < ni && gi[j].pos == x) { // insertion after x
+			fprintf(fp, "%s\t%ld\t.\t%c\t%c", chrom, (long)x + 1, nt[R[x]], v == QA_G_MATCH? nt[R[x]] : nt[v - 1]);
+			for (; j < ni && gi[j].pos == x; ++j) qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len);
+			fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n", asm_lab, strand, inv);
+			cnt[2]++; ++x;
+			continue;
+		}
+		if (v >= 1 && v <= 5 && x + 1 < len && QA_GV(x + 1) == QA_G_DEL) { // deletion after x
+			int64_t e, d_end;
+			for (e = x + 1; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+			d_end = j < ni && gi[j].pos == e - 1? e - 1 : e; // the run's last base may carry a replacement
+			if (d_end > x + 1) {
+				fprintf(fp, "%s\t%ld\t.\t", chrom, (long)x + 1);
+				qa_put_seq(fp, R + x, d_end - x);
+				fprintf(fp, "\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						v == QA_G_MATCH? nt[R[x]] : nt[v - 1], asm_lab, strand, inv);
+				cnt[3]++, cnt[4] += d_end - x - 1;
+			} else if (v == QA_G_MATCH) // the run is one carrier base: x itself is a plain reference base
+				fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+						chrom, (long)x + 1, nt[R[x]], asm_lab, strand, inv, (long)x + 1), cnt[0]++;
+			else
+				fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, strand, inv), cnt[1]++;
+			x = d_end; // a carrier base (if any) is written by the deleted-run branch
+			continue;
+		}
+		if (v == QA_G_MATCH) { // reference block
+			int64_t y;
+			for (y = x + 1; y < len && QA_GV(y) == QA_G_MATCH && (g[y] & 0xc0) == fl && !(j < ni && gi[j].pos == y)
+				 && !(y + 1 < len && QA_GV(y + 1) == QA_G_DEL); ++y) {}
+			fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+					chrom, (long)x + 1, nt[R[x]], asm_lab, strand, inv, (long)y);
+			cnt[0] += y - x;
+			x = y;
+			continue;
+		}
+		if (v >= 2 && v <= 5) {
+			fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+					chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, strand, inv);
+			cnt[1]++; ++x;
+			continue;
+		}
+		++x;
+	}
+	free(tmp);
+	(void)ns;
+}
+#undef QA_GV
+
+static void qc_gvcf_part_path(char *buf, size_t sz, const qc_ctx_t *q, int32_t t, int32_t rsid, int32_t csid)
+{
+	snprintf(buf, sz, "%s/.%s.%d.%d.part", qc_gvcf_dir, q->taxa[t], rsid, csid);
+}
+
+static void qc_gvcf_write_part(qc_ctx_t *q, int32_t rsid, int32_t csid, qa_buf_t *qb)
+{
+	char fn[4096];
+	FILE *fp;
+	int32_t t = q->seq_taxon[csid];
+	int64_t cnt[8], covered;
+	const char *alab = q->sid->name[csid], *u = strchr(alab, '_');
+	memset(cnt, 0, sizeof(cnt));
+	qc_gvcf_part_path(fn, sizeof(fn), q, t, rsid, csid);
+	if ((fp = fopen(fn, "w")) == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", fn); exit(1); }
+	setvbuf(fp, 0, _IOFBF, 1 << 22);
+	qc_gvcf_emit(fp, q->sid->name[rsid] + q->ref_plen, u? u + 1 : alab, q->seq[rsid], q->sid->len[rsid], qb->gst, qb, cnt);
+	fclose(fp);
+	covered = cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4];
+	fprintf(stderr, "[M::%s] %s %s: %ld ref-block bp, %ld SNPs, %ld insertions (%ld carried by a deleted base, %ld dropped), "
+			"%ld deletions (%ld bp), %ld deleted bp without an anchor\n", __func__, q->taxa[t], q->sid->name[rsid] + q->ref_plen,
+			(long)cnt[0], (long)cnt[1], (long)cnt[2], (long)cnt[7], (long)cnt[6], (long)cnt[3], (long)cnt[4], (long)cnt[5]);
+	pthread_mutex_lock(&qc_chain_lock);
+	if (q->n_gp == q->m_gp) q->m_gp = q->m_gp? q->m_gp * 2 : 32, q->gp = (qc_gpart_t*)realloc(q->gp, q->m_gp * sizeof(qc_gpart_t));
+	q->gp[q->n_gp].t = t, q->gp[q->n_gp].rsid = rsid, q->gp[q->n_gp].csid = csid, q->gp[q->n_gp].covered = covered, q->n_gp++;
+	pthread_mutex_unlock(&qc_chain_lock);
+}
+
+/* Concatenate the part files of every taxon into <dir>/<taxon>.g.vcf in reference order. When two
+ * assembly sequences produced calls for one reference chromosome, the one covering more bases wins. */
+static int qc_gvcf_finish(qc_ctx_t *q)
+{
+	int32_t t, i, r;
+	char fn[4096], *buf = (char*)malloc(1 << 22);
+	int ret = 0;
+	for (t = 0; t < q->n_taxa; ++t) {
+		FILE *fp;
+		snprintf(fn, sizeof(fn), "%s/%s.g.vcf", qc_gvcf_dir, q->taxa[t]);
+		if ((fp = fopen(fn, "w")) == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", fn); free(buf); return 1; }
+		fprintf(fp, "##fileformat=VCFv4.2\n");
+		fprintf(fp, "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for the ref and alt alleles in the order listed (constant: assembly call)\">\n");
+		fprintf(fp, "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth (constant: assembly call)\">\n");
+		fprintf(fp, "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
+		fprintf(fp, "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods (constant: assembly call)\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_Chr,Number=1,Type=String,Description=\"Assembly chromosome\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_Strand,Number=1,Type=String,Description=\"Assembly strand\">\n");
+		fprintf(fp, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position of the interval\">\n");
+		fprintf(fp, "##INFO=<ID=INV,Number=0,Type=Flag,Description=\"From a chain against the chromosome's dominant orientation (inversion)\">\n");
+		fprintf(fp, "##ALT=<ID=NON_REF,Description=\"Any possible alternative allele at this location\">\n");
+		fprintf(fp, "##source=ropebwt3 asmqc-fa --gvcf (anchors + AnchorWave-scored ksw2 gap alignment; syntenic chains only)\n");
+		for (i = 0; i < q->sid->n_seq; ++i)
+			if (q->seq_ref[i] >= 0) fprintf(fp, "##contig=<ID=%s,length=%ld>\n", q->sid->name[i] + q->ref_plen, (long)q->sid->len[i]);
+		fprintf(fp, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n", q->taxa[t]);
+		for (r = 0; r < q->sid->n_seq; ++r) {
+			int32_t best = -1;
+			if (q->seq_ref[r] < 0) continue;
+			for (i = 0; i < q->n_gp; ++i)
+				if (q->gp[i].t == t && q->gp[i].rsid == r) {
+					if (best >= 0) fprintf(stderr, "[W::%s] %s: %s has calls from more than one assembly sequence; keeping the one covering more bases\n",
+										   __func__, q->taxa[t], q->sid->name[r]);
+					if (best < 0 || q->gp[i].covered > q->gp[best].covered) best = i;
+				}
+			for (i = 0; i < q->n_gp; ++i) {
+				FILE *in;
+				size_t n;
+				if (q->gp[i].t != t || q->gp[i].rsid != r) continue;
+				qc_gvcf_part_path(fn, sizeof(fn), q, t, r, q->gp[i].csid);
+				if (i == best) {
+					if ((in = fopen(fn, "r")) == 0) { fprintf(stderr, "ERROR: cannot read '%s'\n", fn); ret = 1; continue; }
+					while ((n = fread(buf, 1, 1 << 22, in)) > 0) fwrite(buf, 1, n, fp);
+					fclose(in);
+				}
+				unlink(fn);
+			}
+		}
+		if (fclose(fp) != 0) { fprintf(stderr, "ERROR: failed writing '%s'\n", fn); ret = 1; }
+	}
+	free(buf);
+	return ret;
 }
 
 /* Chain one (assembly sequence, reference sequence) group; pts sorted by r then c. */
@@ -969,6 +1263,11 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 		for (i = 0; i < n_ch; ++i) qc_soften_chain(q, &ch[i], pts, rsid, csid, k, qb);
 	if (q->seq && is_syn && n_ch > 0) {
 		int64_t nb = q->sid->len[rsid] + 2, z;
+		if (qc_gvcf_dir) {
+			qb->gst_len = q->sid->len[rsid];
+			qb->gst = (uint8_t*)calloc(qb->gst_len + 1, 1);
+			qb->n_gi = qb->n_gp = 0, qb->gst_off = 0;
+		}
 		uint64_t *cl = (uint64_t*)calloc(nb / 64 + 1, 8);
 		int32_t *ord = (int32_t*)malloc(n_ch * sizeof(int32_t)), no = 0, dom = bp_strand[1] > bp_strand[0]? 1 : 0, pass;
 		for (pass = 0; pass < 2; ++pass)
@@ -986,6 +1285,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 			for (pass2 = 0; pass2 < 2; ++pass2) // 0: anchors + balanced gaps; 1: lopsided gaps
 			for (z = 0; z < no; ++z) {
 				qc_chain_t *c = &ch[ord[z]];
+				qb->gst_flag = (c->s? QA_G_MINUS : 0) | (c->s != dom? QA_G_NONDOM : 0);
 				for (j = 0; j < c->n_idx; ++j) {
 					const qc_pt_t *v = &pts[c->idx[j]];
 					int64_t b0, b1, x, tot, got;
@@ -1006,9 +1306,21 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 								int64_t run = 0;
 								for (x = g0; x <= g1; ++x) {
 									if (x < g1 && !QC_CLAIMED(x)) { QC_CLAIM(x); ++run; continue; }
-									if (run > 0) qa_event(&a->b, run, 1, qb, x - run), run = 0;
+									if (run > 0) qa_event(&a->b, run, 1, qb, x - run, 0), run = 0;
 								}
-								if (la > 0) qa_event(&a->b, la, 0, qb, g0);
+								if (la > 0) { // the whole assembly side is inserted
+									const uint8_t *cs = q->seq[csid], *aseq = 0;
+									if (qb->gst) {
+										if (c->s == 0) aseq = cs + u->c + k;
+										else {
+											int64_t y;
+											if (la > qb->m_rc) qb->m_rc = la, qb->rc = (uint8_t*)realloc(qb->rc, la);
+											for (y = 0; y < la; ++y) { uint8_t cc = cs[u->c - 1 - y]; qb->rc[y] = qa_acgt(cc)? 5 - cc : cc; }
+											aseq = qb->rc;
+										}
+									}
+									qa_event(&a->b, la, 0, qb, g0, aseq);
+								}
 							} else if (!skip) {
 								for (x = g0; x < g1; ++x) QC_CLAIM(x);
 								qa_gap(q->seq[rsid], q->seq[csid], u->r, u->c, v->r, v->c, c->s, k, qb, &a->b);
@@ -1020,6 +1332,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 						for (x = b0, got = 0; x < b1; ++x) got += QC_CLAIMED(x);
 						if (got * 2 < k) {
 							a->b.aln += k;
+							qa_gset(qb, b0, k, QA_G_MATCH); // anchor: exact unique match
 							for (x = b0; x < b1; ++x) QC_CLAIM(x);
 						}
 					}
@@ -1029,6 +1342,11 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 #undef QC_CLAIMED
 #undef QC_CLAIM
 		free(cl); free(ord);
+		qb->gst_flag = 0;
+		if (qb->gst) {
+			qc_gvcf_write_part((qc_ctx_t*)q, rsid, csid, qb);
+			free(qb->gst); qb->gst = 0, qb->gst_len = 0, qb->n_gi = qb->n_gp = 0;
+		}
 		if (qb->dump && qb->n_v > 0) {
 			int64_t z2;
 			static const char nt[] = "NACGTN";
@@ -1196,6 +1514,7 @@ static int qc_run(const qc_opt_t *opt, const rb3_sid_t *sid, const char *ref_pre
 						"which matches no assembly chromosome; taxon names must not contain '_'\n", __func__, ref_prefix, sid->name[sx], qc_suffix(sid->name[sx]));
 				break;
 			}
+	q.taxa = taxa, q.ref_plen = (int32_t)plen;
 
 	q.ref_nb = (int64_t*)calloc(q.n_ref, sizeof(int64_t));
 	q.ref_cum = (int32_t**)calloc(q.n_ref, sizeof(int32_t*));
@@ -1232,6 +1551,8 @@ static int qc_run(const qc_opt_t *opt, const rb3_sid_t *sid, const char *ref_pre
 
 	q.acc = (qc_acc_t*)calloc((int64_t)q.n_taxa * q.n_ref, sizeof(qc_acc_t));
 	kt_for(n_threads, qc_worker, &q, sid->n_seq);
+	if (qc_gvcf_dir && seqs && qc_gvcf_finish(&q) != 0) return 1;
+	free(q.gp);
 
 	// report
 	for (i = 0; i < (int64_t)q.n_taxa * q.n_ref; ++i)
@@ -1294,6 +1615,7 @@ static ko_longopt_t qc_long_options[] = {
 	{ "chains",      ko_required_argument, 308 },
 	{ "block-diag",  ko_required_argument, 309 },
 	{ "variants",    ko_required_argument, 310 },
+	{ "gvcf",        ko_required_argument, 311 },
 	{ 0, 0, 0 }
 };
 
@@ -1324,6 +1646,7 @@ static int qc_opt_parse1(qc_opt_t *opt, int c, const char *arg, int *n_threads, 
 		if (qc_var_fp == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", arg); exit(1); }
 		fprintf(qc_var_fp, "#asm_seq\tref_seq\tpos(1-based)\ttype\tref|ref_len\talt|asm_len\n");
 	}
+	else if (c == 311) qc_gvcf_dir = (char*)arg;
 	else if (c == 308) {
 		qc_chain_fp = fopen(arg, "w");
 		if (qc_chain_fp == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", arg); exit(1); }
@@ -1346,6 +1669,8 @@ static void qc_opt_usage(const qc_opt_t *opt, int n_threads)
 	fprintf(stderr, "  --min-span NUM  min reference span of a kept chain [%ld]\n", (long)opt->min_span);
 	fprintf(stderr, "  --chains FILE   also write every kept chain (reference span, assembly span, strand, class)\n");
 	fprintf(stderr, "  --variants FILE (asmqc-fa) also write every SNP and replaced segment on the reference\n");
+	fprintf(stderr, "  --gvcf DIR      (asmqc-fa) write DIR/<taxon>.g.vcf per assembly: SNP/indel records + reference blocks of\n");
+	fprintf(stderr, "                  every aligned base (syntenic chains only; unaligned bases are left uncovered = missing)\n");
 	fprintf(stderr, "  --tight-gap NUM / --tight-diag NUM  collinear-interval limits for the divergence estimate [%ld/%ld]\n",
 			(long)opt->tight_gap, (long)opt->tight_diag);
 }
