@@ -119,6 +119,46 @@ check "$(cmp -s "$TMP/gvcf/CAND.g.vcf" "$TMP/gvcf_idx/CAND.g.vcf" && echo 1 || e
 check "$(cmp -s "$TMP/fa.tsv" "$TMP/idx.tsv" && echo 1 || echo 0)" "asmqc-idx: QC table identical to asmqc-fa"
 "$RB" asmqc-idx --ref-prefix=REF -t 2 "$TMP/pair.fmd" NOSUCH > /dev/null 2>&1
 check "$( [ $? != 0 ] && echo 1 || echo 0)" "asmqc-idx: an unknown taxon is an error"
+
+# ---- --homology: off by default; through asmqc-fa and asmqc-idx alike; unrelated replacements untouched ----
+mkdir -p "$TMP/gvcf_h" "$TMP/gvcf_hidx"
+"$RB" asmqc-fa -t 2 --homology --gvcf "$TMP/gvcf_h" "$TMP/REF.fa" "$TMP/CAND.fa" > /dev/null 2> "$TMP/h.log" || { echo "FAIL: --homology"; exit 1; }
+"$RB" asmqc-idx --ref-prefix=REF -t 2 --homology --gvcf "$TMP/gvcf_hidx" "$TMP/pair.fmd" > /dev/null 2>> "$TMP/h.log" || { echo "FAIL: asmqc-idx --homology"; exit 1; }
+check "$(cmp -s "$TMP/gvcf_h/CAND.g.vcf" "$TMP/gvcf_hidx/CAND.g.vcf" && echo 1 || echo 0)" "--homology: asmqc-idx and asmqc-fa identical"
+check "$($PY - "$TMP" <<'EOF2'
+import sys
+d = sys.argv[1]
+def dels(fn):
+    n = 0
+    for l in open(fn):
+        if l[0] == '#': continue
+        f = l.split('\t'); a = f[4].split(',')[0]
+        if f[0] == 'chr1' and len(f[3]) > len(a) and 699000 <= int(f[1]) <= 703100: n += len(f[3]) - 1
+    return n
+print(1 if dels(f'{d}/gvcf_h/CAND.g.vcf') >= 2900 and dels(f'{d}/gvcf_h/CAND.g.vcf') == dels(f'{d}/gvcf/CAND.g.vcf') else 0)
+EOF2
+)" "--homology: the unrelated 3 kb replacement stays deleted (same as default)"
+$PY make_homology_fixture.py "$TMP/hfx" && mkdir -p "$TMP/hfx/g0" "$TMP/hfx/g1"
+"$RB" asmqc-fa -t 2 --gvcf "$TMP/hfx/g0" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2>&1
+"$RB" asmqc-fa -t 2 --homology --gvcf "$TMP/hfx/g1" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2>&1
+check "$($PY - "$TMP/hfx" <<'EOF2'
+import sys
+d = sys.argv[1]
+def cnt(fn, a, b):
+    st = {'ref': 0, 'snp': 0, 'del': 0}
+    for l in open(fn):
+        if l[0] == '#': continue
+        f = l.split('\t'); p = int(f[1]); al = f[4].split(',')[0]
+        if al == '<NON_REF>':
+            e = int(f[7].split('END=')[1].split(';')[0]); st['ref'] += max(0, min(e, b) - max(p, a) + 1)
+        elif len(f[3]) == 1 and len(al) == 1 and a <= p <= b: st['snp'] += 1
+        elif len(f[3]) > len(al): st['del'] += max(0, min(p + len(f[3]) - 1, b) - max(p + 1, a) + 1)
+    return st
+t = {int(l) for l in open(f'{d}/htruth.tsv')}
+h, u = cnt(f'{d}/g1/HCAND.g.vcf', 102001, 106000), cnt(f'{d}/g1/HCAND.g.vcf', 200001, 203000)
+print(1 if h['ref'] + h['snp'] >= 3800 and abs(h['snp'] - len(t)) <= 0.1 * len(t) and u['del'] == 3000 and u['ref'] == 0 else 0)
+EOF2
+)" "--homology fixture: repeat-rich diverged block between unrelated flanks aligned, unrelated 3 kb block not aligned"
 eval "$($PY - "$TMP" <<'EOF'
 import csv, sys
 r = {x['chrom']: x for x in csv.DictReader(open(f'{sys.argv[1]}/lift.tsv'), delimiter='\t')}

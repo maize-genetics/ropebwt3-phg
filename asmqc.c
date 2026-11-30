@@ -351,16 +351,23 @@ static int64_t qa_kmers_all(const uint8_t *s, int64_t l, int32_t k, uint64_t **b
 	return n;
 }
 
+static int64_t qa_chain_kmers_p(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int32_t CK, int32_t COCC, double CMIN, int64_t **sr_, int64_t **sa_);
 static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int64_t **sr_, int64_t **sa_)
 {
+	return qa_chain_kmers_p(R, lr, A, la, b, QA_CK, QA_COCC, QA_CMIN, sr_, sa_);
+}
+
+/* Best collinear chain of shared CK-mers (repeats included, at most COCC copies per side), minimap2-style DP. */
+static int64_t qa_chain_kmers_p(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int32_t CK, int32_t COCC, double CMIN, int64_t **sr_, int64_t **sa_)
+{
 	int64_t nr, na, i, j, np = 0, best = -1, n, *pv;
-	int pb = qa_pos_bits(QA_CK);
+	int pb = qa_pos_bits(CK);
 	uint64_t *pr, pm = (1ULL << pb) - 1;
 	double *f, bf = 0;
 	*sr_ = *sa_ = 0;
 	if (lr >= (1LL << pb) || la >= (1LL << pb)) return 0;
-	nr = qa_kmers_all(R, lr, QA_CK, &b->ka, &b->m_ka);
-	na = qa_kmers_all(A, la, QA_CK, &b->kb, &b->m_kb);
+	nr = qa_kmers_all(R, lr, CK, &b->ka, &b->m_ka);
+	na = qa_kmers_all(A, la, CK, &b->kb, &b->m_kb);
 	pr = (uint64_t*)malloc(QA_CMAXP * sizeof(uint64_t));
 	for (i = j = 0; i < nr && j < na && np < QA_CMAXP; ) {
 		uint64_t ci = b->ka[i] >> pb, cj = b->kb[j] >> pb;
@@ -369,7 +376,7 @@ static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, in
 		if (ci > cj) { while (j < na && b->kb[j] >> pb == cj) ++j; continue; }
 		while (i2 < nr && b->ka[i2] >> pb == ci) ++i2;
 		while (j2 < na && b->kb[j2] >> pb == cj) ++j2;
-		if (i2 - i <= QA_COCC && j2 - j <= QA_COCC)
+		if (i2 - i <= COCC && j2 - j <= COCC)
 			for (x = i; x < i2; ++x) for (y = j; y < j2 && np < QA_CMAXP; ++y)
 				pr[np++] = (b->ka[x] & pm) << 32 | (b->kb[y] & pm);
 		i = i2, j = j2;
@@ -379,21 +386,21 @@ static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, in
 	f = (double*)malloc(np * sizeof(double)), pv = (int64_t*)malloc(np * sizeof(int64_t));
 	for (i = 0; i < np; ++i) {
 		int64_t ri = (int64_t)(pr[i] >> 32), ai = (int64_t)(pr[i] & 0xffffffff);
-		double fi = QA_CK; int64_t pi = -1;
+		double fi = CK; int64_t pi = -1;
 		for (j = i - 1; j >= 0 && i - j <= QA_CH; --j) {
 			int64_t dr = ri - (int64_t)(pr[j] >> 32), da = ai - (int64_t)(pr[j] & 0xffffffff), d, g;
 			double sc;
 			if (dr <= 0 || da <= 0) continue;
 			d = dr > da? dr - da : da - dr;
 			if (d > QA_CMAXD) continue;
-			g = dr < da? dr : da; if (g > QA_CK) g = QA_CK;
-			sc = f[j] + g - (d? 0.01 * QA_CK * d + 0.5 * log2((double)d) : 0.0);
+			g = dr < da? dr : da; if (g > CK) g = CK;
+			sc = f[j] + g - (d? 0.01 * CK * d + 0.5 * log2((double)d) : 0.0);
 			if (sc > fi) fi = sc, pi = j;
 		}
 		f[i] = fi, pv[i] = pi;
 		if (fi > bf) bf = fi, best = i;
 	}
-	if (best < 0 || bf < QA_CMIN * (lr < la? lr : la)) { free(pr); free(f); free(pv); return 0; }
+	if (best < 0 || bf < CMIN * (lr < la? lr : la)) { free(pr); free(f); free(pv); return 0; }
 	for (n = 0, i = best; i >= 0; i = pv[i]) ++n;
 	*sr_ = (int64_t*)malloc(n * sizeof(int64_t)), *sa_ = (int64_t*)malloc(n * sizeof(int64_t));
 	for (j = n, i = best; i >= 0; i = pv[i]) --j, (*sr_)[j] = (int64_t)(pr[i] >> 32), (*sa_)[j] = (int64_t)(pr[i] & 0xffffffff);
@@ -646,9 +653,70 @@ static int qa_ksw_try(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 	return acc? 1 : (pen <= prep || o->force)? -2 : -1; // -1: computed, the replacement scores better; -2: rejected by the identity floor
 }
 
+
+/* ---- homology rescue inside replacements (--homology; off by default) ----
+ * A replacement pairs a deleted reference segment R with the inserted assembly segment A between the same aligned
+ * flanks. Diverged but homologous pieces inside (e.g. ~90%-identical repeat copies with no shared unique k-mer, so the
+ * seed-split alignment gave up) are recovered: chain all shared k-mers between R and A (repeats included, at most
+ * qa_homo_occ copies per side; minimap2-style DP), take the best chain's span, align it end to end with AnchorWave's
+ * scoring (banded ksw2), and keep it when both sides are >= qa_homo_len bp, its identity (equal / aligned columns)
+ * is >= qa_homo_id and its penalty is below replacing it. The pieces left and right of an accepted block are searched
+ * the same way (recursively); whatever is left stays a replacement. Unrelated sequence gives no long chain or fails
+ * the identity floor. */
+static int qa_homo_on = -1, qa_homo_k = 15, qa_homo_occ = 32;
+static int64_t qa_homo_len = 300;
+static double qa_homo_id = 0.85;
+static int64_t qa_homo_n[3]; // blocks accepted, reference bp aligned, chains rejected by a floor
+static pthread_mutex_t qa_homo_lock = PTHREAD_MUTEX_INITIALIZER;
+static void qa_homo_init(void)
+{
+	char *e;
+	if (qa_homo_on >= 0) return;
+	pthread_mutex_lock(&qa_homo_lock);
+	if (qa_homo_on < 0) {
+		if ((e = getenv("QA_HOMO_LEN"))) qa_homo_len = atol(e);
+		if ((e = getenv("QA_HOMO_ID"))) qa_homo_id = atof(e);
+		if ((e = getenv("QA_HOMO_K"))) qa_homo_k = atoi(e);
+		if ((e = getenv("QA_HOMO_OCC"))) qa_homo_occ = atoi(e);
+		qa_homo_on = (e = getenv("QA_HOMO"))? atoi(e) : 0;
+	}
+	pthread_mutex_unlock(&qa_homo_lock);
+}
+
+static void qa_homo_replace(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why, int depth)
+{
+	int64_t ns = 0, *sr = 0, *sa = 0, rs, re, as, ae;
+	int32_t k = qa_homo_k < 9? 9 : qa_homo_k > 17? 17 : qa_homo_k; // k-mer code + 30-bit position must fit in 64 bits
+	if (depth < 16 && lr >= qa_homo_len && la >= qa_homo_len)
+		ns = qa_chain_kmers_p(R, lr, A, la, b, k, qa_homo_occ, 0.0, &sr, &sa);
+	if (ns > 0) {
+		rs = sr[0], re = sr[ns - 1] + k, as = sa[0], ae = sa[ns - 1] + k;
+		if (re - rs >= qa_homo_len && ae - as >= qa_homo_len) {
+			qa_realn_opt_t o = *qa_realn_opt();
+			int64_t n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
+			qa_stat_t t; memset(&t, 0, sizeof(t));
+			o.dry = 0, o.force = 0, o.minid = qa_homo_id, o.b0 = 200, o.bf = 0.05, o.log = 0;
+			if (qa_ksw_try(R + rs, re - rs, A + as, ae - as, b, &t, r0 + rs, &o, why) == 1) {
+				free(sr); free(sa);
+				__sync_fetch_and_add(&qa_homo_n[0], 1); __sync_fetch_and_add(&qa_homo_n[1], re - rs);
+				qa_homo_replace(R, rs, A, as, b, st, r0, why, depth + 1);                          // left of the block
+				qa_stat_add(st, &t); free(t.hist);
+				qa_homo_replace(R + re, lr - re, A + ae, la - ae, b, st, r0 + re, why, depth + 1); // right of it
+				return;
+			}
+			b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; free(t.hist); // states in [rs,re) are overwritten below
+			__sync_fetch_and_add(&qa_homo_n[2], 1);
+		}
+	}
+	free(sr); free(sa);
+	if (lr > 0 || la > 0) qa_replace(st, lr, A, la, b, r0, why);
+}
+
 static void qa_replace_r(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
 {
 	const qa_realn_opt_t *o = qa_realn_opt();
+	qa_homo_init();
+	if (qa_homo_on > 0) { qa_homo_replace(R, lr, A, la, b, st, r0, why, 0); return; }
 	if (o->on && lr > 0 && la > 0) {
 		int64_t mx = lr > la? lr : la, mn = lr < la? lr : la;
 		__sync_fetch_and_add(&qa_ro_n[0], 1); __sync_fetch_and_add(&qa_ro_n[3], lr);
@@ -1767,6 +1835,10 @@ static ko_longopt_t qc_long_options[] = {
 	{ "block-diag",  ko_required_argument, 309 },
 	{ "variants",    ko_required_argument, 310 },
 	{ "gvcf",        ko_required_argument, 311 },
+	{ "homology",    ko_no_argument,       312 },
+	{ "homology-len", ko_required_argument, 313 },
+	{ "homology-id", ko_required_argument, 314 },
+	{ "homology-k",  ko_required_argument, 315 },
 	{ 0, 0, 0 }
 };
 
@@ -1798,6 +1870,10 @@ static int qc_opt_parse1(qc_opt_t *opt, int c, const char *arg, int *n_threads, 
 		fprintf(qc_var_fp, "#asm_seq\tref_seq\tpos(1-based)\ttype\tref|ref_len\talt|asm_len\n");
 	}
 	else if (c == 311) qc_gvcf_dir = (char*)arg;
+	else if (c == 312) qa_homo_on = 1;
+	else if (c == 313) qa_homo_len = rb3_parse_num(arg);
+	else if (c == 314) qa_homo_id = atof(arg);
+	else if (c == 315) qa_homo_k = atoi(arg);
 	else if (c == 308) {
 		qc_chain_fp = fopen(arg, "w");
 		if (qc_chain_fp == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", arg); exit(1); }
@@ -1820,6 +1896,9 @@ static void qc_opt_usage(const qc_opt_t *opt, int n_threads)
 	fprintf(stderr, "  --min-span NUM  min reference span of a kept chain [%ld]\n", (long)opt->min_span);
 	fprintf(stderr, "  --chains FILE   also write every kept chain (reference span, assembly span, strand, class)\n");
 	fprintf(stderr, "  --variants FILE (asmqc-fa) also write every SNP and replaced segment on the reference\n");
+	fprintf(stderr, "  --homology      inside replaced segments, align diverged homologous blocks (k-mer chains incl. repeats)\n");
+	fprintf(stderr, "                  instead of calling them deleted+inserted [off]\n");
+	fprintf(stderr, "  --homology-len NUM / --homology-id FLOAT / --homology-k INT  block floors and k [%ld / %.2f / %d]\n", (long)qa_homo_len, qa_homo_id, qa_homo_k);
 	fprintf(stderr, "  --gvcf DIR      (asmqc-fa) write DIR/<taxon>.g.vcf per assembly: SNP/indel records + reference blocks of\n");
 	fprintf(stderr, "                  every aligned base (syntenic chains only; unaligned bases are left uncovered = missing)\n");
 	fprintf(stderr, "  --tight-gap NUM / --tight-diag NUM  collinear-interval limits for the divergence estimate [%ld/%ld]\n",
@@ -2137,6 +2216,7 @@ static void qf_finish(qf_tab_t *T, qf_seqs_t *ref, uint8_t **any, double t0)
 {
 	int32_t r;
 	if (qc_soft_on() >= 2) fprintf(stderr, "[M::asmqc] soft anchors: %ld anchors, %ld next to a problem gap, %ld merged windows tried, %ld anchors dropped\n", (long)qc_soft_n[0], (long)qc_soft_n[1], (long)qc_soft_n[2], (long)qc_soft_n[3]);
+	if (qa_homo_on > 0) fprintf(stderr, "[M::asmqc] homology rescue: %ld blocks aligned (%ld reference bp), %ld chains below a floor\n", (long)qa_homo_n[0], (long)qa_homo_n[1], (long)qa_homo_n[2]);
 	fprintf(stderr, "[M::asmqc::%.1f] done\n", rb3_realtime() - t0);
 	if (qc_chain_fp) fclose(qc_chain_fp), qc_chain_fp = 0;
 	if (qc_var_fp) fclose(qc_var_fp), qc_var_fp = 0;
