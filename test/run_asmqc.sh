@@ -110,6 +110,15 @@ cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"
 awk '/^>/{if(n)print n"\t"l; n=substr($1,2); l=0; next}{l+=length($0)} END{if(n)print n"\t"l}' "$TMP/pair.fa" | gzip > "$TMP/pair.fmd.len.gz"
 "$RB" lift --ref-prefix=REF -k 100 -s 200 -t 2 -o "$TMP/pair.lift" "$TMP/pair.fmd" "$TMP/REFp.fa" >/dev/null 2>"$TMP/lift.log" || { echo "FAIL: lift"; cat "$TMP/lift.log" >&2; exit 1; }
 "$RB" asmqc --ref-prefix=REF -k 100 -s 200 -t 2 "$TMP/pair.lift" "$TMP/pair.fmd.len.gz" > "$TMP/lift.tsv" 2>"$TMP/asmqc.log" || { echo "FAIL: asmqc"; cat "$TMP/asmqc.log" >&2; exit 1; }
+
+# ---- asmqc-idx: the same calls with the sequences pulled from the index (entry points derived from the .ssa) ----
+mkdir -p "$TMP/gvcf_idx"
+"$RB" asmqc-idx --ref-prefix=REF -t 2 --gvcf "$TMP/gvcf_idx" "$TMP/pair.fmd" > "$TMP/idx.tsv" 2> "$TMP/idx.log" \
+	|| { echo "FAIL: asmqc-idx exited non-zero"; cat "$TMP/idx.log" >&2; exit 1; }
+check "$(cmp -s "$TMP/gvcf/CAND.g.vcf" "$TMP/gvcf_idx/CAND.g.vcf" && echo 1 || echo 0)" "asmqc-idx: gVCF byte-identical to asmqc-fa on the FASTAs"
+check "$(cmp -s "$TMP/fa.tsv" "$TMP/idx.tsv" && echo 1 || echo 0)" "asmqc-idx: QC table identical to asmqc-fa"
+"$RB" asmqc-idx --ref-prefix=REF -t 2 "$TMP/pair.fmd" NOSUCH > /dev/null 2>&1
+check "$( [ $? != 0 ] && echo 1 || echo 0)" "asmqc-idx: an unknown taxon is an error"
 eval "$($PY - "$TMP" <<'EOF'
 import csv, sys
 r = {x['chrom']: x for x in csv.DictReader(open(f'{sys.argv[1]}/lift.tsv'), delimiter='\t')}

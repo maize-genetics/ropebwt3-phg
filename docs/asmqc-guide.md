@@ -166,6 +166,57 @@ Oh43_chr10  B73_chr10  110913653     REP   3582         2329         2
 the assembly bp as inserted (the last column is an internal reason code). The file can be large for a whole
 batch (~0.5 GB per maize line).
 
+## Variant calls as gVCF (`--gvcf`) and straight from an index (`asmqc-idx`)
+
+`--gvcf DIR` (asmqc-fa and asmqc-idx) writes `DIR/<taxon>.g.vcf` per assembly: every reference base that a
+syntenic chain aligns is either inside a reference block or in a variant record; bases with no alignment have
+no record (missing, as in a gVCF), so "equal to the reference" and "unknown" stay distinct.
+
+```sh
+# from FASTA
+ropebwt3 asmqc-fa -t 16 --gvcf gvcf/ B73.fa lineA.fa lineB.fa > qc.tsv
+# from a pangenome index: no FASTA; all assemblies, or a subset (names = taxon prefixes in the index)
+ropebwt3 asmqc-idx --ref-prefix=B73 -t 16 --gvcf gvcf/ idx.fmd > qc.tsv
+ropebwt3 asmqc-idx --ref-prefix=B73 -t 16 --gvcf gvcf/ --lines lines.txt idx.fmd > qc.tsv
+ropebwt3 asmqc-idx --ref-prefix=B73 -t 16 --gvcf gvcf/ idx.fmd Zm-Oh43-REFERENCE-NAM-1-0
+# compress + index (htslib is not linked into ropebwt3)
+for f in gvcf/*.g.vcf; do bgzip -@4 "$f" && bcftools index "$f.gz"; done
+```
+
+**Inputs of `asmqc-idx`.** `idx.fmd` with `idx.fmd.len.gz` (sequence names and lengths) and entry points
+for extraction: `idx.fmd.isa` (`ropebwt3 isa`), or `--isa FILE`, or else they are derived from `idx.fmd.ssa`
+at start-up. The FMD is memory-mapped (shared by concurrent runs; `--no-mmap` to load it). Sequence names
+must be `<taxon>_<label>` (as `ropebwt3 build` on PHG-renamed FASTAs gives); the reference is the taxon
+given by `--ref-prefix`. Each selected assembly and the reference are extracted (parallel 1-Mb chunks) into
+memory and passed to exactly the asmqc-fa code, so `asmqc-idx` writes the same QC table, chains, variants
+and gVCFs as `asmqc-fa` on the FASTAs the index was built from (byte-identical on the toy test in `make
+test` and on six real maize lines). It does not use the `.lift`: the pairwise anchors are rebuilt per line,
+which is what makes the output identical to the FASTA route. Assemblies are processed one after another in
+one process (the reference anchor table is built once); run several processes on disjoint `--lines` lists to
+use more cores.
+
+**Format** (the AnchorWave -> maf-to-gvcf-converter conventions): haploid GT; reference blocks
+`REF=<base> ALT=<NON_REF> INFO END=`; SNPs `REF ALT,<NON_REF>`; indels left-aligned, anchored on the
+preceding reference base with literal sequence (deletion REF = anchor + deleted bases, ALT = anchor), the
+anchor base belonging to the indel record; a replacement is a deletion plus the last deleted base carrying the
+inserted sequence (`REF=<base> ALT=<inserted>`); INFO `ASM_Chr`, `ASM_Strand`, flag `INV` for blocks from a
+chain against the chromosome's main orientation; FORMAT `GT:AD:DP:PL` with constant values; contigs named
+after the reference sequences without the `<ref>_` prefix. To genotype a fixed site list (e.g. an existing
+panel VCF) from these gVCFs, project each with the merge-gvcfs rule; GRITS has a helper
+(`experiments/asm-variants/scripts/asmvar_panel.py project / merge`).
+
+**Limits.** Calls come only from chains on the matching chromosome (same `chrN` label, or bare `N`): a
+contig-level assembly with no chromosome names gets no calls; reference sequence placed on another
+chromosome, on unplaced scaffolds, or in organelle contigs (Pt/Mt) is left missing; inversions on the same
+chromosome are called and flagged `INV`. Gaps between overlapping anchors and bases aligned to N are missing.
+Through the index, soft-masking (lower case) is lost (it is not used by the caller anyway). Where an
+assembly is diverged or rearranged the caller often reports a replacement (deletion + insertion) where
+AnchorWave reports a dense run of mismatches; see the comparison notes in the GRITS
+`data/maizegdb88_variants/idxvar/README.md`.
+
+**Cost** (maize, 2.1-Gb B73 vs one assembly): asmqc-fa ~3-5 min and ~8-9 GB at 8-16 threads; asmqc-idx
+adds ~1-3 min of extraction per assembly and maps the FMD (10.6 GB for 88 maize assemblies, shared).
+
 ## Reviewing a batch
 
 ```mermaid

@@ -1234,6 +1234,13 @@ static int qc_gvcf_finish(qc_ctx_t *q)
 	return ret;
 }
 
+static FILE *qa_anchor_dump(void)
+{
+	static FILE *fp = 0; static int init = 0;
+	if (!init) { char *e = getenv("QA_DUMP_ANCHORS"); if (e) fp = fopen(e, "w"); init = 1; }
+	return fp;
+}
+
 /* Chain one (assembly sequence, reference sequence) group; pts sorted by r then c. */
 static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t rsid, int64_t n, const qc_pt_t *pts, qa_buf_t *qb)
 {
@@ -1465,6 +1472,11 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 								qa_gap(q->seq[rsid], q->seq[csid], u->r, u->c, v->r, v->c, c->s, k, qb, &a->b);
 							}
 						}
+					}
+					if (pass2 == 0 && qa_anchor_dump()) { // experiments (QA_DUMP_ANCHORS=FILE): chained syntenic anchors
+						pthread_mutex_lock(&qc_chain_lock);
+						fprintf(qa_anchor_dump(), "%s\t%ld\t%s\t%ld\t%c\t%d\n", q->sid->name[rsid], (long)v->r, q->sid->name[csid], (long)v->c, "+-"[c->s], ord[z]);
+						pthread_mutex_unlock(&qc_chain_lock);
 					}
 					if (pass2 == 0) { // the anchor itself (exact match)
 						b0 = v->r, b1 = v->r + k;
@@ -2052,13 +2064,93 @@ static void qf_seqs_free(qf_seqs_t *ss)
 	memset(ss, 0, sizeof(*ss));
 }
 
+/* One assembly against the prepared reference table T: anchors, chains, base-level comparison, outputs.
+ * as: the assembly's sequences named "<taxon>_<label>". */
+static int qf_process(const qc_opt_t *opt, qf_tab_t *T, const qf_seqs_t *ref, uint8_t **any, const char *ref_pfx,
+					  const char *taxon, const qf_seqs_t *as, int n_threads, int *header_done, double t0)
+{
+	rb3_sid_t sid;
+	const rb3_liftpt_t **sp;
+	int64_t *sn, np = 0, i;
+	rb3_liftpt_t *pt;
+	int32_t s, n_all;
+	int ret;
+	for (i = 0; i < T->n; ++i) T->a[i].cocc = 0, T->a[i].csid = -1;
+	qf_scan(T, as, ref->n, 0, n_threads);
+	// combined name space: reference sequences, then this assembly's
+	n_all = ref->n + as->n;
+	memset(&sid, 0, sizeof(sid));
+	sid.n_seq = n_all;
+	sid.name = (char**)malloc(n_all * sizeof(char*));
+	sid.len = (int32_t*)malloc(n_all * sizeof(int32_t));
+	for (s = 0; s < ref->n; ++s) sid.name[s] = ref->name[s], sid.len[s] = (int32_t)ref->len[s];
+	for (s = 0; s < as->n; ++s) sid.name[ref->n + s] = as->name[s], sid.len[ref->n + s] = (int32_t)as->len[s];
+	sn = (int64_t*)calloc(n_all, sizeof(int64_t));
+	for (i = 0; i < T->n; ++i)
+		if (T->a[i].rocc == 1 && T->a[i].cocc == 1) sn[T->a[i].csid]++, ++np;
+	pt = (rb3_liftpt_t*)malloc((np > 0? np : 1) * sizeof(rb3_liftpt_t));
+	sp = (const rb3_liftpt_t**)malloc(n_all * sizeof(rb3_liftpt_t*));
+	{
+		int64_t *fill = (int64_t*)calloc(n_all + 1, sizeof(int64_t));
+		for (s = 0; s < n_all; ++s) fill[s + 1] = fill[s] + sn[s];
+		for (s = 0; s < n_all; ++s) sp[s] = pt + fill[s];
+		for (i = 0; i < T->n; ++i)
+			if (T->a[i].rocc == 1 && T->a[i].cocc == 1) {
+				rb3_liftpt_t *p = &pt[fill[T->a[i].csid]++];
+				p->cpos = T->a[i].cpos, p->rpos = T->a[i].rpos, p->csid = T->a[i].csid, p->rsid = T->a[i].rsid;
+			}
+		free(fill);
+	}
+	fprintf(stderr, "[M::%s::%.1f] %s: %d sequences, %ld anchors unique in both\n", __func__, rb3_realtime() - t0, taxon, as->n, (long)np);
+	{
+		const uint8_t **seqs = (const uint8_t**)malloc(n_all * sizeof(uint8_t*));
+		for (s = 0; s < ref->n; ++s) seqs[s] = ref->seq[s];
+		for (s = 0; s < as->n; ++s) seqs[ref->n + s] = as->seq[s];
+		ret = qc_run(opt, &sid, ref_pfx, sp, sn, any, seqs, n_threads, stdout, !*header_done);
+		free((void*)seqs);
+	}
+	fflush(stdout);
+	*header_done = 1;
+	free(pt); free(sp); free(sn); free(sid.name); free(sid.len);
+	return ret;
+}
+
+// reference table + uniqueness, shared by asmqc-fa and asmqc-idx
+static uint8_t **qf_prepare_ref(qc_opt_t *opt, qf_tab_t *T, const qf_seqs_t *ref, int n_threads, double t0)
+{
+	uint8_t **any;
+	int64_t i, n_uniq = 0;
+	int32_t r;
+	memset(T, 0, sizeof(*T));
+	(void)qa_anchor_dump(); // open before the worker threads start
+	qf_build_table(T, ref, opt->k, opt->stride);
+	qf_scan(T, ref, 0, 1, n_threads);
+	any = (uint8_t**)calloc(ref->n, sizeof(uint8_t*));
+	for (r = 0; r < ref->n; ++r) any[r] = (uint8_t*)calloc(ref->len[r] / opt->stride + 1, 1);
+	for (i = 0; i < T->n; ++i)
+		if (T->a[i].rocc == 1) any[T->a[i].rsid][T->a[i].rpos / opt->stride] = 1, ++n_uniq;
+	fprintf(stderr, "[M::%s::%.1f] %ld stride %d-mers, %ld unique in the reference\n", __func__, rb3_realtime() - t0, (long)T->n, opt->k, (long)n_uniq);
+	return any;
+}
+
+static void qf_finish(qf_tab_t *T, qf_seqs_t *ref, uint8_t **any, double t0)
+{
+	int32_t r;
+	if (qc_soft_on() >= 2) fprintf(stderr, "[M::asmqc] soft anchors: %ld anchors, %ld next to a problem gap, %ld merged windows tried, %ld anchors dropped\n", (long)qc_soft_n[0], (long)qc_soft_n[1], (long)qc_soft_n[2], (long)qc_soft_n[3]);
+	fprintf(stderr, "[M::asmqc::%.1f] done\n", rb3_realtime() - t0);
+	if (qc_chain_fp) fclose(qc_chain_fp), qc_chain_fp = 0;
+	if (qc_var_fp) fclose(qc_var_fp), qc_var_fp = 0;
+	for (r = 0; r < ref->n; ++r) free(any[r]);
+	free(any); free(T->a); free(T->slot);
+	qf_seqs_free(ref);
+}
+
 int main_asmqc_fa(int argc, char *argv[])
 {
 	ketopt_t o = KETOPT_INIT;
 	qc_opt_t opt;
 	char *ref_name = 0, *ref_taxon, *ref_pfx;
-	int32_t c, n_threads = 8, a, r, ret = 0, header_done = 0;
-	int64_t i, n_uniq = 0;
+	int32_t c, n_threads = 8, a, ret = 0, header_done = 0;
 	qf_seqs_t ref;
 	qf_tab_t T;
 	uint8_t **any;
@@ -2090,75 +2182,220 @@ int main_asmqc_fa(int argc, char *argv[])
 	memset(&ref, 0, sizeof(ref));
 	if (qf_load(argv[o.ind], ref_taxon, &ref) < 0 || ref.n == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", argv[o.ind]); return 1; }
 	fprintf(stderr, "[M::%s::%.1f] loaded reference %s: %d sequences\n", __func__, rb3_realtime() - t0, ref_taxon, ref.n);
-
-	memset(&T, 0, sizeof(T));
-	qf_build_table(&T, &ref, opt.k, opt.stride);
-	qf_scan(&T, &ref, 0, 1, n_threads);
-	any = (uint8_t**)calloc(ref.n, sizeof(uint8_t*));
-	for (r = 0; r < ref.n; ++r) any[r] = (uint8_t*)calloc(ref.len[r] / opt.stride + 1, 1);
-	for (i = 0; i < T.n; ++i)
-		if (T.a[i].rocc == 1) any[T.a[i].rsid][T.a[i].rpos / opt.stride] = 1, ++n_uniq;
-	fprintf(stderr, "[M::%s::%.1f] %ld stride %d-mers, %ld unique in the reference\n", __func__, rb3_realtime() - t0, (long)T.n, opt.k, (long)n_uniq);
-
+	any = qf_prepare_ref(&opt, &T, &ref, n_threads, t0);
 	for (a = o.ind + 1; a < argc; ++a) {
 		qf_seqs_t as;
 		char *taxon = qf_taxon_from_path(argv[a]);
-		rb3_sid_t sid;
-		const rb3_liftpt_t **sp;
-		int64_t *sn, np = 0;
-		rb3_liftpt_t *pt;
-		int32_t s, n_all;
-
 		memset(&as, 0, sizeof(as));
 		if (strcmp(taxon, ref_taxon) == 0) { fprintf(stderr, "ERROR: assembly '%s' has the reference's taxon name\n", argv[a]); ret = 1; free(taxon); continue; }
 		if (qf_load(argv[a], taxon, &as) < 0 || as.n == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", argv[a]); ret = 1; free(taxon); continue; }
-		for (i = 0; i < T.n; ++i) T.a[i].cocc = 0, T.a[i].csid = -1;
-		qf_scan(&T, &as, ref.n, 0, n_threads);
-
-		// combined name space: reference sequences, then this assembly's
-		n_all = ref.n + as.n;
-		memset(&sid, 0, sizeof(sid));
-		sid.n_seq = n_all;
-		sid.name = (char**)malloc(n_all * sizeof(char*));
-		sid.len = (int32_t*)malloc(n_all * sizeof(int32_t));
-		for (s = 0; s < ref.n; ++s) sid.name[s] = ref.name[s], sid.len[s] = (int32_t)ref.len[s];
-		for (s = 0; s < as.n; ++s) sid.name[ref.n + s] = as.name[s], sid.len[ref.n + s] = (int32_t)as.len[s];
-		sn = (int64_t*)calloc(n_all, sizeof(int64_t));
-		for (i = 0; i < T.n; ++i)
-			if (T.a[i].rocc == 1 && T.a[i].cocc == 1) sn[T.a[i].csid]++, ++np;
-		pt = (rb3_liftpt_t*)malloc((np > 0? np : 1) * sizeof(rb3_liftpt_t));
-		sp = (const rb3_liftpt_t**)malloc(n_all * sizeof(rb3_liftpt_t*));
-		{
-			int64_t *fill = (int64_t*)calloc(n_all + 1, sizeof(int64_t));
-			for (s = 0; s < n_all; ++s) fill[s + 1] = fill[s] + sn[s];
-			for (s = 0; s < n_all; ++s) sp[s] = pt + fill[s];
-			for (i = 0; i < T.n; ++i)
-				if (T.a[i].rocc == 1 && T.a[i].cocc == 1) {
-					rb3_liftpt_t *p = &pt[fill[T.a[i].csid]++];
-					p->cpos = T.a[i].cpos, p->rpos = T.a[i].rpos, p->csid = T.a[i].csid, p->rsid = T.a[i].rsid;
-				}
-			free(fill);
-		}
-		fprintf(stderr, "[M::%s::%.1f] %s: %d sequences, %ld anchors unique in both\n", __func__, rb3_realtime() - t0, taxon, as.n, (long)np);
-		{
-			const uint8_t **seqs = (const uint8_t**)malloc(n_all * sizeof(uint8_t*));
-			for (s = 0; s < ref.n; ++s) seqs[s] = ref.seq[s];
-			for (s = 0; s < as.n; ++s) seqs[ref.n + s] = as.seq[s];
-			ret |= qc_run(&opt, &sid, ref_pfx, sp, sn, any, seqs, n_threads, stdout, !header_done);
-			free((void*)seqs);
-		}
-		fflush(stdout);
-		header_done = 1;
-		free(pt); free(sp); free(sn); free(sid.name); free(sid.len);
+		ret |= qf_process(&opt, &T, &ref, any, ref_pfx, taxon, &as, n_threads, &header_done, t0);
 		qf_seqs_free(&as);
 		free(taxon);
 	}
-	if (qc_soft_on() >= 2) fprintf(stderr, "[M::%s] soft anchors: %ld anchors, %ld next to a problem gap, %ld merged windows tried, %ld anchors dropped\n", __func__, (long)qc_soft_n[0], (long)qc_soft_n[1], (long)qc_soft_n[2], (long)qc_soft_n[3]);
-	fprintf(stderr, "[M::%s::%.1f] done\n", __func__, rb3_realtime() - t0);
-	if (qc_chain_fp) fclose(qc_chain_fp), qc_chain_fp = 0;
-	if (qc_var_fp) fclose(qc_var_fp), qc_var_fp = 0;
-	for (r = 0; r < ref.n; ++r) free(any[r]);
-	free(any); free(T.a); free(T.slot); free(ref_taxon); free(ref_pfx);
-	qf_seqs_free(&ref);
+	qf_finish(&T, &ref, any, t0);
+	free(ref_taxon); free(ref_pfx);
+	return ret;
+}
+
+/* ---- asmqc-idx: the same caller, sequences pulled from a ropebwt3 index (no FASTA) ----
+ *
+ * Every sequence of the reference (names "<ref-prefix>_*") and of each selected assembly ("<taxon>_*",
+ * taxon = name up to the first '_') is extracted from the FMD through the sampled inverse suffix array
+ * (`ropebwt3 isa`, or derived from the .ssa), in parallel 1-Mb chunks, into the same in-memory form
+ * asmqc-fa reads from FASTA; the rest (anchors, chains, alignment, --gvcf / --chains / --variants and the
+ * QC table) is asmqc-fa's code, so the output is the same as asmqc-fa on the FASTAs the index was built
+ * from (verified byte-identical on real lines). */
+#include "fm-index.h"
+#include "isa.h"
+#define QI_CHUNK 1000000
+typedef struct { const rb3_fmi_t *f; const rb3_isa_t *isa; const int64_t *jsid, *st, *en; uint8_t **dst; int err; } qi_ctx_t;
+static void qi_worker(void *data, long i, int tid)
+{
+	qi_ctx_t *c = (qi_ctx_t*)data;
+	(void)tid;
+	if (rb3_isa_extract(c->f, c->isa, c->jsid[i] * 2, c->st[i], c->en[i], c->dst[i]) < 0) c->err = 1;
+}
+
+// load the sequences j in idx[0..n) (len.gz order) into ss, named "<taxon>_<label>"
+static int qi_load(const rb3_fmi_t *f, const rb3_isa_t *isa, const rb3_sid_t *sid, const int64_t *idx, int64_t n, const char *taxon, qf_seqs_t *ss, int n_threads)
+{
+	int64_t i, nc = 0, mc = 0, *jsid = 0, *st = 0, *en = 0;
+	uint8_t **dst = 0;
+	qi_ctx_t c;
+	size_t tl = strlen(taxon);
+	for (i = 0; i < n; ++i) {
+		int64_t j = idx[i], len = sid->len[j], x;
+		const char *nm = sid->name[j];
+		char *full;
+		if (ss->n == ss->m) {
+			ss->m = ss->m? ss->m * 2 : 64;
+			ss->name = (char**)realloc(ss->name, ss->m * sizeof(char*));
+			ss->len = (int64_t*)realloc(ss->len, ss->m * sizeof(int64_t));
+			ss->seq = (uint8_t**)realloc(ss->seq, ss->m * sizeof(uint8_t*));
+		}
+		full = (char*)malloc(strlen(nm) + 2);
+		if (strncmp(nm, taxon, tl) == 0 && nm[tl] == '_') strcpy(full, nm);
+		else sprintf(full, "%s_%s", taxon, nm);
+		ss->name[ss->n] = full, ss->len[ss->n] = len;
+		ss->seq[ss->n] = (uint8_t*)malloc(len + 1);
+		for (x = 0; x < len; x += QI_CHUNK) {
+			if (nc == mc) {
+				mc = mc? mc * 2 : 1024;
+				jsid = (int64_t*)realloc(jsid, mc * 8), st = (int64_t*)realloc(st, mc * 8), en = (int64_t*)realloc(en, mc * 8);
+				dst = (uint8_t**)realloc(dst, mc * sizeof(uint8_t*));
+			}
+			jsid[nc] = j, st[nc] = x, en[nc] = x + QI_CHUNK < len? x + QI_CHUNK : len, dst[nc] = ss->seq[ss->n] + x, ++nc;
+		}
+		ss->n++;
+	}
+	c.f = f, c.isa = isa, c.jsid = jsid, c.st = st, c.en = en, c.dst = dst, c.err = 0;
+	kt_for(n_threads, qi_worker, &c, nc);
+	free(jsid); free(st); free(en); free(dst);
+	return c.err? -1 : 0;
+}
+
+int main_asmqc_idx(int argc, char *argv[])
+{
+	ketopt_t o = KETOPT_INIT;
+	qc_opt_t opt;
+	char *ref_prefix = 0, *ref_pfx, *isa_fn = 0, *list_fn = 0, *buf;
+	int32_t c, n_threads = 8, ret = 0, header_done = 0, use_mmap = 1, a;
+	int64_t i, j, n_tax = 0, m_tax = 0;
+	char **tax = 0;
+	rb3_sid_t *sid;
+	rb3_fmi_t f;
+	rb3_isa_t *isa;
+	qf_seqs_t ref;
+	qf_tab_t T;
+	uint8_t **any;
+	double t0 = rb3_realtime();
+	static ko_longopt_t lopts[64];
+
+	{ // asmqc's long options plus --isa / --lines / --no-mmap
+		int32_t n = 0;
+		while (qc_long_options[n].name) lopts[n] = qc_long_options[n], ++n;
+		lopts[n].name = "isa", lopts[n].has_arg = ko_required_argument, lopts[n++].val = 401;
+		lopts[n].name = "lines", lopts[n].has_arg = ko_required_argument, lopts[n++].val = 402;
+		lopts[n].name = "no-mmap", lopts[n].has_arg = ko_no_argument, lopts[n++].val = 403;
+		lopts[n].name = 0;
+	}
+	qc_opt_init(&opt);
+	qa_env_init();
+	opt.stride = 200;
+	while ((c = ketopt(&o, argc, argv, 1, "k:s:t:h:n:", lopts)) >= 0) {
+		if (c == 401) isa_fn = o.arg;
+		else if (c == 402) list_fn = o.arg;
+		else if (c == 403) use_mmap = 0;
+		else qc_opt_parse1(&opt, c, o.arg, &n_threads, &ref_prefix);
+	}
+	if (argc - o.ind < 1 || ref_prefix == 0) {
+		fprintf(stderr, "Usage: ropebwt3 asmqc-idx --ref-prefix=STR [options] <idx.fmd> [taxon ...]\n");
+		fprintf(stderr, "asmqc-fa (pairwise QC, --gvcf variant calls) for assemblies inside a ropebwt3 index, no FASTA needed.\n");
+		fprintf(stderr, "Sequences are extracted from the FMD with <idx.fmd>.len.gz and the entry points (.isa, else derived\n");
+		fprintf(stderr, "from <idx.fmd>.ssa). Taxon = sequence name up to the first '_'. Without taxa or --lines: every\n");
+		fprintf(stderr, "taxon except the reference, in index order. Output is identical to asmqc-fa on the FASTAs the\n");
+		fprintf(stderr, "index was built from. gVCFs are plain text: compress with `bgzip -@4 X.g.vcf && bcftools index X.g.vcf.gz`.\n");
+		fprintf(stderr, "Options:\n");
+		fprintf(stderr, "  --ref-prefix STR  reference taxon (sequences named STR_*), e.g. B73 [required]\n");
+		fprintf(stderr, "  --lines FILE      taxa to call, one per line\n");
+		fprintf(stderr, "  --isa FILE        entry points [<idx.fmd>.isa, else derived from <idx.fmd>.ssa]\n");
+		fprintf(stderr, "  --no-mmap         read the FMD into memory instead of mmap\n");
+		qc_opt_usage(&opt, n_threads);
+		fprintf(stderr, "Memory: the FMD (mmap, shared between processes) + one assembly and the reference (~8-10 GB for maize).\n");
+		return 1;
+	}
+	if (opt.k > 1000 || opt.k < 16) { fprintf(stderr, "ERROR: -k must be in [16,1000]\n"); return 1; }
+	buf = (char*)calloc(strlen(argv[o.ind]) + 16, 1);
+	sid = rb3_sid_read(strcat(strcpy(buf, argv[o.ind]), ".len.gz"));
+	if (sid == 0 || sid->n_seq == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", buf); return 1; }
+	memset(&f, 0, sizeof(f));
+	rb3_fmi_restore(&f, argv[o.ind], use_mmap);
+	if (f.e == 0 && f.r == 0) { fprintf(stderr, "ERROR: failed to load the FM-index '%s'\n", argv[o.ind]); return 1; }
+	if (f.acc[1] != sid->n_seq * 2) { fprintf(stderr, "ERROR: the index has %ld strings but .len.gz lists %ld sequences\n", (long)f.acc[1], (long)sid->n_seq); return 1; }
+	if (isa_fn) isa = rb3_isa_restore(isa_fn);
+	else {
+		FILE *fp;
+		strcat(strcpy(buf, argv[o.ind]), ".isa");
+		if ((fp = fopen(buf, "rb")) != 0) { fclose(fp); isa = rb3_isa_restore(buf); }
+		else isa = rb3_isa_from_ssa_file(strcat(strcpy(buf, argv[o.ind]), ".ssa"), sid->n_seq, sid->len, 12, RB3_ISA_FWD);
+	}
+	if (isa == 0 || rb3_isa_check_fmi(isa, &f) < 0) { fprintf(stderr, "ERROR: no usable entry points (.isa/.ssa) for this index\n"); return 1; }
+	fprintf(stderr, "[M::%s::%.1f] index loaded: %ld sequences\n", __func__, rb3_realtime() - t0, (long)sid->n_seq);
+	// taxa in index order
+	for (i = 0; i < sid->n_seq; ++i) {
+		const char *nm = sid->name[i], *u = strchr(nm, '_');
+		int32_t l = u? (int32_t)(u - nm) : (int32_t)strlen(nm);
+		if (n_tax > 0 && (int32_t)strlen(tax[n_tax - 1]) == l && strncmp(tax[n_tax - 1], nm, l) == 0) continue;
+		for (j = 0; j < n_tax; ++j) if ((int32_t)strlen(tax[j]) == l && strncmp(tax[j], nm, l) == 0) break;
+		if (j < n_tax) continue;
+		if (n_tax == m_tax) m_tax = m_tax? m_tax * 2 : 64, tax = (char**)realloc(tax, m_tax * sizeof(char*));
+		tax[n_tax] = (char*)calloc(l + 1, 1), memcpy(tax[n_tax], nm, l), ++n_tax;
+	}
+	// reference
+	{
+		int64_t *idx = (int64_t*)malloc(sid->n_seq * 8), n = 0;
+		size_t pl = strlen(ref_prefix);
+		for (i = 0; i < sid->n_seq; ++i)
+			if (strncmp(sid->name[i], ref_prefix, pl) == 0 && sid->name[i][pl] == '_') idx[n++] = i;
+		if (n == 0) { fprintf(stderr, "ERROR: no sequence named %s_*\n", ref_prefix); return 1; }
+		memset(&ref, 0, sizeof(ref));
+		if (qi_load(&f, isa, sid, idx, n, ref_prefix, &ref, n_threads) < 0) { fprintf(stderr, "ERROR: extraction failed for the reference\n"); return 1; }
+		free(idx);
+	}
+	fprintf(stderr, "[M::%s::%.1f] extracted reference %s: %d sequences\n", __func__, rb3_realtime() - t0, ref_prefix, ref.n);
+	ref_pfx = (char*)malloc(strlen(ref_prefix) + 2);
+	sprintf(ref_pfx, "%s_", ref_prefix);
+	any = qf_prepare_ref(&opt, &T, &ref, n_threads, t0);
+	// selected taxa
+	{
+		char **want = 0;
+		int64_t n_want = 0, m_want = 0;
+		if (list_fn) {
+			FILE *fp = fopen(list_fn, "r");
+			char line[4096];
+			if (fp == 0) { fprintf(stderr, "ERROR: cannot read '%s'\n", list_fn); return 1; }
+			while (fgets(line, sizeof(line), fp)) {
+				char *p = line + strcspn(line, " \t\r\n");
+				*p = 0;
+				if (line[0] == 0 || line[0] == '#') continue;
+				if (n_want == m_want) m_want = m_want? m_want * 2 : 64, want = (char**)realloc(want, m_want * sizeof(char*));
+				want[n_want++] = strdup(line);
+			}
+			fclose(fp);
+		}
+		for (a = o.ind + 1; a < argc; ++a) {
+			if (n_want == m_want) m_want = m_want? m_want * 2 : 64, want = (char**)realloc(want, m_want * sizeof(char*));
+			want[n_want++] = strdup(argv[a]);
+		}
+		if (n_want == 0) for (j = 0; j < n_tax; ++j) if (strcmp(tax[j], ref_prefix) != 0) {
+			if (n_want == m_want) m_want = m_want? m_want * 2 : 64, want = (char**)realloc(want, m_want * sizeof(char*));
+			want[n_want++] = strdup(tax[j]);
+		}
+		for (a = 0; a < n_want; ++a) {
+			int64_t *idx = (int64_t*)malloc(sid->n_seq * 8), n = 0;
+			size_t tl = strlen(want[a]);
+			qf_seqs_t as;
+			double t1 = rb3_realtime();
+			if (strcmp(want[a], ref_prefix) == 0) { fprintf(stderr, "[W::%s] skipping the reference %s\n", __func__, want[a]); free(idx); continue; }
+			for (i = 0; i < sid->n_seq; ++i)
+				if (strncmp(sid->name[i], want[a], tl) == 0 && sid->name[i][tl] == '_') idx[n++] = i;
+			if (n == 0) { fprintf(stderr, "ERROR: no sequence named %s_* in the index\n", want[a]); ret = 1; free(idx); continue; }
+			memset(&as, 0, sizeof(as));
+			if (qi_load(&f, isa, sid, idx, n, want[a], &as, n_threads) < 0) { fprintf(stderr, "ERROR: extraction failed for %s\n", want[a]); ret = 1; free(idx); qf_seqs_free(&as); continue; }
+			fprintf(stderr, "[M::%s::%.1f] %s: extracted %ld sequences in %.1f s\n", __func__, rb3_realtime() - t0, want[a], (long)n, rb3_realtime() - t1);
+			ret |= qf_process(&opt, &T, &ref, any, ref_pfx, want[a], &as, n_threads, &header_done, t0);
+			qf_seqs_free(&as);
+			free(idx);
+		}
+		for (a = 0; a < n_want; ++a) free(want[a]);
+		free(want);
+	}
+	qf_finish(&T, &ref, any, t0);
+	for (j = 0; j < n_tax; ++j) free(tax[j]);
+	free(tax); free(ref_pfx); free(buf);
+	rb3_isa_destroy(isa);
+	rb3_fmi_free(&f);
+	rb3_sid_destroy(sid);
 	return ret;
 }

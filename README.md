@@ -733,6 +733,9 @@ B97     clean
 * `asmqc-fa ref.fa asm.fa...` — from FASTA: anchors, chains, and base-level alignment between anchors with
   AnchorWave's 2-piece affine gap model (ksw2). `--chains` / `--variants` write where each reference
   region went and every SNP/INS/DEL with its position.
+* `asmqc-fa --gvcf DIR ...` — per-assembly gVCF (SNP/indel records + reference blocks; unaligned = missing).
+* `asmqc-idx --ref-prefix=B73 [--lines FILE] --gvcf DIR idx.fmd [taxon ...]` — the same calls for assemblies
+  inside an index, sequence pulled from the FMD (no FASTA); output identical to `asmqc-fa` on the source FASTAs.
 * `asmqc --ref-prefix=B73 -k K -s S idx.lift idx.fmd.len.gz` — the structural part only, in seconds, from
   an existing index's `.lift` (no SNPs).
 * `scripts/asmqc_summary.py`, `scripts/asmqc_vs_anchorwave.py` — review flags; agreement with
