@@ -844,6 +844,59 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 	}
 }
 
+
+/* --homology, gap level: the seed-split path can cut a gap so that a reference block and its diverged homologous
+ * assembly copy end up in different sub-segments (one deleted, the other inserted). Chain all shared k-mers of the
+ * whole gap (repeats included), keep dense runs of the chain as candidate blocks (>= qa_homo_len on both sides,
+ * consecutive k-mers <= 100 bp apart), align each with AnchorWave's scoring (kept if identity >= qa_homo_id and it
+ * beats replacing it), align the stretches between blocks with the usual heuristics, and keep this alignment of the
+ * gap only if its total AnchorWave penalty is below the usual one. Returns 1 if it was kept (states/stats written). */
+static int qa_homo_gap(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0)
+{
+	int32_t k = qa_homo_k < 9? 9 : qa_homo_k > 17? 17 : qa_homo_k;
+	int64_t ns, *sr = 0, *sa = 0, i, j, n_blk = 0, *bl = 0, pr, pa, n_v0, n_gi0, n_gp0, used = 0;
+	qa_stat_t t1, t2;
+	qa_realn_opt_t o;
+	ns = qa_chain_kmers_p(R, lr, A, la, b, k, qa_homo_occ, 0.0, &sr, &sa);
+	if (ns <= 0) { free(sr); free(sa); return 0; }
+	bl = (int64_t*)malloc(ns * 4 * sizeof(int64_t));
+	for (i = 0; i < ns; i = j + 1) { // dense runs of the chain
+		for (j = i; j + 1 < ns && sr[j + 1] - sr[j] <= 100 && sa[j + 1] - sa[j] <= 100; ++j) {}
+		if (sr[j] + k - sr[i] >= qa_homo_len && sa[j] + k - sa[i] >= qa_homo_len)
+			bl[n_blk * 4] = sr[i], bl[n_blk * 4 + 1] = sr[j] + k, bl[n_blk * 4 + 2] = sa[i], bl[n_blk * 4 + 3] = sa[j] + k, ++n_blk;
+	}
+	free(sr); free(sa);
+	if (n_blk == 0) { free(bl); return 0; }
+	n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
+	memset(&t1, 0, sizeof(t1)); memset(&t2, 0, sizeof(t2));
+	qa_align(R, lr, A, la, 0, b, &t1, r0); // the usual alignment, for its penalty
+	b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0;
+	o = *qa_realn_opt();
+	o.dry = 0, o.force = 0, o.minid = qa_homo_id, o.b0 = 200, o.bf = 0.05, o.log = 0;
+	for (i = 0, pr = pa = 0; i < n_blk; ++i) {
+		int64_t rs = bl[i * 4], re = bl[i * 4 + 1], as = bl[i * 4 + 2], ae = bl[i * 4 + 3], mark = b->n_v;
+		int64_t gi = b->n_gi, gp = b->n_gp;
+		qa_stat_t tb; memset(&tb, 0, sizeof(tb));
+		if (rs < pr || as < pa) continue;
+		if (qa_ksw_try(R + rs, re - rs, A + as, ae - as, b, &tb, r0 + rs, &o, 1) != 1) { b->n_v = mark, b->n_gi = gi, b->n_gp = gp; free(tb.hist); continue; }
+		qa_align(R + pr, rs - pr, A + pa, as - pa, 1, b, &t2, r0 + pr);
+		qa_stat_add(&t2, &tb); free(tb.hist);
+		pr = re, pa = ae, ++used;
+	}
+	if (used > 0) qa_align(R + pr, lr - pr, A + pa, la - pa, 1, b, &t2, r0 + pr);
+	free(bl);
+	if (used > 0 && t2.pen < t1.pen) {
+		qa_stat_add(st, &t2);
+		__sync_fetch_and_add(&qa_homo_n[0], used); __sync_fetch_and_add(&qa_homo_n[1], lr);
+		free(t1.hist); free(t2.hist);
+		return 1;
+	}
+	if (used > 0) __sync_fetch_and_add(&qa_homo_n[2], 1);
+	b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; // the caller re-runs the usual alignment (it overwrites the states)
+	free(t1.hist); free(t2.hist);
+	return 0;
+}
+
 /* Compare the gap between consecutive chain anchors u -> v (reference ascending). */
 static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc, int64_t vr, int64_t vc, int strand, int32_t k,
 				   qa_buf_t *b, qa_stat_t *st)
@@ -880,6 +933,7 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 			// 0 (too large) or -2 (below the identity floor): the usual breakpoint / seed path
 		}
 	}
+	if (qa_homo_on > 0 && lr >= qa_homo_len && la >= qa_homo_len && qa_homo_gap(R, lr, A, la, b, st, ur + k)) return;
 	qa_align(R, lr, A, la, 0, b, st, ur + k);
 }
 
