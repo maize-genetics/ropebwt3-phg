@@ -9,6 +9,10 @@
 > [GRITS pipeline](#grits); [docs/grits-overview.md](docs/grits-overview.md) summarises
 > them in plain language. The original code and license are unchanged — see
 > [`LICENSE.txt`](LICENSE.txt) and [`NOTICE`](NOTICE).
+>
+> **Claude Code skill:** [`.claude/skills/ropebwt3-phg/`](.claude/skills/ropebwt3-phg/SKILL.md) walks through
+> building and extending an index, assembly QC, `refmap` for GRITS, `extract` and troubleshooting, with a
+> resumable index-build script.
 
 ## <a name="start"></a>Getting Started
 ```sh
