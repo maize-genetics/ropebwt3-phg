@@ -1,5 +1,6 @@
 # Validation against AnchorWave (7 lines, 2026-12-04)
-\n(The `data/...` and `results/...` paths below are locations in the project where this validation was run, kept as a record; they are not needed to use the scripts.)
+
+(The `data/...` and `results/...` paths below are locations in the project where this validation was run, kept as a record; they are not needed to use the scripts.)
 
 Lines: Oh43 (NAM) and Oh43 (CAAS-FIL) as the duplicated-genotype pair, CML103 (tropical NAM), A188, Mo17 (CAU-2),
 Ia453 (fragmented, 8,450 contigs), BS16 (QIN). Prescreen input = the asmqc gVCFs in
