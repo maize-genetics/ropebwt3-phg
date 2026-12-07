@@ -18,6 +18,9 @@ No AnchorWave, no assembly FASTA, no deep-learning model.
 | `awscore_runs.c` | quick forced global alignment under AnchorWave's scoring (ksw2), used for the replacement ESTIMATE columns |
 | `prescreen_from_index.sh` | one command from an existing ropebwt3 pangenome index (runs `asmqc-idx`, then the prescreen) |
 | `run_lines.sh` | many lines in parallel from existing asmqc gVCFs (optionally + validation) |
+| `prescreen_from_fasta.sh` | many assembly FASTAs vs one reference FASTA: asmqc-fa -> gVCF -> prescreen `--bed` -> recurrence (+ gene matrix), resumable |
+| `recurrence_bed.py` | many `<line>.flagged.bed` of one reference -> per-segment count of lines flagged (+ merged regions flagged in >= N lines) |
+| `run_table.py` | one row per line of a `prescreen_from_fasta.sh` run: gVCF coverage, flagged n/bp per class, wall time + peak RSS per step |
 | `gene_matrix.py` | genes x assemblies matrix of the per-gene score |
 | `eval_aw.py`, `summarize.py` | validation against AnchorWave gVCFs (truth runs, recall/precision, run character, estimate reliability) |
 
@@ -68,6 +71,40 @@ join of the per-gene tables (seconds), so it is written automatically when a GFF
 
 Genome-wide mode (no `--gff`) is slower and larger: 6-16 min and 3-6.5 GB per assembly on the loaded machine
 (chr10 alone 16 s / 1.4 GB when the machine was quieter).
+
+### Many assembly FASTAs vs one reference FASTA
+
+```sh
+prescreen_from_fasta.sh -r REF.fa[.gz] -n REF_NAME -l lines.tsv -o OUT -t 16 -j 4 [-g REF.gff3[.gz]] [-m rename.tsv] [-M 5] [-D] \
+    -b /path/to/ropebwt3 -p python -B bcftools -Z bgzip
+```
+
+`lines.tsv` = `name<TAB>fasta` (names dash-only: asmqc takes the taxon from the file name up to the first '.', and
+'_' separates taxon from chromosome; the FASTA is symlinked as `OUT/in/<name>.fa`). One `asmqc-fa` per line (the
+reference is re-read each time, ~15 s for a 650 Mb genome; `asmqc-fa` also accepts several assemblies per call).
+Writes `OUT/prescreen/<name>.vs-<REF>.{flagged.bed,intervals.tsv,windows.tsv,summary.json[,genes.tsv]}`,
+`OUT/gvcf/`, `OUT/chains/`, `OUT/qc/`, `OUT/logs/*.time` (`/usr/bin/time -v` per step), `OUT/recurrence.vs-<REF>.bed`
+and with `-g` `OUT/gene_by_line_score.vs-<REF>.tsv`. Resumable: lines with `OUT/done/<name>.done` are skipped.
+`-D` deletes each gVCF after its prescreen.
+
+**Chromosome names must agree.** asmqc calls a chain syntenic (and writes gVCF records for it) only when the
+assembly and reference chromosome labels match after dropping a case-insensitive `chr` prefix and leading zeros
+(`chr01` == `Chr1` == `1`, but `Chromosome01` != `chr01` and accession names like `GWHERLK00000002` never match).
+Check `qc.tsv` (`frac_mapped` ~0 and every chain classed `scaffold` = mismatch). Fix by renamed copies of the
+FASTAs; for a renamed reference give `-m` (`name_in_REF.fa<TAB>original_name`): the gVCF and chains are renamed back
+while compressing, so all outputs are in the original reference names (and match its GFF).
+
+### Recurrence across lines
+
+```sh
+recurrence_bed.py -o recurrence.vs-REF.bed [--min-lines N | --min-frac F] A.vs-REF.flagged.bed B.vs-REF.flagged.bed ...
+```
+
+Cuts the reference into segments of constant coverage and writes those flagged in >= 1 line: chrom, start, end,
+n_lines, frac_lines, n_snp_cluster, n_deletion, n_replacement (each line counted once per segment, even where its
+own intervals overlap). With `--min-lines`/`--min-frac` also `recurrence.vs-REF.min<N>.bed` = merged regions
+flagged in >= N lines (chrom, start, end, max_n_lines). Refuses files whose `# reference` headers differ.
+Pure python, no dependencies.
 
 ## Outputs
 

@@ -49,7 +49,8 @@ def parse_gff(path, biotypes, chroms):
                                   name=kv.get("Name", kv.get("gene", gid)).split(" ")[0])
             elif t in ("mRNA", "transcript", "lnc_RNA") and "Parent" in kv:
                 rna2gene[kv["ID"]] = kv["Parent"]
-            elif t in ("CDS", "exon") and "Parent" in kv:
+            elif t in ("CDS", "exon", "five_prime_UTR", "three_prime_UTR", "UTR") and "Parent" in kv:
+                # UTR features count as exon (Phytozome GFFs carry CDS + UTR rows but no exon rows)
                 (cds if t == "CDS" else exon).setdefault(kv["Parent"], []).append((int(f[3]), int(f[4])))
     gcds, gexon = {}, {}
     for d, out in ((cds, gcds), (exon, gexon)):
@@ -325,7 +326,10 @@ def main():
                     help="gene = whole gene body (default); cds = CDS only; flank = gene body +- --flank bp")
     ap.add_argument("--flank", type=int, default=1000)
     ap.add_argument("--biotypes", default="protein_coding", help="comma list of gene_biotype values; 'all' = every gene")
-    ap.add_argument("--chroms", default=",".join(f"chr{i}" for i in range(1, 11)))
+    ap.add_argument("--chroms", default=",".join(f"chr{i}" for i in range(1, 11)),
+                    help="reference sequences to screen: comma list, 'all' (every ##contig of the gVCF, header order), "
+                         "'covered' (every contig with at least one gVCF record) or @FILE (one name per line) "
+                         "[chr1..chr10, maize B73]")
     ap.add_argument("--chains", help="asmqc --chains TSV of the same run (optional; marks unaligned bases placed elsewhere)")
     ap.add_argument("--ref-prefix", default="B73")
     ap.add_argument("--similar-ratio", type=float, default=0.5,
@@ -340,9 +344,21 @@ def main():
     ap.add_argument("--score-classes", default="replacement_similar_length,snp_cluster",
                     help="classes whose genic bp make up the gene score")
     ap.add_argument("--bcftools", default="bcftools")
+    ap.add_argument("--whole-genome", action="store_true",
+                    help="with --gff: screen whole chromosomes (like no --gff) but still annotate intervals with genes "
+                         "and write OUT.genes.tsv (genes column of intervals/BED filled; genic_bp = screened bp)")
+    ap.add_argument("--bed", action="store_true",
+                    help="also write OUT.flagged.bed: the recommended flag set (snp_cluster meeting --bed-cluster, "
+                         "deletion / replacement_* with reference length >= --bed-min-indel)")
+    ap.add_argument("--bed-min-indel", type=int, default=10, help="min reference bp of a flagged deletion/replacement [10]")
+    ap.add_argument("--bed-cluster", default="5in10", help="snp_cluster setting (label in settings_met) to flag [5in10]")
+    ap.add_argument("--line-name", help="line label written into OUT.flagged.bed [gVCF sample name, else file name]")
+    ap.add_argument("--ref-name", help="reference label written into OUT.flagged.bed [--ref-prefix]")
     a = ap.parse_args()
     t0 = time.time()
-    chroms = a.chroms.split(",")
+    chroms = resolve_chroms(a.chroms, a.bcftools, a.gvcf)
+    if a.bed and a.bed_cluster not in {f"{k}in{w}" for k, w in parse_cluster_settings(a.clusters)}:
+        sys.exit(f"--bed-cluster {a.bed_cluster} is not one of the --clusters settings ({a.clusters})")
     biot = None if a.biotypes == "all" else set(a.biotypes.split(","))
     clusters = parse_cluster_settings(a.clusters)
     kmax_w = max(w for _, w in clusters)
@@ -351,12 +367,15 @@ def main():
     if a.gff:
         genes, gcds, gexon = parse_gff(a.gff, biot, set(chroms))
         per_gene, regions = genic_regions(genes, gcds, a.genic, a.flank)
-    else:                                   # genome-wide: whole reference chromosomes from the gVCF header
+        print(f"{len(genes)} genes loaded from {a.gff} ({len(per_gene)} with genic bases)", file=sys.stderr)
+    else:
         genes, gcds, gexon, per_gene = {}, {}, {}, {}
+    if not a.gff or a.whole_genome:         # genome-wide: whole reference chromosomes from the gVCF header
         hdr = subprocess.run([a.bcftools, "view", "-h", a.gvcf], capture_output=True, text=True, check=True).stdout
         clen = {m.group(1): int(m.group(2)) for m in re.finditer(r"##contig=<ID=([^,>]+),length=(\d+)", hdr)}
         regions = {c: [[1, clen[c]]] for c in chroms if c in clen}
-        a.genic = "genome"
+        if not a.gff:
+            a.genic = "genome"
     win_rows = []
     WCLS = ["replacement_similar_length", "replacement_other", "deletion", "unaligned", "inverted_aligned", "snp_cluster"]
     score_classes = set(a.score_classes.split(","))
@@ -564,7 +583,8 @@ def main():
     hdr = {"cls": "class"}
     with open(a.out_prefix + ".intervals.tsv", "w") as fo:
         fo.write("\t".join(hdr.get(c, c) for c in cols) + "\n")
-        for r in sorted(iv_rows, key=lambda r: (chroms.index(r["chrom"]), r["start"], r["end"])):
+        corder = {c: i for i, c in enumerate(chroms)}
+        for r in sorted(iv_rows, key=lambda r: (corder[r["chrom"]], r["start"], r["end"])):
             fo.write("\t".join(str(r.get(c, ".")) for c in cols) + "\n")
     if gene_rows:
         gcols = list(gene_rows[0].keys())
@@ -582,15 +602,73 @@ def main():
         fo.write("chrom\tpos\tinterval_id\n")
         for c, p, i in pred_rows:
             fo.write(f"{c}\t{p}\t{i}\n")
-    summ = dict(gvcf=a.gvcf, genic=a.genic, flank=a.flank, biotypes=a.biotypes, n_genes=len(gene_rows),
-                genic_bp=int(sum(r["genic_bp"] for r in gene_rows)) if gene_rows else int(sum(e - s + 1 for v in regions.values() for s, e in v)), intervals=counts, n_pred_snps=len(pred_rows),
+    summ = dict(gvcf=a.gvcf, genic=a.genic, whole_genome=bool(a.whole_genome or not a.gff), n_genes_loaded=len(genes), flank=a.flank, biotypes=a.biotypes, n_genes=len(gene_rows),
+                genic_bp=int(sum(r["genic_bp"] for r in gene_rows)) if gene_rows else int(sum(e - s + 1 for v in regions.values() for s, e in v)), screened_bp=int(sum(e - s + 1 for v in regions.values() for s, e in v)), intervals=counts, n_pred_snps=len(pred_rows),
                 clusters=a.clusters, similar_ratio=a.similar_ratio, score_classes=a.score_classes)
+    if a.bed:
+        summ["flagged_bed"] = write_flagged_bed(a, iv_rows, chroms)
     if a.peaks:
         summ["peaks"] = overlap_peaks(a.peaks, iv_rows, a.out_prefix + ".peaks.tsv")
     summ["seconds"] = round(time.time() - t0, 1)
     summ["max_rss_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6, 2)
     json.dump(summ, open(a.out_prefix + ".summary.json", "w"), indent=1)
     print(json.dumps(summ, indent=1), file=sys.stderr)
+
+
+def resolve_chroms(spec, bcftools, gvcf):
+    """--chroms: comma list, 'all' (gVCF ##contig lines), 'covered' (contigs with records) or @FILE."""
+    if spec.startswith("@"):
+        return [l.split()[0] for l in open(spec[1:]) if l.strip() and not l.startswith("#")]
+    if spec in ("all", "covered"):
+        hdr = subprocess.run([bcftools, "view", "-h", gvcf], capture_output=True, text=True, check=True).stdout
+        names = re.findall(r"##contig=<ID=([^,>]+)", hdr)
+        if spec == "covered":
+            idx = subprocess.run([bcftools, "index", "-s", gvcf], capture_output=True, text=True, check=True).stdout
+            have = {l.split("\t")[0] for l in idx.splitlines() if l}
+            names = [c for c in names if c in have]
+        return names
+    return spec.split(",")
+
+
+def gvcf_sample(bcftools, gvcf):
+    try:
+        out = subprocess.run([bcftools, "query", "-l", gvcf], capture_output=True, text=True, check=True).stdout.split()
+        return out[0] if out else None
+    except Exception:
+        return None
+
+
+def write_flagged_bed(a, iv_rows, chroms):
+    """recommended flag set as BED6 + line, reference, genes, class_detail; '#' header makes the file self-identifying."""
+    line = a.line_name or gvcf_sample(a.bcftools, a.gvcf) or re.sub(r"(\.g)?\.vcf(\.gz)?$", "", os.path.basename(a.gvcf))
+    ref = a.ref_name or a.ref_prefix
+    rows = []
+    for r in iv_rows:
+        c, ln = r["cls"], r["end"] - r["start"]
+        if c == "snp_cluster" and a.bed_cluster in str(r.get("settings_met", "")).split(","):
+            name = "snp_cluster"
+        elif c == "deletion" and ln >= a.bed_min_indel:
+            name = "deletion"
+        elif c.startswith("replacement") and ln >= a.bed_min_indel:
+            name = "replacement"
+        else:
+            continue
+        rows.append((r["chrom"], r["start"], r["end"], name, r.get("genes", "."), c))
+    order = {c: i for i, c in enumerate(chroms)}
+    rows.sort(key=lambda x: (order.get(x[0], len(order)), x[0], x[1], x[2]))
+    out = a.out_prefix + ".flagged.bed"
+    n = {}
+    with open(out, "w") as fo:
+        fo.write(f"# line\t{line}\n# reference\t{ref}\n")
+        fo.write(f"# flags\tsnp_cluster with {a.bed_cluster} (settings_met); deletion and replacement_* with reference "
+                 f"length (end-start) >= {a.bed_min_indel} bp\n")
+        fo.write(f"# source\t{os.path.abspath(a.gvcf)}\n")
+        fo.write(f"# script\t{os.path.abspath(__file__)} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        fo.write("#chrom\tstart\tend\tname\tscore\tstrand\tline\treference\tgenes\tclass_detail\n")
+        for c, s, e, nm, g, cd in rows:
+            fo.write(f"{c}\t{s}\t{e}\t{nm}\t0\t.\t{line}\t{ref}\t{g or '.'}\t{cd}\n")
+            d = n.setdefault(nm, [0, 0]); d[0] += 1; d[1] += e - s
+    return {k: {"n": v[0], "bp": v[1]} for k, v in n.items()}
 
 
 def overlap_peaks(path, iv_rows, out):

@@ -11,11 +11,12 @@ import pandas as pd
 ap = argparse.ArgumentParser()
 ap.add_argument("--run-dir", required=True); ap.add_argument("--lines", required=True); ap.add_argument("--out", required=True)
 ap.add_argument("--column", default="score")
+ap.add_argument("--suffix", default="", help="file name suffix after the line name, e.g. '.vs-REF' for <line>.vs-REF.genes.tsv")
 a = ap.parse_args()
 lines = [l.strip() for l in open(a.lines) if l.strip()]
 M = None
 for L in lines:
-    g = pd.read_csv(f"{a.run_dir}/{L}.genes.tsv", sep="\t", usecols=["gene_id", "gene_name", "chrom", "start", "end", a.column])
+    g = pd.read_csv(f"{a.run_dir}/{L}{a.suffix}.genes.tsv", sep="\t", usecols=["gene_id", "gene_name", "chrom", "start", "end", a.column])
     g = g.rename(columns={a.column: L}).set_index(["gene_id", "gene_name", "chrom", "start", "end"])
     M = g if M is None else M.join(g, how="outer")
 M = M.fillna(0)
