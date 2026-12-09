@@ -351,7 +351,7 @@ static void test_homology(void)
 {
 	qa_buf_t b; memset(&b, 0, sizeof(b));
 	uint8_t *R = (uint8_t*)malloc(8000), *A = (uint8_t*)malloc(8000), *H = (uint8_t*)malloc(2000);
-	int64_t i, n_al, n_snp, n_del, lr, la, h_snp = 0;
+	int64_t i, n_al, n_snp, n_del, lr, la, h_snp = 0, n_apos_bad = 0;
 	qa_stat_t st;
 	qa_homo_on = 1, qa_homo_len = 300, qa_homo_id = 0.85, qa_homo_k = 13;
 	// R = 2 kb unrelated + H (1.5 kb) + 1 kb unrelated; A = 2.5 kb unrelated + H' (~8% substitutions, two 2-bp indels) + 0.7 kb unrelated
@@ -364,12 +364,18 @@ static void test_homology(void)
 	}
 	rand_seq(A + la, 700); la += 700;
 	b.gst_len = 10000; b.gst = (uint8_t*)calloc(b.gst_len, 1);
+	b.gas32 = (uint32_t*)calloc(b.gst_len, sizeof(uint32_t)); b.ga_base = A, b.ga_c0 = 0, b.ga_dir = 1; // assembly coordinates = offsets in A
 	memset(&st, 0, sizeof(st));
 	qa_homo_replace(R, lr, A, la, &b, &st, 0, 1, 0);
 	for (i = 2000, n_al = n_snp = n_del = 0; i < 3500; ++i) {
 		int v = b.gst[i] & 7;
 		n_al += (v >= QA_G_MATCH && v <= QA_G_SNP + 3), n_snp += (v >= QA_G_SNP && v <= QA_G_SNP + 3), n_del += (v == QA_G_DEL);
+		if (v >= QA_G_MATCH && v <= QA_G_SNP + 3) { // the recorded assembly position holds the called base
+			int64_t ap = qa_gas_get(&b, i);
+			if (ap < 2500 || ap >= la - 700 || A[ap] != (v == QA_G_MATCH? R[i] : v - 1)) ++n_apos_bad;
+		}
 	}
+	CHECK(n_apos_bad == 0, "gvcf: the assembly position recorded for every aligned reference base holds the called base");
 	CHECK(n_al >= 1400 && n_snp >= h_snp * 8 / 10 && n_snp <= h_snp * 12 / 10, "homology: the diverged homologous block inside a replacement is aligned (SNPs ~ planted)");
 	for (i = 0, n_del = 0; i < 1900; ++i) n_del += ((b.gst[i] & 7) == QA_G_DEL);
 	CHECK(n_del >= 1800, "homology: the unrelated left flank stays deleted");
@@ -393,6 +399,7 @@ static void test_homology(void)
 	free(st.hist);
 	qa_homo_on = 0, qa_homo_id = 0.85;
 	free(b.gst); b.gst = 0;
+	free(b.gas32); b.gas32 = 0;
 	free(R); free(A); free(H); qa_buf_free(&b);
 }
 

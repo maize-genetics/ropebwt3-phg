@@ -100,6 +100,11 @@ typedef struct {
 	uint8_t gst_flag;                        // QA_G_MINUS / QA_G_NONDOM of the chain being aligned
 	int gst_off;                             // > 0: do not record (ambiguous overlapping-anchor gaps)
 	struct qa_gins_s *gi; int64_t n_gi, m_gi; // insertions: assembly bases before a reference position
+	// --gvcf assembly coordinates (ASM_Start / ASM_End): 0-based forward-strand assembly position of every aligned
+	// reference base (parallel to gst; 32-bit unless the assembly sequence is >= 4 Gb)
+	uint32_t *gas32; int64_t *gas64;
+	// the assembly segment being aligned: oriented index i of ga_base is forward assembly position ga_c0 + ga_dir * i
+	const uint8_t *ga_base; int64_t ga_c0; int ga_dir;
 	uint8_t *gpool; int64_t n_gp, m_gp;      // their sequences (nt6)
 } qa_buf_t;
 #define QA_VSNP 0
@@ -115,7 +120,14 @@ typedef struct {
 #define QA_G_UNK   7   // aligned to or containing N: no call
 #define QA_G_MINUS  0x40 // aligned on the assembly's reverse strand
 #define QA_G_NONDOM 0x80 // from a chain against the chromosome's dominant orientation (an inversion)
-typedef struct qa_gins_s { int64_t pos, off, len; } qa_gins_t; // inserted before reference pos
+typedef struct qa_gins_s { // inserted before reference pos
+	int64_t pos, off, len;
+	int64_t apos; int32_t adir; // forward assembly position of its first base (reference orientation); +1 / -1 for the following ones
+} qa_gins_t;
+
+static inline int64_t qa_gas_get(const qa_buf_t *b, int64_t pos) { return b->gas32? (int64_t)b->gas32[pos] : b->gas64[pos]; }
+static inline void qa_gas_set(qa_buf_t *b, int64_t pos, int64_t a) { if (b->gas32) b->gas32[pos] = (uint32_t)a; else if (b->gas64) b->gas64[pos] = a; }
+static inline int64_t qa_gas_of(const qa_buf_t *b, const uint8_t *ap) { return b->ga_c0 + b->ga_dir * (int64_t)(ap - b->ga_base); }
 
 static inline void qa_gset(qa_buf_t *b, int64_t pos, int64_t len, uint8_t v)
 {
@@ -125,10 +137,25 @@ static inline void qa_gset(qa_buf_t *b, int64_t pos, int64_t len, uint8_t v)
 	if (len > 0) memset(b->gst + pos, v | b->gst_flag, len);
 }
 
-static inline void qa_gset1(qa_buf_t *b, int64_t pos, uint8_t r, uint8_t a) // one aligned column
+// a run of exact matches: reference pos + i <-> forward assembly position a0 + dir * i
+static inline void qa_gset_match(qa_buf_t *b, int64_t pos, int64_t len, int64_t a0, int dir)
 {
+	int64_t i;
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0) return;
+	if (pos < 0) len += pos, a0 -= dir * pos, pos = 0;
+	if (pos + len > b->gst_len) len = b->gst_len - pos;
+	if (len <= 0) return;
+	memset(b->gst + pos, QA_G_MATCH | b->gst_flag, len);
+	for (i = 0; i < len; ++i) qa_gas_set(b, pos + i, a0 + dir * i);
+}
+
+static inline void qa_gset1(qa_buf_t *b, int64_t pos, uint8_t r, const uint8_t *ap) // one aligned column; ap: its assembly base
+{
+	uint8_t a;
 	if (b == 0 || b->gst == 0 || b->gst_off > 0 || pos < 0 || pos >= b->gst_len) return;
+	a = *ap;
 	b->gst[pos] = (r >= 1 && r <= 4 && a >= 1 && a <= 4? (r == a? QA_G_MATCH : QA_G_SNP + a - 1) : QA_G_UNK) | b->gst_flag;
+	qa_gas_set(b, pos, qa_gas_of(b, ap));
 }
 
 static void qa_gins(qa_buf_t *b, int64_t pos, const uint8_t *a, int64_t len)
@@ -136,6 +163,7 @@ static void qa_gins(qa_buf_t *b, int64_t pos, const uint8_t *a, int64_t len)
 	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0 || a == 0) return;
 	if (b->n_gi == b->m_gi) b->m_gi = b->m_gi? b->m_gi * 2 : 1024, b->gi = (qa_gins_t*)realloc(b->gi, b->m_gi * sizeof(qa_gins_t));
 	if (b->n_gp + len > b->m_gp) { b->m_gp = (b->n_gp + len) * 2; b->gpool = (uint8_t*)realloc(b->gpool, b->m_gp); }
+	b->gi[b->n_gi].apos = qa_gas_of(b, a), b->gi[b->n_gi].adir = b->ga_dir;
 	b->gi[b->n_gi].pos = pos, b->gi[b->n_gi].off = b->n_gp, b->gi[b->n_gi].len = len, b->n_gi++;
 	memcpy(b->gpool + b->n_gp, a, len); b->n_gp += len;
 }
@@ -253,7 +281,7 @@ static int qa_ksw(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa
 		int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
 		if (op == 0) { // M: target i, query j
 			for (z = 0; z < len; ++z, ++i, ++j) {
-				if (b->gst) qa_gset1(b, r0 + i, R[i], A[j]);
+				if (b->gst) qa_gset1(b, r0 + i, R[i], A + j);
 				if (t[i] != qs[j] && t[i] < 4 && qs[j] < 4) {
 					sp[n_snp++] = r0 + i;
 					if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0 + i, 1, 1, R[i], A[j], QA_VSNP);
@@ -574,12 +602,12 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 	for (i = 0; i < nl; ++i) {
 		int64_t r0 = sr[keep[i]], a0 = sa[keep[i]], r1 = r0 + sk, a1 = a0 + sk;
 		if (r0 < pr || a0 < pa) {
-			if (r0 - a0 == pr - pa && r1 > pr) { st->aln += r1 - pr; qa_gset(b, rb + pr, r1 - pr, QA_G_MATCH); pr = r1, pa = a1; } // same diagonal: extend
+			if (r0 - a0 == pr - pa && r1 > pr) { st->aln += r1 - pr; if (b->gst) qa_gset_match(b, rb + pr, r1 - pr, qa_gas_of(b, A + pa), b->ga_dir); pr = r1, pa = a1; } // same diagonal: extend
 			continue;
 		}
 		qa_align(R + pr, r0 - pr, A + pa, a0 - pa, depth + 1, b, st, rb + pr);
 		st->aln += sk;
-		qa_gset(b, rb + r0, sk, QA_G_MATCH); // shared k-mer: exact match
+		if (b->gst) qa_gset_match(b, rb + r0, sk, qa_gas_of(b, A + a0), b->ga_dir); // shared k-mer: exact match
 		pr = r1, pa = a1;
 	}
 	qa_align(R + pr, lr - pr, A + pa, la - pa, depth + 1, b, st, rb + pr);
@@ -648,7 +676,7 @@ static int qa_ksw_try(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 			int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
 			if (op == 0) {
 				for (z = 0; z < len; ++z, ++i, ++j) {
-					if (b->gst) qa_gset1(b, r0 + i, R[i], A[j]);
+					if (b->gst) qa_gset1(b, r0 + i, R[i], A + j);
 					if (t[i] != qs[j] && t[i] < 4 && qs[j] < 4) {
 						sp[ns++] = r0 + i;
 						if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0 + i, 1, 1, R[i], A[j], QA_VSNP);
@@ -787,7 +815,7 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 			if (R[i] != A[i] && qa_acgt(R[i]) && qa_acgt(A[i])) ++mm;
 		if (mm <= lim) {
 			st->aln += lr, st->snp += mm, st->pen += 4 * mm;
-			if (b->gst) for (i = 0; i < lr; ++i) qa_gset1(b, r0 + i, R[i], A[i]);
+			if (b->gst) for (i = 0; i < lr; ++i) qa_gset1(b, r0 + i, R[i], A + i);
 			if (mm) {
 				int64_t *sp = (int64_t*)malloc(mm * sizeof(int64_t)), n = 0;
 				for (i = 0; i < lr; ++i)
@@ -896,7 +924,7 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 {
 	int64_t lr = vr - (ur + k), la, i;
 	const uint8_t *R = rs + ur + k, *A;
-	if (strand == 0) la = vc - (uc + k), A = cs + uc + k;
+	if (strand == 0) la = vc - (uc + k), A = cs + uc + k, b->ga_base = cs, b->ga_c0 = 0, b->ga_dir = 1;
 	else { // reference ascending = assembly descending: assembly segment [vc + k, uc), reverse-complemented
 		la = uc - (vc + k);
 		if (la > b->m_rc) b->m_rc = la, b->rc = (uint8_t*)realloc(b->rc, la);
@@ -904,7 +932,7 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 			uint8_t c = cs[uc - 1 - i];
 			b->rc[i] = qa_acgt(c)? 5 - c : c;
 		}
-		A = b->rc;
+		A = b->rc, b->ga_base = b->rc, b->ga_c0 = uc - 1, b->ga_dir = -1;
 	}
 	if (lr < 0 || la < 0) { // anchors overlap on one side: net indel only
 		int64_t d = la - lr; // = delta_asm - delta_ref
@@ -1152,6 +1180,7 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 	static const char nt[] = "NACGTN";
 	qa_gins_t *gi = b->gi;
 	int64_t ni = b->n_gi, x, j, ns = 0;
+	int64_t nbad[3] = { 0, 0, 0 }; // ASM_Start/ASM_End not one contiguous assembly run: ref blocks, insertions, replacements
 	uint8_t *tmp = 0; int64_t m_tmp = 0;
 	qsort(gi, ni, sizeof(qa_gins_t), qa_cmp_gins);
 	// 1) left-align deletions: shift a run left while the base before it equals its last base
@@ -1163,6 +1192,7 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 		while (p > 0 && QA_GV(p - 1) == QA_G_MATCH && R[p - 1] == R[e - 1] && qa_acgt(R[p - 1]) && !qa_has_ins(gi, ni, p - 1, e)) {
 			g[p - 1] = QA_G_DEL | (g[p - 1] & 0xc0);
 			g[e - 1] = QA_G_MATCH | (g[e - 1] & 0xc0);
+			qa_gas_set(b, e - 1, qa_gas_get(b, p - 1)); // the assembly base that was aligned to p - 1
 			--p, --e, ++ns;
 		}
 		x = e0;
@@ -1174,6 +1204,11 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 		while (q - 1 - t >= 1 && QA_GV(q - 1 - t) == QA_G_MATCH && qa_acgt(R[q - 1 - t]) && R[q - 1 - t] == S[(L - 1 - (t % L))]
 			   && QA_GV(q - 2 - t) >= 1 && QA_GV(q - 2 - t) <= 5 && !(j > 0 && gi[j - 1].pos >= q - 1 - t)) ++t;
 		if (t == 0) continue;
+		for (r = 1; r <= t; ++r) { // the t assembly bases before the insertion now follow it: reference q - r pairs L bases on
+			if (qa_gas_get(b, q - r) != gi[j].apos - gi[j].adir * r || !(g[q - r] & QA_G_MINUS) != (gi[j].adir > 0)) break;
+			qa_gas_set(b, q - r, qa_gas_get(b, q - r) + gi[j].adir * L);
+		}
+		gi[j].apos -= gi[j].adir * t;
 		r = t % L; // the new sequence = last r bases moved to the front
 		if (r) {
 			if (L > m_tmp) m_tmp = L, tmp = (uint8_t*)realloc(tmp, L);
@@ -1201,6 +1236,10 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 		int v = QA_GV(x);
 		uint8_t fl = g[x] & 0xc0;
 		const char *strand = fl & QA_G_MINUS? "-" : "+", *inv = fl & QA_G_NONDOM? ";INV" : "";
+		int sd = fl & QA_G_MINUS? -1 : 1; // assembly direction along the reference
+		// ASM_Start / ASM_End (1-based): the assembly positions of the first / last base of the record's assembly
+		// allele in reference order (so ASM_Start > ASM_End on the '-' strand), as maf-to-gvcf-converter writes them
+		long as1 = v >= 1 && v <= 5? (long)qa_gas_get(b, x) + 1 : 0;
 		if (v == QA_G_DEL) { // a deleted run: x - 1 is its anchor (already written) unless it had none
 			int64_t e, carrier;
 			int anchored = x > 0 && QA_GV(x - 1) >= 1 && QA_GV(x - 1) <= 5;
@@ -1209,19 +1248,32 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 			carrier = j < ni && gi[j].pos == e - 1? e - 1 : -1;
 			if (!anchored) cnt[5] += (carrier >= 0? e - 1 : e) - x;
 			if (carrier >= 0) { // replacement: last deleted base carries the inserted sequence
+				int64_t tot = 0, a0 = gi[j].apos, ad = gi[j].adir, bad = 0;
 				fl = g[carrier] & 0xc0, strand = fl & QA_G_MINUS? "-" : "+", inv = fl & QA_G_NONDOM? ";INV" : "";
+				if ((fl & QA_G_MINUS? -1 : 1) != ad) bad = 1;
 				fprintf(fp, "%s\t%ld\t.\t%c\t", chrom, (long)carrier + 1, nt[R[carrier]]);
-				for (; j < ni && gi[j].pos == carrier; ++j) qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len);
-				fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n", asm_lab, strand, inv);
+				for (; j < ni && gi[j].pos == carrier; ++j) {
+					if (gi[j].apos != a0 + ad * tot || gi[j].adir != ad) bad = 1;
+					qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len), tot += gi[j].len;
+				}
+				nbad[2] += bad;
+				fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						asm_lab, (long)(a0 + ad * (tot - 1)) + 1, (long)a0 + 1, strand, inv);
 				cnt[2]++;
 			}
 			x = e;
 			continue;
 		}
 		if (j < ni && gi[j].pos == x) { // insertion after x
+			int64_t tot = 0, bad = 0;
 			fprintf(fp, "%s\t%ld\t.\t%c\t%c", chrom, (long)x + 1, nt[R[x]], v == QA_G_MATCH? nt[R[x]] : nt[v - 1]);
-			for (; j < ni && gi[j].pos == x; ++j) qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len);
-			fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n", asm_lab, strand, inv);
+			for (; j < ni && gi[j].pos == x; ++j) {
+				if (gi[j].apos != as1 - 1 + sd * (tot + 1) || gi[j].adir != sd) bad = 1;
+				qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len), tot += gi[j].len;
+			}
+			nbad[1] += bad;
+			fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+					asm_lab, as1 + sd * (long)tot, as1, strand, inv);
 			cnt[2]++; ++x;
 			continue;
 		}
@@ -1232,15 +1284,15 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 			if (d_end > x + 1) {
 				fprintf(fp, "%s\t%ld\t.\t", chrom, (long)x + 1);
 				qa_put_seq(fp, R + x, d_end - x);
-				fprintf(fp, "\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
-						v == QA_G_MATCH? nt[R[x]] : nt[v - 1], asm_lab, strand, inv);
+				fprintf(fp, "\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						v == QA_G_MATCH? nt[R[x]] : nt[v - 1], asm_lab, as1, as1, strand, inv);
 				cnt[3]++, cnt[4] += d_end - x - 1;
 			} else if (v == QA_G_MATCH) // the run is one carrier base: x itself is a plain reference base
-				fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
-						chrom, (long)x + 1, nt[R[x]], asm_lab, strand, inv, (long)x + 1), cnt[0]++;
+				fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+						chrom, (long)x + 1, nt[R[x]], asm_lab, as1, as1, strand, inv, (long)x + 1), cnt[0]++;
 			else
-				fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
-						chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, strand, inv), cnt[1]++;
+				fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, as1, as1, strand, inv), cnt[1]++;
 			x = d_end; // a carrier base (if any) is written by the deleted-run branch
 			continue;
 		}
@@ -1248,21 +1300,25 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 			int64_t y;
 			for (y = x + 1; y < len && QA_GV(y) == QA_G_MATCH && (g[y] & 0xc0) == fl && !(j < ni && gi[j].pos == y)
 				 && !(y + 1 < len && QA_GV(y + 1) == QA_G_DEL); ++y) {}
-			fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
-					chrom, (long)x + 1, nt[R[x]], asm_lab, strand, inv, (long)y);
+			if (qa_gas_get(b, y - 1) != as1 - 1 + sd * (y - 1 - x)) nbad[0]++;
+			fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+					chrom, (long)x + 1, nt[R[x]], asm_lab, (long)qa_gas_get(b, y - 1) + 1, as1, strand, inv, (long)y);
 			cnt[0] += y - x;
 			x = y;
 			continue;
 		}
 		if (v >= 2 && v <= 5) {
-			fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
-					chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, strand, inv);
+			fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+					chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, as1, as1, strand, inv);
 			cnt[1]++; ++x;
 			continue;
 		}
 		++x;
 	}
 	free(tmp);
+	if (nbad[0] + nbad[1] + nbad[2] > 0)
+		fprintf(stderr, "[W::%s] %s: ASM_Start..ASM_End is not one contiguous assembly run for %ld reference blocks, %ld insertions, %ld replacements\n",
+				__func__, chrom, (long)nbad[0], (long)nbad[1], (long)nbad[2]);
 	(void)ns;
 }
 #undef QA_GV
@@ -1312,6 +1368,8 @@ static int qc_gvcf_finish(qc_ctx_t *q)
 		fprintf(fp, "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
 		fprintf(fp, "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods (constant: assembly call)\">\n");
 		fprintf(fp, "##INFO=<ID=ASM_Chr,Number=1,Type=String,Description=\"Assembly chromosome\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_End,Number=1,Type=Integer,Description=\"Assembly end position\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_Start,Number=1,Type=Integer,Description=\"Assembly start position\">\n");
 		fprintf(fp, "##INFO=<ID=ASM_Strand,Number=1,Type=String,Description=\"Assembly strand\">\n");
 		fprintf(fp, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position of the interval\">\n");
 		fprintf(fp, "##INFO=<ID=INV,Number=0,Type=Flag,Description=\"From a chain against the chromosome's dominant orientation (inversion)\">\n");
@@ -1521,6 +1579,8 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 		if (qc_gvcf_dir) {
 			qb->gst_len = q->sid->len[rsid];
 			qb->gst = (uint8_t*)calloc(qb->gst_len + 1, 1);
+			if (q->sid->len[csid] <= (int64_t)UINT32_MAX) qb->gas32 = (uint32_t*)calloc(qb->gst_len + 1, sizeof(uint32_t)), qb->gas64 = 0;
+			else qb->gas64 = (int64_t*)calloc(qb->gst_len + 1, sizeof(int64_t)), qb->gas32 = 0;
 			qb->n_gi = qb->n_gp = 0, qb->gst_off = 0;
 		}
 		uint64_t *cl = (uint64_t*)calloc(nb / 64 + 1, 8);
@@ -1566,12 +1626,12 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 								if (la > 0) { // the whole assembly side is inserted
 									const uint8_t *cs = q->seq[csid], *aseq = 0;
 									if (qb->gst) {
-										if (c->s == 0) aseq = cs + u->c + k;
+										if (c->s == 0) aseq = cs + u->c + k, qb->ga_base = cs, qb->ga_c0 = 0, qb->ga_dir = 1;
 										else {
 											int64_t y;
 											if (la > qb->m_rc) qb->m_rc = la, qb->rc = (uint8_t*)realloc(qb->rc, la);
 											for (y = 0; y < la; ++y) { uint8_t cc = cs[u->c - 1 - y]; qb->rc[y] = qa_acgt(cc)? 5 - cc : cc; }
-											aseq = qb->rc;
+											aseq = qb->rc, qb->ga_base = qb->rc, qb->ga_c0 = u->c - 1, qb->ga_dir = -1;
 										}
 									}
 									qa_event(&a->b, la, 0, qb, g0, aseq);
@@ -1592,7 +1652,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 						for (x = b0, got = 0; x < b1; ++x) got += QC_CLAIMED(x);
 						if (got * 2 < k) {
 							a->b.aln += k;
-							qa_gset(qb, b0, k, QA_G_MATCH); // anchor: exact unique match
+							qa_gset_match(qb, b0, k, c->s? v->c + k - 1 : v->c, c->s? -1 : 1); // anchor: exact unique match
 							for (x = b0; x < b1; ++x) QC_CLAIM(x);
 						}
 					}
@@ -1606,6 +1666,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 		if (qb->gst) {
 			qc_gvcf_write_part((qc_ctx_t*)q, rsid, csid, qb);
 			free(qb->gst); qb->gst = 0, qb->gst_len = 0, qb->n_gi = qb->n_gp = 0;
+			free(qb->gas32); free(qb->gas64); qb->gas32 = 0, qb->gas64 = 0;
 		}
 		if (qb->dump && qb->n_v > 0) {
 			int64_t z2;

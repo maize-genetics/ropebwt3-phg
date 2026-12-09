@@ -200,11 +200,40 @@ use more cores.
 `REF=<base> ALT=<NON_REF> INFO END=`; SNPs `REF ALT,<NON_REF>`; indels left-aligned, anchored on the
 preceding reference base with literal sequence (deletion REF = anchor + deleted bases, ALT = anchor), the
 anchor base belonging to the indel record; a replacement is a deletion plus the last deleted base carrying the
-inserted sequence (`REF=<base> ALT=<inserted>`); INFO `ASM_Chr`, `ASM_Strand`, flag `INV` for blocks from a
-chain against the chromosome's main orientation; FORMAT `GT:AD:DP:PL` with constant values; contigs named
+inserted sequence (`REF=<base> ALT=<inserted>`); INFO `ASM_Chr`, `ASM_Start`, `ASM_End`, `ASM_Strand`, flag
+`INV` for blocks from a chain against the chromosome's main orientation; FORMAT `GT:AD:DP:PL` with constant values; contigs named
 after the reference sequences without the `<ref>_` prefix. To genotype a fixed site list (e.g. an existing
 panel VCF) from these gVCFs, project each with the merge-gvcfs rule; GRITS has a helper
 (`experiments/asm-variants/scripts/asmvar_panel.py project / merge`).
+
+**Assembly coordinates.** `ASM_Start` and `ASM_End` are 1-based positions on the assembly sequence `ASM_Chr`
+(forward-strand coordinates of that sequence, whatever the strand): the assembly bases of the first and of the last
+base of the record's assembly allele, read along the reference. On `ASM_Strand=+` `ASM_Start <= ASM_End` and the
+assembly sequence `ASM_Start..ASM_End` is the allele; on `ASM_Strand=-` `ASM_Start >= ASM_End` and the allele is the
+reverse complement of `ASM_End..ASM_Start`. Per record type:
+
+| record | assembly allele | `ASM_Start`, `ASM_End` |
+|---|---|---|
+| reference block `POS..END` | equal to the reference bases | positions paired with `POS` and with `END` (`END-POS` apart) |
+| SNP | `ALT` | both the position of the assembly base |
+| insertion `REF=a ALT=a+ins` | anchor + inserted bases | anchor's position; `ASM_Start + len(ins)` (`-` strand: `ASM_Start - len(ins)`) |
+| deletion `REF=a+del ALT=a` | the anchor base | both the anchor's position (the deleted bases have none) |
+| replacement carrier `REF=<last deleted base> ALT=<inserted>` | the inserted bases | first and last inserted base (the deleted reference base has no assembly position) |
+
+So for every record the assembly sequence `ASM_Start..ASM_End`, in reference orientation, is exactly `ALT` (the
+reference bases for a block), and e.g. the sample's own flanks of a SNP are the assembly bases on either side of
+`ASM_Start` (reverse-complement them on `-`). These are the maf-to-gvcf-converter conventions. `--gvcf` keeps
+4 more bytes per reference base of the chromosome being written for these positions (8 for assembly sequences >= 4 Gb).
+
+The rule holds wherever the records come from one alignment. It fails for a few records (cassava BGM-2098-hap1 vs
+v8: 4,105 of 15.8 M, 0.03%; every SNP record and 99.997% of reference blocks hold) whose calls are themselves not
+one alignment, so check a record against the assembly before trusting its span: (1) where two chains aligned the
+same reference stretch, the base states of the later one are kept but the insertions of both are written -- an
+insertion can be written twice, or sit between bases that are adjacent in the assembly, and a reference block can
+join matches of both chains with an assembly jump inside (`ASM_End - ASM_Start` then differs from `END - POS`); a
+`[W::qc_gvcf_emit]` line on stderr counts these per chromosome; (2) anchors carry no strand, so a k-mer that matches
+only on the other strand (inverted repeats) can be chained and written as a match on the chain's strand (not counted
+by the warning).
 
 **Limits.** Calls come only from chains on the matching chromosome (same `chrN` label, or bare `N`): a
 contig-level assembly with no chromosome names gets no calls; reference sequence placed on another
