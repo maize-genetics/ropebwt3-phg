@@ -314,6 +314,36 @@ static void test_names_and_intervals(void)
 	free(x.ivl); free(y.ivl); free(x.b.hist); free(y.b.hist);
 }
 
+/* QA_CHAIN k-mers (QA_CK = 19 by default, 38-bit codes): the code must survive packing with the position.
+ * Two 19-mers that differ only in their first two bases are different k-mers, not a shared seed. */
+static void test_chain_kmers(void)
+{
+	uint8_t R[19], A[19], L[5000];
+	int64_t i, n, *sr = 0, *sa = 0, ok = 1;
+	int pb = qa_pos_bits(QA_CK);
+	qa_buf_t b; memset(&b, 0, sizeof(b));
+	CHECK(QA_CK == 19 && pb == 26 && qa_pos_bits(17) == 30, "qa_pos_bits: 30 position bits up to k=17, 64-2k above");
+	rand_seq(R, 19); memcpy(A, R, 19);
+	A[0] = 1 + R[0] % 4, A[1] = 1 + R[1] % 4; // first two bases changed, last 17 shared
+	n = qa_kmers_all(R, 19, QA_CK, &b.ka, &b.m_ka); qa_kmers_all(A, 19, QA_CK, &b.kb, &b.m_kb);
+	CHECK(n == 1 && b.ka[0] >> pb != b.kb[0] >> pb, "qa_kmers_all: 19-mers differing in the first 2 bases get different codes");
+	CHECK(qa_chain_kmers(R, 19, A, 19, &b, &sr, &sa) == 0, "qa_chain_kmers: no seed between 19-mers differing in the first 2 bases");
+	free(sr); free(sa);
+	CHECK(qa_chain_kmers(R, 19, R, 19, &b, &sr, &sa) == 1 && sr[0] == 0 && sa[0] == 0, "qa_chain_kmers: identical 19-mers seed at (0,0)");
+	free(sr); free(sa);
+	rand_seq(L, 5000); // pack/unpack: every k-mer's code and position come back intact
+	n = qa_kmers_all(L, 5000, QA_CK, &b.ka, &b.m_ka);
+	for (i = 0; i < n && ok; ++i) {
+		int64_t p = (int64_t)(b.ka[i] & ((1ULL << pb) - 1)), j;
+		uint64_t c = 0;
+		for (j = 0; j < QA_CK; ++j) c = c << 2 | (uint64_t)(L[p + j] - 1);
+		if (c != b.ka[i] >> pb) ok = 0;
+	}
+	CHECK(n == 5000 - 18 && ok, "qa_kmers_all: code and position round-trip for every 19-mer");
+	CHECK(qa_kmers_all(L, (1LL << pb) + 1, QA_CK, &b.ka, &b.m_ka) == 0, "qa_kmers_all: refuses a sequence longer than its position bits");
+	qa_buf_free(&b);
+}
+
 int main(void)
 {
 	test_gapcost();
@@ -323,6 +353,7 @@ int main(void)
 	test_extend();
 	test_hash_table();
 	test_names_and_intervals();
+	test_chain_kmers();
 	printf("test_asmqc: %d passed, %d failed\n", n_pass, n_fail);
 	return n_fail? 1 : 0;
 }

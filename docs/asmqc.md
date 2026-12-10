@@ -121,11 +121,11 @@ B97 gives 22.4 M SNPs where an older metrics CSV for B97 gives 18.9 M.
 ## Experimental options (off by default)
 
 Each was tested on Oh43 chr10 against AnchorWave and left off because it did not help; enabled by
-environment variable.
+environment variable (`=0` or unset is off; read once at start-up).
 
 | Variable | What it does | Result |
 |---|---|---|
-| `QA_CHAIN=1` (`QA_CK`, `QA_COCC`, `QA_CMIN`) | seed gaps with all shared k-mers incl. repeats, best minimap2-style chain | no more shared SNPs at k = 11–19 |
+| `QA_CHAIN=1` (`QA_CK` 8–24, `QA_COCC`, `QA_CMIN`) | seed gaps with all shared k-mers incl. repeats, best minimap2-style chain | no more shared SNPs at k = 11–19 (k = 18–19 were run before a packing fix that had dropped the first 2 bases of each k-mer) |
 | `QA_RESCUE=1` | before calling a replacement, align the best diagonal found by 11-mer voting | +0.1% shared SNPs |
 | `QA_SOFT=1` (`=2` prints stats) | drop an anchor when aligning across it has lower AnchorWave penalty | 47 of 291k anchors dropped; +0.04% |
 

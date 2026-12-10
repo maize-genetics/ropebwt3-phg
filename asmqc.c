@@ -227,6 +227,10 @@ static int qa_cmp_u64(const void *a, const void *b)
 	return x < y? -1 : x > y? 1 : 0;
 }
 
+#if QA_SK > 17 || QA_SK2 > 17 || QA_VK > 17
+#error "QA_SK / QA_SK2 / QA_VK k-mers are packed as (code << 30 | pos): k must be <= 17"
+#endif
+
 // k-mers occurring exactly once in s[0,l): packed (code << 30 | pos), sorted by code; returns count
 static int64_t qa_uniq_kmers(const uint8_t *s, int64_t l, int32_t sk, uint64_t **buf, int64_t *m)
 {
@@ -257,19 +261,42 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
  * every k-mer repeats. Returns the best chain's anchors, ascending in both coordinates. */
 static int QA_CK = 19, QA_COCC = 32; // tunable for experiments (env QA_CK / QA_COCC / QA_CMIN)
 static double QA_CMIN = 0.0;          // minimum chain score as a fraction of the shorter side
+static int qa_chain_on = 0, qa_rescue_on = 0, qa_soft = 0; // env QA_CHAIN / QA_RESCUE / QA_SOFT
+
+/* Read the experimental switches once, before any worker thread starts. */
+static void qa_env_init(void)
+{
+	char *e;
+	if ((e = getenv("QA_CHAIN"))) qa_chain_on = atoi(e);
+	if ((e = getenv("QA_RESCUE"))) qa_rescue_on = atoi(e);
+	if ((e = getenv("QA_SOFT"))) qa_soft = atoi(e);
+	if ((e = getenv("QA_CK"))) QA_CK = atoi(e);
+	if ((e = getenv("QA_COCC"))) QA_COCC = atoi(e);
+	if ((e = getenv("QA_CMIN"))) QA_CMIN = atof(e);
+	if (QA_CK < 8 || QA_CK > 24) {
+		fprintf(stderr, "[W::%s] QA_CK=%d out of range [8,24]; using 19\n", __func__, QA_CK);
+		QA_CK = 19;
+	}
+}
+
+// k-mer code (2k bits) and position share one uint64_t: 30 position bits while 2k <= 34, fewer above
+static inline int qa_pos_bits(int32_t k) { return 2 * k <= 34? 30 : 64 - 2 * k; }
+
 #define QA_CMAXP 4000000
 #define QA_CH    64
 #define QA_CMAXD 5000
+// all k-mers of s[0,l): packed (code << pb | pos), pb = qa_pos_bits(k), sorted; 0 if l does not fit in pb bits
 static int64_t qa_kmers_all(const uint8_t *s, int64_t l, int32_t k, uint64_t **buf, int64_t *m)
 {
 	int64_t i, n = 0, len = 0;
+	int pb = qa_pos_bits(k);
 	uint64_t code = 0, mask = (1ULL << (2 * k)) - 1;
-	if (l < k) return 0;
+	if (l < k || l > 1LL << pb) return 0;
 	if (l > *m) *m = l, *buf = (uint64_t*)realloc(*buf, l * sizeof(uint64_t));
 	for (i = 0; i < l; ++i) {
 		if (!qa_acgt(s[i])) { len = 0, code = 0; continue; }
 		code = (code << 2 | (uint64_t)(s[i] - 1)) & mask;
-		if (++len >= k) (*buf)[n++] = code << 30 | (uint64_t)(i - k + 1);
+		if (++len >= k) (*buf)[n++] = code << pb | (uint64_t)(i - k + 1);
 	}
 	qsort(*buf, n, sizeof(uint64_t), qa_cmp_u64);
 	return n;
@@ -278,27 +305,24 @@ static int64_t qa_kmers_all(const uint8_t *s, int64_t l, int32_t k, uint64_t **b
 static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int64_t **sr_, int64_t **sa_)
 {
 	int64_t nr, na, i, j, np = 0, best = -1, n, *pv;
-	uint64_t *pr;
+	int pb = qa_pos_bits(QA_CK);
+	uint64_t *pr, pm = (1ULL << pb) - 1;
 	double *f, bf = 0;
 	*sr_ = *sa_ = 0;
-	if (lr >= (1LL << 30) || la >= (1LL << 30)) return 0;
-	{ static int init = 0; if (!init) { char *e; init = 1;
-		if ((e = getenv("QA_CK"))) QA_CK = atoi(e);
-		if ((e = getenv("QA_COCC"))) QA_COCC = atoi(e);
-		if ((e = getenv("QA_CMIN"))) QA_CMIN = atof(e); } }
+	if (lr >= (1LL << pb) || la >= (1LL << pb)) return 0;
 	nr = qa_kmers_all(R, lr, QA_CK, &b->ka, &b->m_ka);
 	na = qa_kmers_all(A, la, QA_CK, &b->kb, &b->m_kb);
 	pr = (uint64_t*)malloc(QA_CMAXP * sizeof(uint64_t));
 	for (i = j = 0; i < nr && j < na && np < QA_CMAXP; ) {
-		uint64_t ci = b->ka[i] >> 30, cj = b->kb[j] >> 30;
+		uint64_t ci = b->ka[i] >> pb, cj = b->kb[j] >> pb;
 		int64_t i2 = i, j2 = j, x, y;
-		if (ci < cj) { while (i < nr && b->ka[i] >> 30 == ci) ++i; continue; }
-		if (ci > cj) { while (j < na && b->kb[j] >> 30 == cj) ++j; continue; }
-		while (i2 < nr && b->ka[i2] >> 30 == ci) ++i2;
-		while (j2 < na && b->kb[j2] >> 30 == cj) ++j2;
+		if (ci < cj) { while (i < nr && b->ka[i] >> pb == ci) ++i; continue; }
+		if (ci > cj) { while (j < na && b->kb[j] >> pb == cj) ++j; continue; }
+		while (i2 < nr && b->ka[i2] >> pb == ci) ++i2;
+		while (j2 < na && b->kb[j2] >> pb == cj) ++j2;
 		if (i2 - i <= QA_COCC && j2 - j <= QA_COCC)
 			for (x = i; x < i2; ++x) for (y = j; y < j2 && np < QA_CMAXP; ++y)
-				pr[np++] = (b->ka[x] & 0x3fffffff) << 32 | (b->kb[y] & 0x3fffffff);
+				pr[np++] = (b->ka[x] & pm) << 32 | (b->kb[y] & pm);
 		i = i2, j = j2;
 	}
 	if (np == 0) { free(pr); return 0; }
@@ -398,9 +422,7 @@ static int qa_diag(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, q
  * 0.1% shared AnchorWave SNPs (684,773 -> 685,382). */
 static void qa_replace_or_rescue(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
 {
-	static int on = -1;
-	if (on < 0) { char *e = getenv("QA_RESCUE"); on = e? atoi(e) : 0; }
-	if (on && lr >= 200 && la >= 200 && qa_diag(R, lr, A, la, b, st, r0)) return;
+	if (qa_rescue_on && lr >= 200 && la >= 200 && qa_diag(R, lr, A, la, b, st, r0)) return;
 	qa_replace(st, lr, la, b, r0, why);
 }
 
@@ -411,7 +433,7 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 	sr = sa = 0;
 	// experimental (off by default, QA_CHAIN=1): all shared k-mers incl. repeats, best chain; on Oh43 chr10
 	// it did not recover more AnchorWave SNPs than unique-k-mer seeding (k=11-19 tried)
-	ns = getenv("QA_CHAIN")? qa_chain_kmers(R, lr, A, la, b, &sr, &sa) : 0;
+	ns = qa_chain_on? qa_chain_kmers(R, lr, A, la, b, &sr, &sa) : 0;
 	chained = ns > 0;
 	for (pass = 0; pass < 2 && ns == 0; ++pass) { // fallback: unique 17-mers; if none are shared, unique 13-mers
 		sk = pass == 0? QA_SK : QA_SK2;
@@ -727,12 +749,7 @@ static int qc_cmp_blk(const void *a, const void *b)
  * is cheaper; the window keeps growing while dropping helps, up to QC_SOFT_MAX bp on either side. */
 #define QC_SOFT_MAX 60000
 static int64_t qc_soft_n[4]; // anchors seen, problem anchors, windows tried, anchors dropped (for QA_SOFT=2 stats)
-static int qc_soft_on(void)
-{
-	static int on = -1;
-	if (on < 0) { char *e = getenv("QA_SOFT"); on = e? atoi(e) : 0; }
-	return on;
-}
+static int qc_soft_on(void) { return qa_soft; }
 
 static int64_t qc_gap_aw_pen(const qc_ctx_t *q, int32_t rsid, int32_t csid, const qc_pt_t *u, const qc_pt_t *v, int s, int32_t k, qa_buf_t *qb, int *problem)
 {
@@ -1569,6 +1586,7 @@ int main_asmqc_fa(int argc, char *argv[])
 	double t0 = rb3_realtime();
 
 	qc_opt_init(&opt);
+	qa_env_init();
 	opt.stride = 200;
 	while ((c = ketopt(&o, argc, argv, 1, "k:s:t:h:n:", qc_long_options)) >= 0)
 		qc_opt_parse1(&opt, c, o.arg, &n_threads, &ref_name);
