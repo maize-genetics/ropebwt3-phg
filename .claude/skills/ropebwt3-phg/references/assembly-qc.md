@@ -36,7 +36,7 @@ Optional: `--variants FILE` (asmqc-fa) writes every SNP / INS / DEL / REP with i
 because assemblies are processed one after another.
 
 **Names.** `asmqc-fa` names each line after its file (text before the first `.`; a `_renamed` suffix is
-dropped), and the reference too (`--ref-name` overrides). Chromosomes are matched to the reference by number:
+dropped), and the reference too (`--ref-name` overrides); `_` in either becomes `-`, since `_` separates taxon and chromosome. Chromosomes are matched to the reference by number:
 `chr1`, `chr01`, `Chr1`, `lineA_chr1` and bare `1` all work. Sequences that are not recognised as chromosomes
 are treated as unplaced scaffolds, so an assembly whose chromosomes have unusual names will look like "all
 scaffolds": rename them first.

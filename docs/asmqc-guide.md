@@ -222,7 +222,8 @@ a look; below 90% usually means something structural (see the flags).
 structure only (no SNPs).
 
 **Which reference should I use?** The one the pangenome index will use as its coordinate system. The
-reference's file name becomes its taxon name; pass `--ref-name` to override.
+reference's file name becomes its taxon name; pass `--ref-name` to override. Taxon names cannot contain `_`
+(it separates taxon and chromosome): `_` in a file name or in `--ref-name` becomes `-` (`B73_v5` -> `B73-v5`).
 
 **How do I re-run one line?** Run `asmqc-fa` with just that FASTA; results are independent per line (only
 the shared-inversion note in the summary depends on the batch).

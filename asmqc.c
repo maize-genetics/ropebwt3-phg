@@ -1189,6 +1189,13 @@ static int qc_run(const qc_opt_t *opt, const rb3_sid_t *sid, const char *ref_pre
 		q.seq_taxon[sx] = t;
 	}
 	if (q.n_ref == 0) { fprintf(stderr, "ERROR: no sequence starts with '%s'\n", ref_prefix); return 1; }
+	if (any_in == 0 && strchr(ref_prefix, '_')) // asmqc: a reference taxon containing '_' (e.g. B73_v5_chr1) breaks chromosome matching
+		for (sx = 0; sx < sid->n_seq; ++sx)
+			if (q.seq_ref[sx] >= 0 && !qc_is_chr(qc_suffix(sid->name[sx]))) {
+				fprintf(stderr, "[W::%s] --ref-prefix '%s' contains '_': reference '%s' is read as taxon + chromosome '%s' (split at the first '_'), "
+						"which matches no assembly chromosome; taxon names must not contain '_'\n", __func__, ref_prefix, sid->name[sx], qc_suffix(sid->name[sx]));
+				break;
+			}
 
 	q.ref_nb = (int64_t*)calloc(q.n_ref, sizeof(int64_t));
 	q.ref_cum = (int32_t**)calloc(q.n_ref, sizeof(int32_t*));
@@ -1593,12 +1600,17 @@ int main_asmqc_fa(int argc, char *argv[])
 		fprintf(stderr, "Pairwise QC of each assembly against the reference straight from FASTA (no index build).\n");
 		fprintf(stderr, "Taxon names come from the file names (text before the first '.', '_renamed' dropped).\n");
 		fprintf(stderr, "Options:\n");
-		fprintf(stderr, "  --ref-name STR  reference taxon name [from the file name]\n");
+		fprintf(stderr, "  --ref-name STR  reference taxon name; '_' becomes '-' [from the file name]\n");
 		qc_opt_usage(&opt, n_threads);
 		return 1;
 	}
 	if (opt.k > 1000 || opt.k < 16) { fprintf(stderr, "ERROR: -k must be in [16,1000]\n"); return 1; }
 	ref_taxon = ref_name? strdup(ref_name) : qf_taxon_from_path(argv[o.ind]);
+	if (ref_name && strchr(ref_taxon, '_')) { // '_' separates taxon and chromosome: same rule as names from file names
+		char *p;
+		for (p = ref_taxon; *p; ++p) if (*p == '_') *p = '-';
+		fprintf(stderr, "[W::%s] --ref-name '%s' contains '_', which separates the taxon from the chromosome; using '%s'\n", __func__, ref_name, ref_taxon);
+	}
 	ref_pfx = (char*)malloc(strlen(ref_taxon) + 2);
 	sprintf(ref_pfx, "%s_", ref_taxon);
 	memset(&ref, 0, sizeof(ref));

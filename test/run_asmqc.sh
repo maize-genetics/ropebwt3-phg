@@ -71,6 +71,13 @@ sed 's/^>CAND_/>GEMS_0219_/' "$TMP/CAND.fa" > "$TMP/GEMS_0219.fasta"
 check "$( [ $? = 0 ] && awk -F'\t' 'NR>1 && $1!="GEMS-0219"{bad=1} END{exit bad}' "$TMP/us.tsv" && cmp -s <(cut -f2- "$TMP/us.tsv") <(cut -f2- "$TMP/fa.tsv") && echo 1 || echo 0 )" \
 	"asmqc-fa: '_' in file name and header prefix (GEMS_0219) gives the same QC as CAND"
 
+# ---- --ref-name with '_' (B73_v5 style): becomes REF-v5 with a warning; QC unchanged, with or without the prefix in the headers ----
+sed 's/^>/>REF_v5_/' "$TMP/REF.fa" > "$TMP/REFv5.fa"
+"$RB" asmqc-fa -t 2 --ref-name REF_v5 "$TMP/REF.fa" "$TMP/CAND.fa" > "$TMP/rn1.tsv" 2> "$TMP/rn1.log"
+"$RB" asmqc-fa -t 2 --ref-name REF_v5 "$TMP/REFv5.fa" "$TMP/CAND.fa" > "$TMP/rn2.tsv" 2> "$TMP/rn2.log"
+check "$( grep -q "using 'REF-v5'" "$TMP/rn1.log" && sed 's/^\(CAND\tREF\)-v5_/\1_/' "$TMP/rn1.tsv" | cmp -s - "$TMP/fa.tsv" \
+	&& cmp -s "$TMP/rn1.tsv" "$TMP/rn2.tsv" && echo 1 || echo 0 )" "asmqc-fa --ref-name REF_v5: sanitised to REF-v5 (warned), same QC as the default name"
+
 # ---- lift mode: build a two-genome index, lift, asmqc ----
 sed 's/^>/>REF_/' "$TMP/REF.fa" > "$TMP/REFp.fa"
 cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"
@@ -88,6 +95,12 @@ print(f"LIFT_AGREES={1 if all(abs(float(r[c]['frac_mapped']) - float(f[c]['frac_
 EOF
 )"
 check "$LIFT_MAPPED" "asmqc (lift mode): chr2 mapped fraction ~5/6 after the 100 kb translocation"
+sed 's/^>/>REF_v5_/' "$TMP/REF.fa" | cat - "$TMP/CAND.fa" > "$TMP/pv5.fa"
+"$RB" build -d -o "$TMP/pv5.fmd" "$TMP/pv5.fa" >/dev/null 2>&1 && "$RB" ssa -s8 -o "$TMP/pv5.fmd.ssa" "$TMP/pv5.fmd" >/dev/null 2>&1
+awk '/^>/{if(n)print n"\t"l; n=substr($1,2); l=0; next}{l+=length($0)} END{if(n)print n"\t"l}' "$TMP/pv5.fa" | gzip > "$TMP/pv5.fmd.len.gz"
+"$RB" lift --ref-prefix=REF_v5 -k 100 -s 200 -t 2 -o "$TMP/pv5.lift" "$TMP/pv5.fmd" <(sed 's/^>/>REF_v5_/' "$TMP/REF.fa") >/dev/null 2>&1
+"$RB" asmqc --ref-prefix=REF_v5 -k 100 -s 200 -t 2 "$TMP/pv5.lift" "$TMP/pv5.fmd.len.gz" > "$TMP/pv5.tsv" 2> "$TMP/pv5.log"
+check "$(grep -q "ref-prefix 'REF_v5' contains '_'" "$TMP/pv5.log" && echo 1 || echo 0)" "asmqc --ref-prefix REF_v5 (taxon with '_'): warns that chromosomes cannot match"
 check "$LIFT_AGREES" "asmqc (lift mode) and asmqc-fa agree on mapped fractions (within 1%)"
 
 # ---- summary script ----
