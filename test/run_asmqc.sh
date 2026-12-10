@@ -65,6 +65,12 @@ check "$TRANSLOC" "asmqc-fa: ~100 kb of chr2 on another chromosome"
 check "$SOLO_LTR" "asmqc-fa: solo LTR aligned (100-200 SNPs), the other ~28.5 kb of the element deleted/replaced"
 check "$N_SNP_COL" "asmqc-fa: numSNPs column equals the --variants SNP count"
 
+# ---- names: '_' in the file name and in the headers (GEMS_0219.fasta, >GEMS_0219_chr1): taxon GEMS-0219, label chr1 ----
+sed 's/^>CAND_/>GEMS_0219_/' "$TMP/CAND.fa" > "$TMP/GEMS_0219.fasta"
+"$RB" asmqc-fa -t 2 "$TMP/REF.fa" "$TMP/GEMS_0219.fasta" > "$TMP/us.tsv" 2> "$TMP/us.log"
+check "$( [ $? = 0 ] && awk -F'\t' 'NR>1 && $1!="GEMS-0219"{bad=1} END{exit bad}' "$TMP/us.tsv" && cmp -s <(cut -f2- "$TMP/us.tsv") <(cut -f2- "$TMP/fa.tsv") && echo 1 || echo 0 )" \
+	"asmqc-fa: '_' in file name and header prefix (GEMS_0219) gives the same QC as CAND"
+
 # ---- lift mode: build a two-genome index, lift, asmqc ----
 sed 's/^>/>REF_/' "$TMP/REF.fa" > "$TMP/REFp.fa"
 cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"

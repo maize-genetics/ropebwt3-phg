@@ -1537,15 +1537,13 @@ static int qf_load(const char *fn, const char *taxon, qf_seqs_t *ss)
 	while ((s = rb3_seq_read1(fp, &len, &nm)) != 0) {
 		const char *lab = nm;
 		char *full;
-		// strip an existing "<taxon>_" prefix (case of PHG-renamed FASTAs)
-		{
-			const char *u = strchr(nm, '_');
-			if (u && (size_t)(u - nm) == tl) {
-				int32_t j, same = 1;
-				for (j = 0; j < (int32_t)tl; ++j)
-					if (nm[j] != taxon[j] && !(nm[j] == '_' && taxon[j] == '-')) { same = 0; break; }
-				if (same) lab = u + 1;
-			}
+		// strip an existing "<taxon>_" prefix (case of PHG-renamed FASTAs); the taxon's '-' matches '_' in the
+		// header, since qf_taxon_from_path turned '_' into '-' ("GEMS_0219.fa" + ">GEMS_0219_chr1" -> chr1)
+		if (strlen(nm) > tl && nm[tl] == '_') {
+			size_t j;
+			for (j = 0; j < tl; ++j)
+				if (nm[j] != taxon[j] && !(nm[j] == '_' && taxon[j] == '-')) break;
+			if (j == tl) lab = nm + tl + 1;
 		}
 		if (ss->n == ss->m) {
 			ss->m = ss->m? ss->m * 2 : 64;
