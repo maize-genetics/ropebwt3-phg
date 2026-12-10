@@ -119,6 +119,12 @@ check "$(cmp -s "$TMP/gvcf/CAND.g.vcf" "$TMP/gvcf_idx/CAND.g.vcf" && echo 1 || e
 check "$(cmp -s "$TMP/fa.tsv" "$TMP/idx.tsv" && echo 1 || echo 0)" "asmqc-idx: QC table identical to asmqc-fa"
 "$RB" asmqc-idx --ref-prefix=REF -t 2 "$TMP/pair.fmd" NOSUCH > /dev/null 2>&1
 check "$( [ $? != 0 ] && echo 1 || echo 0)" "asmqc-idx: an unknown taxon is an error"
+"$RB" asmqc-idx --ref-prefix=REF_v5 -t 2 "$TMP/pair.fmd" > /dev/null 2> "$TMP/idx_us.log"
+r1=$?
+"$RB" asmqc-idx --ref-prefix=REF -t 2 "$TMP/pair.fmd" CAND_chr1 > /dev/null 2>> "$TMP/idx_us.log"
+r2=$?
+check "$( [ $r1 != 0 ] && [ $r2 != 0 ] && [ "$(grep -c "contains '_'" "$TMP/idx_us.log")" = 2 ] && echo 1 || echo 0)" \
+	"asmqc-idx: a --ref-prefix or taxon containing '_' is an error (taxon = name up to the first '_')"
 
 # ---- --homology: off by default; through asmqc-fa and asmqc-idx alike; unrelated replacements untouched ----
 mkdir -p "$TMP/gvcf_h" "$TMP/gvcf_hidx"

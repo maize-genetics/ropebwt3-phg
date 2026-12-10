@@ -186,7 +186,8 @@ for f in gvcf/*.g.vcf; do bgzip -@4 "$f" && bcftools index "$f.gz"; done
 **Inputs of `asmqc-idx`.** `idx.fmd` with `idx.fmd.len.gz` (sequence names and lengths) and entry points
 for extraction: `idx.fmd.isa` (`ropebwt3 isa`), or `--isa FILE`, or else they are derived from `idx.fmd.ssa`
 at start-up. The FMD is memory-mapped (shared by concurrent runs; `--no-mmap` to load it). Sequence names
-must be `<taxon>_<label>` (as `ropebwt3 build` on PHG-renamed FASTAs gives); the reference is the taxon
+must be `<taxon>_<label>` (as `ropebwt3 build` on PHG-renamed FASTAs gives; the taxon is the text before
+the first `_`, so `--ref-prefix` and listed taxa cannot contain `_`); the reference is the taxon
 given by `--ref-prefix`. Each selected assembly and the reference are extracted (parallel 1-Mb chunks) into
 memory and passed to exactly the asmqc-fa code, so `asmqc-idx` writes the same QC table, chains, variants
 and gVCFs as `asmqc-fa` on the FASTAs the index was built from (byte-identical on the toy test in `make

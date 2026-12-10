@@ -2417,7 +2417,7 @@ int main_asmqc_idx(int argc, char *argv[])
 		fprintf(stderr, "taxon except the reference, in index order. Output is identical to asmqc-fa on the FASTAs the\n");
 		fprintf(stderr, "index was built from. gVCFs are plain text: compress with `bgzip -@4 X.g.vcf && bcftools index X.g.vcf.gz`.\n");
 		fprintf(stderr, "Options:\n");
-		fprintf(stderr, "  --ref-prefix STR  reference taxon (sequences named STR_*), e.g. B73 [required]\n");
+		fprintf(stderr, "  --ref-prefix STR  reference taxon (sequences named STR_*; no '_' in STR), e.g. B73 [required]\n");
 		fprintf(stderr, "  --lines FILE      taxa to call, one per line\n");
 		fprintf(stderr, "  --isa FILE        entry points [<idx.fmd>.isa, else derived from <idx.fmd>.ssa]\n");
 		fprintf(stderr, "  --no-mmap         read the FMD into memory instead of mmap\n");
@@ -2426,6 +2426,10 @@ int main_asmqc_idx(int argc, char *argv[])
 		return 1;
 	}
 	if (opt.k > 1000 || opt.k < 16) { fprintf(stderr, "ERROR: -k must be in [16,1000]\n"); return 1; }
+	if (strchr(ref_prefix, '_')) { // taxon = sequence name up to the first '_' (as in asmqc / asmqc-fa)
+		fprintf(stderr, "ERROR: --ref-prefix '%s' contains '_': a taxon is the sequence name up to the first '_'\n", ref_prefix);
+		return 1;
+	}
 	buf = (char*)calloc(strlen(argv[o.ind]) + 16, 1);
 	sid = rb3_sid_read(strcat(strcpy(buf, argv[o.ind]), ".len.gz"));
 	if (sid == 0 || sid->n_seq == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", buf); return 1; }
@@ -2498,6 +2502,7 @@ int main_asmqc_idx(int argc, char *argv[])
 			qf_seqs_t as;
 			double t1 = rb3_realtime();
 			if (strcmp(want[a], ref_prefix) == 0) { fprintf(stderr, "[W::%s] skipping the reference %s\n", __func__, want[a]); free(idx); continue; }
+			if (strchr(want[a], '_')) { fprintf(stderr, "ERROR: taxon '%s' contains '_': a taxon is the sequence name up to the first '_'\n", want[a]); ret = 1; free(idx); continue; }
 			for (i = 0; i < sid->n_seq; ++i)
 				if (strncmp(sid->name[i], want[a], tl) == 0 && sid->name[i][tl] == '_') idx[n++] = i;
 			if (n == 0) { fprintf(stderr, "ERROR: no sequence named %s_* in the index\n", want[a]); ret = 1; free(idx); continue; }
