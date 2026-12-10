@@ -30,9 +30,20 @@ def pearson(x, y):
     return sum((a - mx) * (b - my) for a, b in zip(x, y)) / (sx * sy) if sx and sy else float('nan')
 
 
-def chrom_num(name):
-    m = re.search(r'chr0*(\d+)$', name, re.I)
-    return int(m.group(1)) if m else None
+def chrom_num(name, prefixed=False):
+    """Chromosome number as asmqc.c reads it (qc_is_chr / qc_same_chrom): 'chr' in any case + digits
+    (leading zeros ignored), or a bare 1-2 digit number; None for anything else (scaffolds, chrUn, chr1_random).
+    prefixed: name is '<taxon>_<label>' as in asmqc output; the label is the text after the first '_'.
+
+    >>> [chrom_num(x) for x in ('chr1', 'chr01', 'Chr10', 'CHR3', '1', '10', '07', '100', 'scaf_1', 'chrUn', '1a')]
+    [1, 1, 10, 3, 1, 10, 7, None, None, None, None]
+    >>> [chrom_num(x, True) for x in ('B73_chr1', 'REF_1', 'GEMS-0219_10', 'B73_scaf_21', 'B73_v5_chr1', 'B73_chr1_random')]
+    [1, 1, 10, None, None, None]
+    """
+    if prefixed and '_' in name:
+        name = name.split('_', 1)[1]
+    m = re.fullmatch(r'chr0*(\d+)|(\d{1,2})', name, re.I)
+    return int(m.group(1) or m.group(2)) if m else None
 
 
 def main():
@@ -59,9 +70,13 @@ def main():
                 aw[(r[0], int(r[2]))] = {h: r[i] for i, h in enumerate(hdr) if i >= 4 and h}
     qc = {}
     for r in csv.DictReader(open(a.qc), delimiter='\t'):
-        n = chrom_num(r['chrom'])
+        n = chrom_num(r['chrom'], prefixed=True)
         if n is not None and 1 <= n <= 10:
             qc[(r['taxon'], n)] = r
+    if not qc:
+        print('asmqc_vs_anchorwave.py: WARNING: no chromosome 1-10 recognised in --qc (chrN or bare N after the taxon)', file=sys.stderr)
+    if not aw:
+        print('asmqc_vs_anchorwave.py: WARNING: no chromosome recognised in --anchorwave', file=sys.stderr)
     keys = sorted(k for k in qc if k in aw)
     lines = sorted({k[0] for k in keys if all((k[0], c) in aw and (k[0], c) in qc for c in range(1, 11))})
     out = {'n_lines': len(lines), 'n_rows': len(keys), 'metrics': []}

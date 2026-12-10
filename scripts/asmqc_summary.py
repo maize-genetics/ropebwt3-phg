@@ -23,9 +23,20 @@ Standard library only.
 import argparse, csv, json, re, statistics, sys
 
 
-def chrom_num(name):
-    m = re.search(r'chr0*(\d+)$', name, re.I)
-    return int(m.group(1)) if m else None
+def chrom_num(name, prefixed=False):
+    """Chromosome number as asmqc.c reads it (qc_is_chr / qc_same_chrom): 'chr' in any case + digits
+    (leading zeros ignored), or a bare 1-2 digit number; None for anything else (scaffolds, chrUn, chr1_random).
+    prefixed: name is '<taxon>_<label>' as in asmqc output; the label is the text after the first '_'.
+
+    >>> [chrom_num(x) for x in ('chr1', 'chr01', 'Chr10', 'CHR3', '1', '10', '07', '100', 'scaf_1', 'chrUn', '1a')]
+    [1, 1, 10, 3, 1, 10, 7, None, None, None, None]
+    >>> [chrom_num(x, True) for x in ('B73_chr1', 'REF_1', 'GEMS-0219_10', 'B73_scaf_21', 'B73_v5_chr1', 'B73_chr1_random')]
+    [1, 1, 10, None, None, None]
+    """
+    if prefixed and '_' in name:
+        name = name.split('_', 1)[1]
+    m = re.fullmatch(r'chr0*(\d+)|(\d{1,2})', name, re.I)
+    return int(m.group(1) or m.group(2)) if m else None
 
 
 def load_qc(fn):
@@ -136,11 +147,18 @@ def main():
     for taxon in sorted(qc):
         rows = qc[taxon]
         g = rows.get('ALL')
-        chroms = sorted((c for c in rows if c != 'ALL' and chrom_num(c) is not None), key=chrom_num)
+        cn = {c: chrom_num(c, prefixed=True) for c in rows if c != 'ALL'}
+        chroms = sorted((c for c in cn if cn[c] is not None), key=lambda c: cn[c])
         flags, per = [], []
+        if cn and not chroms:  # say so instead of reporting the line 'clean'
+            ex = ', '.join(sorted(cn)[:3])
+            print(f'asmqc_summary.py: WARNING: {taxon}: no numbered reference chromosome among {len(cn)} sequences '
+                  f'(e.g. {ex}); per-chromosome flags skipped', file=sys.stderr)
+            flags.append({'sev': 'check', 'chrom': None, 'kind': 'no chromosome names', 'value': len(cn),
+                          'text': f'no numbered chromosome names recognised (e.g. {ex}): per-chromosome checks skipped'})
         for c in chroms:
             r = rows[c]
-            n = chrom_num(c)
+            n = cn[c]
             fm = float(r['frac_mapped'])
             entry = {'chrom': n, 'ref_len_mb': mb(r['ref_len']), 'mapped': round(fm, 4),
                      'inv_mb': mb(r['inv_bp']), 'other_mb': mb(r['other_chr_bp']), 'scaf_mb': mb(r['scaf_bp']),

@@ -113,5 +113,17 @@ check "$LIFT_AGREES" "asmqc (lift mode) and asmqc-fa agree on mapped fractions (
 $PY ../scripts/asmqc_summary.py --qc "$TMP/fa.tsv" --chains "$TMP/chains.tsv" --out-tsv "$TMP/summary.tsv" --out-json "$TMP/summary.json" 2>"$TMP/summary.log"
 check "$( [ $? = 0 ] && grep -q 'chr2: only 83.3% of B73 in syntenic chains' "$TMP/summary.tsv" && echo 1 || echo 0 )" "asmqc_summary.py runs and flags chr2 (83.3% mapped after the translocation)"
 
+# reference with bare chromosome numbers (>1, >2, >3): same flags as chrN; unrecognised names are reported, not "clean"
+sed 's/^>chr/>/' "$TMP/REF.fa" > "$TMP/REFn.fa"
+"$RB" asmqc-fa -t 2 "$TMP/REFn.fa" "$TMP/CAND.fa" > "$TMP/num.tsv" 2>/dev/null
+$PY ../scripts/asmqc_summary.py --qc "$TMP/num.tsv" --out-tsv "$TMP/num.summary.tsv" 2>/dev/null
+check "$(grep -q 'chr2: only 83.3% of B73 in syntenic chains' "$TMP/num.summary.tsv" && echo 1 || echo 0)" "asmqc_summary.py: bare-number reference chromosomes (REFn_2) are parsed"
+sed 's/^>chr/>ctg/' "$TMP/REF.fa" > "$TMP/REFc.fa"
+"$RB" asmqc-fa -t 2 "$TMP/REFc.fa" "$TMP/CAND.fa" > "$TMP/ctgref.tsv" 2>/dev/null
+$PY ../scripts/asmqc_summary.py --qc "$TMP/ctgref.tsv" --out-tsv "$TMP/ctgref.summary.tsv" 2>"$TMP/ctgref.summary.log"
+check "$(grep -q 'no numbered reference chromosome' "$TMP/ctgref.summary.log" && grep -q 'CHECK: no numbered chromosome names' "$TMP/ctgref.summary.tsv" && echo 1 || echo 0)" \
+	"asmqc_summary.py: reference without numbered chromosomes is a CHECK with a warning, not 'clean'"
+check "$($PY -m doctest ../scripts/asmqc_summary.py && $PY -m doctest ../scripts/asmqc_vs_anchorwave.py && echo 1 || echo 0)" "chrom_num doctests (both scripts)"
+
 echo "asmqc: $n_pass passed, $n_fail failed"
 [ "$n_fail" = 0 ]
