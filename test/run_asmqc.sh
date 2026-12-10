@@ -159,6 +159,13 @@ h, u = cnt(f'{d}/g1/HCAND.g.vcf', 102001, 106000), cnt(f'{d}/g1/HCAND.g.vcf', 20
 print(1 if h['ref'] + h['snp'] >= 3800 and abs(h['snp'] - len(t)) <= 0.1 * len(t) and u['del'] == 3000 and u['ref'] == 0 else 0)
 EOF2
 )" "--homology fixture: repeat-rich diverged block between unrelated flanks aligned, unrelated 3 kb block not aligned"
+# experimental env switches are read once with atoi: QA_HOMO=1 == --homology, QA_HOMO=0 / QA_REALN=0 == unset
+mkdir -p "$TMP/hfx/e1" "$TMP/hfx/e0"
+QA_HOMO=1 "$RB" asmqc-fa -t 2 --gvcf "$TMP/hfx/e1" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2> "$TMP/hfx/e1.log"
+QA_HOMO=0 QA_REALN=0 QA_NOSPLITREP=0 QA_GAPGLOBAL=0 "$RB" asmqc-fa -t 2 --gvcf "$TMP/hfx/e0" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2> "$TMP/hfx/e0.log"
+check "$(grep -q 'homology rescue:' "$TMP/hfx/e1.log" && ! grep -q 'homology rescue:' "$TMP/hfx/e0.log" \
+	&& cmp -s "$TMP/hfx/e1/HCAND.g.vcf" "$TMP/hfx/g1/HCAND.g.vcf" && cmp -s "$TMP/hfx/e0/HCAND.g.vcf" "$TMP/hfx/g0/HCAND.g.vcf" \
+	&& echo 1 || echo 0)" "env: QA_HOMO=1 turns homology on (same gVCF as --homology); QA_HOMO=0, QA_REALN=0 etc. equal unset"
 eval "$($PY - "$TMP" <<'EOF'
 import csv, sys
 r = {x['chrom']: x for x in csv.DictReader(open(f'{sys.argv[1]}/lift.tsv'), delimiter='\t')}

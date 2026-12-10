@@ -129,6 +129,10 @@ environment variable (`=0` or unset is off; read once at start-up).
 | `QA_RESCUE=1` | before calling a replacement, align the best diagonal found by 11-mer voting | +0.1% shared SNPs |
 | `QA_SOFT=1` (`=2` prints stats) | drop an anchor when aligning across it has lower AnchorWave penalty | 47 of 291k anchors dropped; +0.04% |
 
+The other experiment switches of `asmqc-fa` / `asmqc-idx` (`QA_REALN*`, `QA_GAPGLOBAL`, `QA_NOSPLITREP`, `QA_HOMO*`,
+described in the comments of `asmqc.c`) are read the same way, once, before the command-line options, so
+`--homology*` overrides `QA_HOMO*`; `QA_REALN_LOG`, `QA_DUMP_ANCHORS` (file names) and `QA_ONLY` (a chromosome) are strings.
+
 ## Tests
 
 `test/run_asmqc.sh` (part of `make test`) builds a synthetic reference/assembly pair

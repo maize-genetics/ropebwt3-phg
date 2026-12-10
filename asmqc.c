@@ -312,7 +312,21 @@ static int QA_CK = 19, QA_COCC = 32; // tunable for experiments (env QA_CK / QA_
 static double QA_CMIN = 0.0;          // minimum chain score as a fraction of the shorter side
 static int qa_chain_on = 0, qa_rescue_on = 0, qa_soft = 0; // env QA_CHAIN / QA_RESCUE / QA_SOFT
 
-/* Read the experimental switches once, before any worker thread starts. */
+// experimental re-alignment of replacements (env QA_REALN*; see qa_replace_r)
+typedef struct { int on, dry, force, win; double ratio, minid, bf; int64_t maxlen, b0, cells; FILE *log; } qa_realn_opt_t;
+static qa_realn_opt_t qa_ro = { 0, 0, 0, 0, 0.5, 0.0, 0.1, 100000, 500, 2000000000LL, 0 };
+// --homology (env QA_HOMO / QA_HOMO_LEN / QA_HOMO_ID / QA_HOMO_K / QA_HOMO_OCC; the options override the env)
+static int qa_homo_on = 0, qa_homo_k = 15, qa_homo_occ = 32;
+static int64_t qa_homo_len = 300;
+static double qa_homo_id = 0.85;
+static int qa_nosplitrep = 0;          // env QA_NOSPLITREP
+static int64_t qa_gapglobal = 0;       // env QA_GAPGLOBAL
+static const char *qa_only = 0;        // env QA_ONLY: align only this reference chromosome
+static FILE *qa_dump_fp = 0;           // env QA_DUMP_ANCHORS: chained syntenic anchors
+
+/* Read the experimental switches once, before any worker thread starts (and before the command-line options,
+ * which override them). Every switch is a number parsed with atoi/atof/atol (QA_X=0 is off) except the file
+ * names QA_REALN_LOG / QA_DUMP_ANCHORS and the chromosome name QA_ONLY. */
 static void qa_env_init(void)
 {
 	char *e;
@@ -322,6 +336,33 @@ static void qa_env_init(void)
 	if ((e = getenv("QA_CK"))) QA_CK = atoi(e);
 	if ((e = getenv("QA_COCC"))) QA_COCC = atoi(e);
 	if ((e = getenv("QA_CMIN"))) QA_CMIN = atof(e);
+	if ((e = getenv("QA_REALN"))) qa_ro.on = atoi(e);
+	if ((e = getenv("QA_REALN_DRY"))) qa_ro.dry = atoi(e);
+	if ((e = getenv("QA_REALN_FORCE"))) qa_ro.force = atoi(e);
+	if ((e = getenv("QA_REALN_WIN"))) qa_ro.win = atoi(e);
+	if ((e = getenv("QA_REALN_RATIO"))) qa_ro.ratio = atof(e);
+	if ((e = getenv("QA_REALN_MINID"))) qa_ro.minid = atof(e);
+	if ((e = getenv("QA_REALN_BF"))) qa_ro.bf = atof(e);
+	if ((e = getenv("QA_REALN_MAX"))) qa_ro.maxlen = atol(e);
+	if ((e = getenv("QA_REALN_B"))) qa_ro.b0 = atol(e);
+	if ((e = getenv("QA_REALN_CELLS"))) qa_ro.cells = atol(e);
+	if ((e = getenv("QA_REALN_LOG")) && qa_ro.log == 0) {
+		qa_ro.log = fopen(e, "w");
+		if (qa_ro.log) fprintf(qa_ro.log, "#r0\tlr\tla\tband\tpen_aln\tpen_rep\tidentity\tn_snp\tn_gap\tgap_bp\taccepted\twhy\n");
+		else fprintf(stderr, "[W::%s] QA_REALN_LOG: cannot write '%s'\n", __func__, e);
+	}
+	if ((e = getenv("QA_HOMO"))) qa_homo_on = atoi(e);
+	if ((e = getenv("QA_HOMO_LEN"))) qa_homo_len = atol(e);
+	if ((e = getenv("QA_HOMO_ID"))) qa_homo_id = atof(e);
+	if ((e = getenv("QA_HOMO_K"))) qa_homo_k = atoi(e);
+	if ((e = getenv("QA_HOMO_OCC"))) qa_homo_occ = atoi(e);
+	if ((e = getenv("QA_NOSPLITREP"))) qa_nosplitrep = atoi(e);
+	if ((e = getenv("QA_GAPGLOBAL"))) qa_gapglobal = atol(e);
+	qa_only = getenv("QA_ONLY");
+	if ((e = getenv("QA_DUMP_ANCHORS")) && qa_dump_fp == 0) {
+		qa_dump_fp = fopen(e, "w");
+		if (qa_dump_fp == 0) fprintf(stderr, "[W::%s] QA_DUMP_ANCHORS: cannot write '%s'\n", __func__, e);
+	}
 	if (QA_CK < 8 || QA_CK > 24) {
 		fprintf(stderr, "[W::%s] QA_CK=%d out of range [8,24]; using 19\n", __func__, QA_CK);
 		QA_CK = 19;
@@ -566,37 +607,9 @@ static void qa_stat_add(qa_stat_t *d, const qa_stat_t *x)
  *   either its AnchorWave penalty is <= the replacement's (QA_REALN_FORCE=0) or always (QA_REALN_FORCE=1).
  * QA_REALN_DRY=1 computes and logs only. QA_REALN_LOG=FILE logs every attempt. Segments longer than
  * QA_REALN_WIN (> 0) are cut into windows of that many bp, proportionally on both sides (AnchorWave -w style). */
-typedef struct { int on, dry, force, win; double ratio, minid, bf; int64_t maxlen, b0, cells; FILE *log; } qa_realn_opt_t;
-static qa_realn_opt_t qa_ro;
-static pthread_mutex_t qa_ro_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t qa_ro_lock = PTHREAD_MUTEX_INITIALIZER; // QA_REALN_LOG writes
 static int64_t qa_ro_n[4]; // attempts, accepted, accepted ref bp, attempted ref bp
-static const qa_realn_opt_t *qa_realn_opt(void)
-{
-	static volatile int init = 0;
-	if (!init) {
-		char *e;
-		pthread_mutex_lock(&qa_ro_lock);
-		if (!init) {
-			qa_ro.on = (e = getenv("QA_REALN"))? atoi(e) : 0;
-			qa_ro.dry = (e = getenv("QA_REALN_DRY"))? atoi(e) : 0;
-			qa_ro.force = (e = getenv("QA_REALN_FORCE"))? atoi(e) : 0;
-			qa_ro.win = (e = getenv("QA_REALN_WIN"))? atoi(e) : 0;
-			qa_ro.ratio = (e = getenv("QA_REALN_RATIO"))? atof(e) : 0.5;
-			qa_ro.minid = (e = getenv("QA_REALN_MINID"))? atof(e) : 0.0;
-			qa_ro.bf = (e = getenv("QA_REALN_BF"))? atof(e) : 0.1;
-			qa_ro.maxlen = (e = getenv("QA_REALN_MAX"))? atol(e) : 100000;
-			qa_ro.b0 = (e = getenv("QA_REALN_B"))? atol(e) : 500;
-			qa_ro.cells = (e = getenv("QA_REALN_CELLS"))? atol(e) : 2000000000LL;
-			if ((e = getenv("QA_REALN_LOG")) != 0) {
-				qa_ro.log = fopen(e, "w");
-				if (qa_ro.log) fprintf(qa_ro.log, "#r0\tlr\tla\tband\tpen_aln\tpen_rep\tidentity\tn_snp\tn_gap\tgap_bp\taccepted\twhy\n");
-			}
-			init = 1;
-		}
-		pthread_mutex_unlock(&qa_ro_lock);
-	}
-	return &qa_ro;
-}
+static const qa_realn_opt_t *qa_realn_opt(void) { return &qa_ro; } // set by qa_env_init()
 
 // one global alignment in a wider band; commits (SNPs / indels / aligned bp + gVCF states) only if accepted
 static int qa_ksw_try(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, const qa_realn_opt_t *o, int why)
@@ -663,25 +676,7 @@ static int qa_ksw_try(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
  * is >= qa_homo_id and its penalty is below replacing it. The pieces left and right of an accepted block are searched
  * the same way (recursively); whatever is left stays a replacement. Unrelated sequence gives no long chain or fails
  * the identity floor. */
-static int qa_homo_on = -1, qa_homo_k = 15, qa_homo_occ = 32;
-static int64_t qa_homo_len = 300;
-static double qa_homo_id = 0.85;
 static int64_t qa_homo_n[3]; // blocks accepted, reference bp aligned, chains rejected by a floor
-static pthread_mutex_t qa_homo_lock = PTHREAD_MUTEX_INITIALIZER;
-static void qa_homo_init(void)
-{
-	char *e;
-	if (qa_homo_on >= 0) return;
-	pthread_mutex_lock(&qa_homo_lock);
-	if (qa_homo_on < 0) {
-		if ((e = getenv("QA_HOMO_LEN"))) qa_homo_len = atol(e);
-		if ((e = getenv("QA_HOMO_ID"))) qa_homo_id = atof(e);
-		if ((e = getenv("QA_HOMO_K"))) qa_homo_k = atoi(e);
-		if ((e = getenv("QA_HOMO_OCC"))) qa_homo_occ = atoi(e);
-		qa_homo_on = (e = getenv("QA_HOMO"))? atoi(e) : 0;
-	}
-	pthread_mutex_unlock(&qa_homo_lock);
-}
 
 static void qa_homo_replace(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why, int depth)
 {
@@ -715,7 +710,6 @@ static void qa_homo_replace(const uint8_t *R, int64_t lr, const uint8_t *A, int6
 static void qa_replace_r(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
 {
 	const qa_realn_opt_t *o = qa_realn_opt();
-	qa_homo_init();
 	if (qa_homo_on > 0) { qa_homo_replace(R, lr, A, la, b, st, r0, why, 0); return; }
 	if (o->on && lr > 0 && la > 0) {
 		int64_t mx = lr > la? lr : la, mn = lr < la? lr : la;
@@ -749,8 +743,7 @@ static void qa_seeded_or_replace(const uint8_t *R, int64_t lr, const uint8_t *A,
 	int64_t n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
 	memset(&t, 0, sizeof(t));
 	qa_seeded(R, lr, A, la, depth, b, &t, r0);
-	{ static int nosr = -1; if (nosr < 0) { char *e = getenv("QA_NOSPLITREP"); nosr = e? atoi(e) : 0; }
-	  if (nosr) t.pen = 0; } // experimental (QA_NOSPLITREP=1): keep the seed-split result even when a replacement scores better
+	if (qa_nosplitrep) t.pen = 0; // experimental (QA_NOSPLITREP=1): keep the seed-split result even when a replacement scores better
 	if (t.pen > qa_gapcost(lr) + qa_gapcost(la)) {
 		b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; // base states are overwritten by the replacement
 		qa_replace_r(R, lr, A, la, b, st, r0, 1);
@@ -922,8 +915,7 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 	}
 	{ // experimental (QA_GAPGLOBAL=MAXLEN): the whole inter-anchor gap as one global alignment with AnchorWave's
 	  // scoring (band |lr-la| + max(QA_REALN_B, QA_REALN_BF*max)), replacement when that scores better
-		static int64_t gmax = -1;
-		if (gmax < 0) { char *e = getenv("QA_GAPGLOBAL"); gmax = e? atol(e) : 0; }
+		int64_t gmax = qa_gapglobal;
 		if (gmax > 0 && lr > 0 && la > 0 && lr <= gmax && la <= gmax) {
 			qa_realn_opt_t o = *qa_realn_opt();
 			o.dry = 0, o.force = 0;
@@ -1356,12 +1348,7 @@ static int qc_gvcf_finish(qc_ctx_t *q)
 	return ret;
 }
 
-static FILE *qa_anchor_dump(void)
-{
-	static FILE *fp = 0; static int init = 0;
-	if (!init) { char *e = getenv("QA_DUMP_ANCHORS"); if (e) fp = fopen(e, "w"); init = 1; }
-	return fp;
-}
+static FILE *qa_anchor_dump(void) { return qa_dump_fp; } // opened by qa_env_init()
 
 /* Chain one (assembly sequence, reference sequence) group; pts sorted by r then c. */
 static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t rsid, int64_t n, const qc_pt_t *pts, qa_buf_t *qb)
@@ -1528,7 +1515,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 	// the main chain's gap only deletes what is left unclaimed.
 	if (q->seq && is_syn && n_ch > 0 && qc_soft_on())
 		for (i = 0; i < n_ch; ++i) qc_soften_chain(q, &ch[i], pts, rsid, csid, k, qb);
-	if (q->seq && is_syn && n_ch > 0 && getenv("QA_ONLY") && strcmp(qc_suffix(q->sid->name[rsid]), getenv("QA_ONLY")) != 0) n_ch = 0, is_syn = 0; // experiments: one chromosome
+	if (q->seq && is_syn && n_ch > 0 && qa_only && strcmp(qc_suffix(q->sid->name[rsid]), qa_only) != 0) n_ch = 0, is_syn = 0; // experiments: one chromosome
 	if (q->seq && is_syn && n_ch > 0) {
 		int64_t nb = q->sid->len[rsid] + 2, z;
 		if (qc_gvcf_dir) {
@@ -2255,7 +2242,6 @@ static uint8_t **qf_prepare_ref(qc_opt_t *opt, qf_tab_t *T, const qf_seqs_t *ref
 	int64_t i, n_uniq = 0;
 	int32_t r;
 	memset(T, 0, sizeof(*T));
-	(void)qa_anchor_dump(); // open before the worker threads start
 	qf_build_table(T, ref, opt->k, opt->stride);
 	qf_scan(T, ref, 0, 1, n_threads);
 	any = (uint8_t**)calloc(ref->n, sizeof(uint8_t*));
