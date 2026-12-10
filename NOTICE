@@ -25,6 +25,14 @@ libsais
 Copyright (c) Ilya Grebnov
 Licensed under the Apache License, Version 2.0.
 
+ksw2 (ksw2.h, ksw2_extd2_sse.c), from minimap2 2.27 (https://github.com/lh3/minimap2)
+Copyright (c) 2018- Dana-Farber Cancer Institute; 2017-2018 Broad Institute, Inc.
+Licensed under the MIT License (see KSW2_NOTICE.txt).
+
+sse2neon (sse2neon/emmintrin.h), vendored unchanged from minimap2 2.27
+(https://github.com/lh3/minimap2/tree/v2.27/sse2neon; https://github.com/jratcliff63367/sse2neon)
+SSE-to-NEON translation used to build ksw2 on ARM. MIT License (text in the file header).
+
 
 Modifications in this fork
 --------------------------

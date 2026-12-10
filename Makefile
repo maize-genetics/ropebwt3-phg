@@ -12,6 +12,16 @@ ifneq ($(asan),)
 	LIBS+=-fsanitize=address -ldl
 endif
 
+# ksw2 (asmqc-fa) is SSE code: SSE4.1 on x86; on ARM (Apple silicon, aarch64 Linux) its SSE2 path is
+# built through sse2neon, as minimap2 does. The target is taken from $(CC); override with arch=x86_64|arm64.
+arch?=		$(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
+ifneq ($(filter x86_64 amd64 i386 i486 i586 i686,$(arch)),)
+	KSW2_FLAGS=-msse4.1
+else ifneq ($(filter aarch64 arm64 arm%,$(arch)),)
+	KSW2_FLAGS=-DKSW_SSE2_ONLY -D__SSE2__ -Isse2neon
+	CFLAGS+=-fsigned-char
+endif
+
 ifneq ($(omp),0)
 	CPPFLAGS=-DLIBSAIS_OPENMP
 	CFLAGS+=-fopenmp
@@ -27,7 +37,8 @@ endif
 all:$(PROG)
 
 ksw2_extd2_sse.o:ksw2_extd2_sse.c ksw2.h kalloc.h
-		$(CC) -c $(CFLAGS) -msse4.1 -DHAVE_KALLOC $(CPPFLAGS) $(INCLUDES) $< -o $@
+		@if [ -z "$(KSW2_FLAGS)" ]; then echo "ERROR: ksw2 needs x86 (SSE4.1) or ARM (NEON); unknown arch '$(arch)' (set arch=x86_64 or arch=arm64)" >&2; exit 1; fi
+		$(CC) -c $(CFLAGS) $(KSW2_FLAGS) -DHAVE_KALLOC $(CPPFLAGS) $(INCLUDES) $< -o $@
 
 ropebwt3:$(OBJS) main.o
 		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)

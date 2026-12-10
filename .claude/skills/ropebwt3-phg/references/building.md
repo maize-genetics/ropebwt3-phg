@@ -7,6 +7,7 @@ git clone https://github.com/maize-genetics/ropebwt3-phg
 cd ropebwt3-phg
 git checkout <branch>      # the branch this skill came from has every command described here
 make                       # needs gcc and zlib; "make omp=0" if the compiler has no OpenMP (e.g. macOS clang)
+                           # x86-64 and ARM (Apple silicon, aarch64 Linux); sh build-omp.sh for OpenMP with Apple clang
 make test                  # optional: unit and end-to-end tests on small fixtures
 ```
 

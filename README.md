@@ -20,6 +20,7 @@
 git clone https://github.com/maize-genetics/ropebwt3-phg
 cd ropebwt3-phg
 make  # use "make omp=0" if your compiler doesn't suport OpenMP
+      # x86-64 and ARM (Apple silicon, aarch64 Linux) both build; on ARM, ksw2 goes through sse2neon
 
 # Toy examples
 echo -e 'AGG\nAGC' | ./ropebwt3 build -LR -
