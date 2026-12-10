@@ -88,15 +88,11 @@ static const char *qc_cls_name[] = { "syn", "syn_inv", "other_chr", "scaffold" }
 typedef struct qa_var_s { int64_t pos, rlen, alen; uint8_t r, a, type; } qa_var_t;
 
 typedef struct {
-	uint8_t *tb; int64_t m_tb;
-	int32_t *h0, *h1, *f0, *f1; int32_t m_w;
-	uint8_t *rc; int64_t m_rc;
-	int32_t *ev; int64_t n_ev, m_ev;        // pending events of one DP: >0 insertion, <0 deletion
-	uint8_t *ops; int64_t n_ops, m_ops;     // traceback path, end to start: 0 match, 1 mismatch, 2 ins, 3 del
+	uint8_t *rc; int64_t m_rc;              // reverse-complemented assembly segment (inverted chains)
 	uint64_t *ka, *kb; int64_t m_ka, m_kb;  // seeding scratch
 	int dump;                               // --variants: collect SNP / replacement records
-	struct qa_var_s *v, *pv;                // committed / pending (one DP)
-	int64_t n_v, m_v, n_pv, m_pv;
+	struct qa_var_s *v;                     // variant records
+	int64_t n_v, m_v;
 } qa_buf_t;
 #define QA_VSNP 0
 #define QA_VREP 1
@@ -119,7 +115,7 @@ typedef struct {
 
 static void qa_buf_free(qa_buf_t *b)
 {
-	free(b->tb); free(b->h0); free(b->h1); free(b->f0); free(b->f1); free(b->rc); free(b->ev); free(b->ka); free(b->kb); free(b->v); free(b->pv); free(b->ops);
+	free(b->rc); free(b->ka); free(b->kb); free(b->v);
 	memset(b, 0, sizeof(*b));
 }
 
@@ -143,19 +139,7 @@ static void qa_replace(qa_stat_t *st, int64_t lr, int64_t la, qa_buf_t *b, int64
 	if (lr > 0 && la > 0) st->rep_n++;
 }
 
-static inline void qa_push_ev(qa_buf_t *b, int32_t v)
-{
-	if (b->n_ev == b->m_ev) b->m_ev = b->m_ev? b->m_ev * 2 : 256, b->ev = (int32_t*)realloc(b->ev, b->m_ev * sizeof(int32_t));
-	b->ev[b->n_ev++] = v;
-}
-
 static inline int qa_acgt(uint8_t c) { return c >= 1 && c <= 4; }
-
-static inline void qa_push_op(qa_buf_t *b, uint8_t op, int64_t n)
-{
-	if (b->n_ops + n > b->m_ops) { b->m_ops = (b->n_ops + n) * 2; b->ops = (uint8_t*)realloc(b->ops, b->m_ops); }
-	memset(b->ops + b->n_ops, op, n); b->n_ops += n;
-}
 
 
 /* AnchorWave's gap model: match 0, mismatch 4, 2-piece affine gaps min(4+2l, 80+l) (WFA penalties in
