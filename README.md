@@ -741,6 +741,16 @@ B97     clean
 * `scripts/asmqc_summary.py`, `scripts/asmqc_vs_anchorwave.py` — review flags; agreement with
   `phg calc-vcf-metrics` output.
 
+Variant calls for two assemblies from FASTA, or for every assembly in an index (then `bgzip` and
+`bcftools index` each `gvcf/*.g.vcf`):
+```sh
+ropebwt3 asmqc-fa  -t 16 --gvcf gvcf/ B73.fa lineA.fa lineB.fa > qc.tsv
+ropebwt3 asmqc-idx -t 16 --gvcf gvcf/ --ref-prefix=B73 idx.fmd > qc.tsv
+```
+Assembly and reference names must not contain `_`, and chromosome names must agree between them (`chr01`,
+`Chr1` and `1` match; `Chromosome01` does not). [scripts/genic-prescreen/](scripts/genic-prescreen/README.md)
+turns these calls into a BED of regions where a forced whole-genome alignment gives runs of false SNPs.
+
 Start with the user guide, [docs/asmqc-guide.md](docs/asmqc-guide.md) (what it does, quick start, reading
 the output and flags, review workflow, FAQ). The method, all output columns, the validation against
 AnchorWave on 24 NAM founders and the experimental switches are in [docs/asmqc.md](docs/asmqc.md).

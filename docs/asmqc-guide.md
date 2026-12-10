@@ -218,6 +218,25 @@ AnchorWave reports a dense run of mismatches; see the comparison notes in the GR
 **Cost** (maize, 2.1-Gb B73 vs one assembly): asmqc-fa ~3-5 min and ~8-9 GB at 8-16 threads; asmqc-idx
 adds ~1-3 min of extraction per assembly and maps the FMD (10.6 GB for 88 maize assemblies, shared).
 
+## Screening for SNP-run regions
+
+Where an assembly is diverged or rearranged, a forced whole-genome alignment (for example AnchorWave) often
+reports a run of near-consecutive SNPs, while this caller reports a deletion, a replacement, or a dense SNP
+cluster of its own. `scripts/genic-prescreen/` reads the gVCFs above and writes those places as a BED per
+assembly, so calls there can be masked or down-weighted:
+
+```sh
+scripts/genic-prescreen/prescreen_from_fasta.sh -r REF.fa -n REF-NAME -l lines.tsv -o OUT -t 16 -j 4 [-g REF.gff3]
+```
+
+`lines.tsv` is `name<TAB>fasta`, one assembly per line. Each assembly gets
+`OUT/prescreen/<name>.vs-<REF>.flagged.bed` (classes `snp_cluster`, `deletion`, `replacement`), and
+`OUT/recurrence.vs-<REF>.bed` counts how many assemblies flag each region. `prescreen_from_index.sh` does the
+same from an existing index. On 7 maize assemblies the flags found 93% of AnchorWave's near-consecutive SNP runs
+in genes, with about one flagged gene in five actually containing a run; treat a flag as a caution, not as proof.
+Options, outputs and the validation are in [scripts/genic-prescreen/README.md](../scripts/genic-prescreen/README.md)
+and `VALIDATION.md` beside it.
+
 ## Reviewing a batch
 
 ```mermaid
