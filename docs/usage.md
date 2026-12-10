@@ -53,7 +53,9 @@ The reference is selected by **sequence-name prefix**, so name the reference
 sequences with a common prefix (e.g. `B73_chr1`, `B73_chr2`, …) distinct from
 the other genomes.
 
-On macOS build the tool with `make omp=0` (Apple clang lacks `-fopenmp`).
+On macOS build the tool with `make omp=0` (Apple clang lacks `-fopenmp`), or `sh build-omp.sh`
+for an OpenMP build. Intel and Apple-silicon Macs both build: on ARM the Makefile compiles ksw2
+through the bundled `sse2neon` header instead of `-msse4.1`.
 
 ---
 

@@ -3,13 +3,23 @@ CFLAGS=		-g -Wall -Wc++-compat -O3
 CPPFLAGS=
 INCLUDES=
 OBJS=		libsais.o libsais64.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o \
-			dawg.o fm-index.o ssa.o sais-ss.o build.o search.o bwa-sw.o lift.o ps4g.o hitcount.o pairing.o isa.o extract.o snap.o errprof.o edstats.o
+			dawg.o fm-index.o ssa.o sais-ss.o build.o search.o bwa-sw.o lift.o ps4g.o hitcount.o pairing.o isa.o extract.o snap.o errprof.o edstats.o asmqc.o ksw2_extd2_sse.o
 PROG=		ropebwt3
 LIBS=		-lpthread -lz -lm
 
 ifneq ($(asan),)
 	CFLAGS+=-fsanitize=address
 	LIBS+=-fsanitize=address -ldl
+endif
+
+# ksw2 (asmqc-fa) is SSE code: SSE4.1 on x86; on ARM (Apple silicon, aarch64 Linux) its SSE2 path is
+# built through sse2neon, as minimap2 does. The target is taken from $(CC); override with arch=x86_64|arm64.
+arch?=		$(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
+ifneq ($(filter x86_64 amd64 i386 i486 i586 i686,$(arch)),)
+	KSW2_FLAGS=-msse4.1
+else ifneq ($(filter aarch64 arm64 arm%,$(arch)),)
+	KSW2_FLAGS=-DKSW_SSE2_ONLY -D__SSE2__ -Isse2neon
+	CFLAGS+=-fsigned-char
 endif
 
 ifneq ($(omp),0)
@@ -25,6 +35,10 @@ endif
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
 
 all:$(PROG)
+
+ksw2_extd2_sse.o:ksw2_extd2_sse.c ksw2.h kalloc.h
+		@if [ -z "$(KSW2_FLAGS)" ]; then echo "ERROR: ksw2 needs x86 (SSE4.1) or ARM (NEON); unknown arch '$(arch)' (set arch=x86_64 or arch=arm64)" >&2; exit 1; fi
+		$(CC) -c $(CFLAGS) $(KSW2_FLAGS) -DHAVE_KALLOC $(CPPFLAGS) $(INCLUDES) $< -o $@
 
 ropebwt3:$(OBJS) main.o
 		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
@@ -72,13 +86,20 @@ test/test_errprof.o:test/test_errprof.c
 test/test_errprof:test/test_errprof.o errprof.o
 		$(CC) $(CFLAGS) $^ -o $@ -lm
 
+test/test_asmqc.o:test/test_asmqc.c asmqc.c ksw2.h lift.h io.h
+		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
+
+# test_asmqc includes asmqc.c itself (its helpers are static), so it links asmqc.o's dependencies, not asmqc.o
+test/test_asmqc:test/test_asmqc.o ksw2_extd2_sse.o dawg.o libsais.o lift.o ps4g.o fm-index.o ssa.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o
+		$(CC) $(CFLAGS) $^ -o $@ -lpthread -lz -lm
+
 test/test_edstats.o:test/test_edstats.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 test/test_edstats:test/test_edstats.o edstats.o errprof.o
 		$(CC) $(CFLAGS) $^ -o $@ -lm
 
-test:$(PROG) test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats
+test:$(PROG) test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats test/test_asmqc
 		@mkdir -p test/output
 		./test/test_ps4g test/output
 		./test/test_hitcount
@@ -87,10 +108,12 @@ test:$(PROG) test/test_ps4g test/test_hitcount test/test_lift test/test_pairing 
 		./test/test_extract test/output
 		./test/test_errprof
 		./test/test_edstats
+		./test/test_asmqc
 		cd test && ./run_integration.sh
+		cd test && ./run_asmqc.sh
 
 clean:
-		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM test/*.o test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats test/output test/tmp
+		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM test/*.o test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats test/test_asmqc test/output test/tmp test/tmp_asmqc
 
 # Regenerate the header dependencies below (everything after "DO NOT DELETE") with the
 # compiler's -MM; run `make depend` after adding a source file or changing an #include.

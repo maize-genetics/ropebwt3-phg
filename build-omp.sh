@@ -28,6 +28,7 @@ SELF=$(cd "$(dirname "$0")" && pwd)
 B="${TMPDIR:-/tmp}/ropebwt3-omp-build"
 rm -rf "$B" && mkdir -p "$B"
 cp "$SELF"/*.c "$SELF"/*.h "$SELF/Makefile" "$B"/
+cp -R "$SELF/sse2neon" "$B"/  # ksw2 (asmqc-fa) on Apple silicon builds through sse2neon; see Makefile
 
 # omp=0 stops the Makefile adding bare `-fopenmp` (Apple clang rejects it); we
 # inject the clang-compatible OpenMP flags via CPPFLAGS/LIBS instead. An rpath
