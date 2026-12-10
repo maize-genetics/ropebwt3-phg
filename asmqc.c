@@ -1261,6 +1261,16 @@ static int qc_run(const qc_opt_t *opt, const rb3_sid_t *sid, const char *ref_pre
 			{ qc_acc_t tmp_a = *a; tmp_a.n_ivl = 0; qc_acc_merge(&tot, &tmp_a); } // intervals are not needed for ALL
 		}
 		qc_print_row(fp, taxa[t], "ALL", tl, tanch, &tot, tm, tinv, toth, tsc, opt->k);
+		if (toth + tsc > 0 && tm * 10 < toth + tsc) { // names most likely do not match (stderr only)
+			int64_t ra = -1, as = -1;
+			for (sx = 0; sx < sid->n_seq && (ra < 0 || as < 0); ++sx) {
+				if (ra < 0 && q.seq_ref[sx] >= 0) ra = sx;
+				if (as < 0 && q.seq_taxon[sx] == t) as = sx;
+			}
+			fprintf(stderr, "[W::%s] %s: %ld bp in same-chromosome chains but %ld bp on other chromosomes / scaffolds; chromosomes are "
+					"matched by the text after the first '_' ('%s' -> '%s', '%s' -> '%s'): check that chromosome names agree and taxon names have no '_'\n",
+					__func__, taxa[t], (long)tm, (long)(toth + tsc), sid->name[ra], qc_suffix(sid->name[ra]), sid->name[as], qc_suffix(sid->name[as]));
+		}
 		free(tot.ivl); free(tot.b.hist);
 	}
 	free(buf);

@@ -78,6 +78,12 @@ sed 's/^>/>REF_v5_/' "$TMP/REF.fa" > "$TMP/REFv5.fa"
 check "$( grep -q "using 'REF-v5'" "$TMP/rn1.log" && sed 's/^\(CAND\tREF\)-v5_/\1_/' "$TMP/rn1.tsv" | cmp -s - "$TMP/fa.tsv" \
 	&& cmp -s "$TMP/rn1.tsv" "$TMP/rn2.tsv" && echo 1 || echo 0 )" "asmqc-fa --ref-name REF_v5: sanitised to REF-v5 (warned), same QC as the default name"
 
+# ---- chromosome names that match nothing (CAND_ctgN): stdout unchanged in kind, but a warning on stderr ----
+sed 's/^>CAND_chr/>CAND_ctg/' "$TMP/CAND.fa" > "$TMP/CTG.fa"
+"$RB" asmqc-fa -t 2 "$TMP/REF.fa" "$TMP/CTG.fa" > "$TMP/ctg.tsv" 2> "$TMP/ctg.log"
+check "$( grep -q "CTG: 0 bp in same-chromosome chains" "$TMP/ctg.log" && ! grep -q "same-chromosome chains" "$TMP/fa.log" && echo 1 || echo 0 )" \
+	"asmqc-fa: warns when an assembly has no same-chromosome chains but many elsewhere (and not otherwise)"
+
 # ---- lift mode: build a two-genome index, lift, asmqc ----
 sed 's/^>/>REF_/' "$TMP/REF.fa" > "$TMP/REFp.fa"
 cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"
