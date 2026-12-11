@@ -40,6 +40,7 @@ awk -F'\t' 'NF<2 || $1 ~ /[_.]/ || seen[$1]++ {print "bad or duplicate line name
 cut -f1 "$LIST" > "$OUT/lines.txt"
 [ -n "$MAP" ] && awk -F'\t' '{print $1 "\t" $2}' "$MAP" > "$OUT/rename.txt"
 export HERE OUT REF RN TPJ MAP GFF CHROMS EXTRA DEL RB PY BC BZ
+. "$HERE/portable.sh"
 
 one() {
   set -euo pipefail
@@ -48,22 +49,22 @@ one() {
   ln -sfn "$(readlink -f "$FA")" "$OUT/in/$N.fa"
   if [ ! -s "$OUT/gvcf/$P.g.vcf.gz.csi" ]; then
     mkdir -p "$OUT/gvcf/$P.tmp"
-    /usr/bin/time -v -o "$L.asmqc.time" "$RB" asmqc-fa --ref-name "$RN" -t "$TPJ" --gvcf "$OUT/gvcf/$P.tmp" \
+    timev -o "$L.asmqc.time" "$RB" asmqc-fa --ref-name "$RN" -t "$TPJ" --gvcf "$OUT/gvcf/$P.tmp" \
       --chains "$OUT/chains/$P.chains.raw.tsv" "$REF" "$OUT/in/$N.fa" > "$OUT/qc/$P.qc.tsv" 2> "$L.asmqc.log"
     if [ -n "$MAP" ]; then
-      /usr/bin/time -v -o "$L.bgzip.time" "$BC" annotate --rename-chrs "$OUT/rename.txt" --threads 2 -Oz \
+      timev -o "$L.bgzip.time" "$BC" annotate --rename-chrs "$OUT/rename.txt" --threads 2 -Oz \
         -o "$OUT/gvcf/$P.g.vcf.gz" "$OUT/gvcf/$P.tmp/$N.g.vcf"
       awk -F'\t' -v OFS='\t' -v p="${RN}_" 'NR==FNR{m[p $1]=p $2; next} FNR>1 && ($1 in m){$1=m[$1]} {print}' \
         "$OUT/rename.txt" "$OUT/chains/$P.chains.raw.tsv" > "$OUT/chains/$P.chains.tsv"
     else
-      /usr/bin/time -v -o "$L.bgzip.time" "$BZ" -@ 2 -c "$OUT/gvcf/$P.tmp/$N.g.vcf" > "$OUT/gvcf/$P.g.vcf.gz"
+      timev -o "$L.bgzip.time" "$BZ" -@ 2 -c "$OUT/gvcf/$P.tmp/$N.g.vcf" > "$OUT/gvcf/$P.g.vcf.gz"
       mv "$OUT/chains/$P.chains.raw.tsv" "$OUT/chains/$P.chains.tsv"
     fi
     rm -rf "$OUT/gvcf/$P.tmp" "$OUT/chains/$P.chains.raw.tsv"
-    /usr/bin/time -v -o "$L.index.time" "$BC" index -f "$OUT/gvcf/$P.g.vcf.gz"
+    timev -o "$L.index.time" "$BC" index -f "$OUT/gvcf/$P.g.vcf.gz"
   fi
   g=(); [ -n "$GFF" ] && g=(--gff "$GFF" --whole-genome)
-  /usr/bin/time -v -o "$L.prescreen.time" "$PY" "$HERE/genic_prescreen.py" --gvcf "$OUT/gvcf/$P.g.vcf.gz" \
+  timev -o "$L.prescreen.time" "$PY" "$HERE/genic_prescreen.py" --gvcf "$OUT/gvcf/$P.g.vcf.gz" \
     --out-prefix "$OUT/prescreen/$P" --chains "$OUT/chains/$P.chains.tsv" --ref-prefix "$RN" --ref-name "$RN" \
     --line-name "$N" --chroms "$CHROMS" --bed --bcftools "$BC" "${g[@]}" $EXTRA > "$L.prescreen.log" 2>&1
   [ "$DEL" = 1 ] && rm -f "$OUT/gvcf/$P.g.vcf.gz" "$OUT/gvcf/$P.g.vcf.gz.csi"
@@ -73,11 +74,14 @@ one() {
 # errexit is ignored inside an '||' list, so one() runs in its own bash under errexit and the '||' stays outside;
 # a failed step leaves no done file
 one_safe() {
-  bash -c 'set -euo pipefail; one "$1" "$2"' _ "$1" "$2" || echo "FAILED $1 (see $OUT/logs/$1.vs-$RN.*; rerun the same command to retry)"
+  bash -c 'set -euo pipefail; one "$1" "$2"' _ "$1" "$2" && return 0
+  echo "$1" >> "$OUT/failed.txt"
+  echo "FAILED $1 (see $OUT/logs/$1.vs-$RN.*; rerun the same command to retry)" >&2
 }
 export -f one one_safe
 # xargs waits for its own children; no process-name polling
-awk -F'\t' 'NF>=2{print $1; print $2}' "$LIST" | xargs -d '\n' -n 2 -P "$J" bash -c 'one_safe "$1" "$2"' _
+rm -f "$OUT/failed.txt"
+awk -F'\t' 'NF>=2{print $1; print $2}' "$LIST" | xargs_lines -n 2 -P "$J" bash -c 'one_safe "$1" "$2"' _
 # summaries over the lines that finished
 ls "$OUT/done" | sed 's/\.done$//' | grep -Fxf - "$OUT/lines.txt" > "$OUT/lines.done.txt" || true
 [ -s "$OUT/lines.done.txt" ] || { echo "no line finished" >&2; exit 1; }
@@ -87,3 +91,8 @@ mm=(); [ -n "$MINL" ] && mm=(--min-lines "$MINL")
 [ -n "$GFF" ] && "$PY" "$HERE/gene_matrix.py" --run-dir "$OUT/prescreen" --lines "$OUT/lines.done.txt" --suffix ".vs-$RN" \
   --out "$OUT/gene_by_line_score.vs-$RN.tsv"
 echo "$(wc -l < "$OUT/lines.done.txt") of $(wc -l < "$OUT/lines.txt") lines done; outputs in $OUT/prescreen, $OUT/recurrence.vs-$RN.bed"
+# the summaries above cover the lines that finished; a failed line still makes the run exit 1
+if [ -s "$OUT/failed.txt" ]; then
+  echo "$(wc -l < "$OUT/failed.txt") line(s) failed, listed in $OUT/failed.txt" >&2
+  exit 1
+fi
