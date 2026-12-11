@@ -42,6 +42,7 @@
 #include "rb3priv.h"
 #include "io.h"
 #include "lift.h"
+#include <unistd.h>
 #include "ketopt.h"
 #include "kthread.h"
 #define HAVE_KALLOC
@@ -50,6 +51,7 @@
 
 static FILE *qc_chain_fp = 0; // --chains output (NULL = off)
 static FILE *qc_var_fp = 0;   // --variants output (NULL = off)
+static char *qc_gvcf_dir = 0; // --gvcf output directory (NULL = off)
 static pthread_mutex_t qc_chain_lock = PTHREAD_MUTEX_INITIALIZER;
 static const char *qc_cls_name[] = { "syn", "syn_inv", "other_chr", "scaffold" };
 
@@ -93,11 +95,50 @@ typedef struct {
 	int dump;                               // --variants: collect SNP / replacement records
 	struct qa_var_s *v;                     // variant records
 	int64_t n_v, m_v;
+	// --gvcf: per-reference-base state (NULL = off), indexed by absolute reference position
+	uint8_t *gst; int64_t gst_len;
+	uint8_t gst_flag;                        // QA_G_MINUS / QA_G_NONDOM of the chain being aligned
+	int gst_off;                             // > 0: do not record (ambiguous overlapping-anchor gaps)
+	struct qa_gins_s *gi; int64_t n_gi, m_gi; // insertions: assembly bases before a reference position
+	uint8_t *gpool; int64_t n_gp, m_gp;      // their sequences (nt6)
 } qa_buf_t;
 #define QA_VSNP 0
 #define QA_VREP 1
 #define QA_VINS 2
 #define QA_VDEL 3
+
+/* --gvcf base states (low 3 bits) and chain flags */
+#define QA_G_NONE  0   // not aligned: no call
+#define QA_G_MATCH 1   // aligned, equal to the reference
+#define QA_G_SNP   2   // 2..5: aligned, assembly base A/C/G/T (nt6 code + 1)
+#define QA_G_DEL   6   // reference base absent from the assembly (deleted / replaced)
+#define QA_G_UNK   7   // aligned to or containing N: no call
+#define QA_G_MINUS  0x40 // aligned on the assembly's reverse strand
+#define QA_G_NONDOM 0x80 // from a chain against the chromosome's dominant orientation (an inversion)
+typedef struct qa_gins_s { int64_t pos, off, len; } qa_gins_t; // inserted before reference pos
+
+static inline void qa_gset(qa_buf_t *b, int64_t pos, int64_t len, uint8_t v)
+{
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0) return;
+	if (pos < 0) len += pos, pos = 0;
+	if (pos + len > b->gst_len) len = b->gst_len - pos;
+	if (len > 0) memset(b->gst + pos, v | b->gst_flag, len);
+}
+
+static inline void qa_gset1(qa_buf_t *b, int64_t pos, uint8_t r, uint8_t a) // one aligned column
+{
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || pos < 0 || pos >= b->gst_len) return;
+	b->gst[pos] = (r >= 1 && r <= 4 && a >= 1 && a <= 4? (r == a? QA_G_MATCH : QA_G_SNP + a - 1) : QA_G_UNK) | b->gst_flag;
+}
+
+static void qa_gins(qa_buf_t *b, int64_t pos, const uint8_t *a, int64_t len)
+{
+	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0 || a == 0) return;
+	if (b->n_gi == b->m_gi) b->m_gi = b->m_gi? b->m_gi * 2 : 1024, b->gi = (qa_gins_t*)realloc(b->gi, b->m_gi * sizeof(qa_gins_t));
+	if (b->n_gp + len > b->m_gp) { b->m_gp = (b->n_gp + len) * 2; b->gpool = (uint8_t*)realloc(b->gpool, b->m_gp); }
+	b->gi[b->n_gi].pos = pos, b->gi[b->n_gi].off = b->n_gp, b->gi[b->n_gi].len = len, b->n_gi++;
+	memcpy(b->gpool + b->n_gp, a, len); b->n_gp += len;
+}
 
 static inline void qa_var_push(qa_var_t **v, int64_t *n, int64_t *m, int64_t pos, int64_t rlen, int64_t alen, uint8_t r, uint8_t a, uint8_t type)
 {
@@ -116,11 +157,14 @@ typedef struct {
 static void qa_buf_free(qa_buf_t *b)
 {
 	free(b->rc); free(b->ka); free(b->kb); free(b->v);
+	free(b->gi); free(b->gpool); // gst is owned by the caller
 	memset(b, 0, sizeof(*b));
 }
 
-static inline void qa_event(qa_stat_t *st, int64_t len, int is_del, qa_buf_t *b, int64_t pos) // pos: reference position (0-based)
+// pos: reference position (0-based); aseq: the inserted assembly bases (insertions, for --gvcf; may be NULL)
+static inline void qa_event(qa_stat_t *st, int64_t len, int is_del, qa_buf_t *b, int64_t pos, const uint8_t *aseq)
 {
+	if (len > 0 && b) { if (is_del) qa_gset(b, pos, len, QA_G_DEL); else qa_gins(b, pos, aseq, len); }
 	if (len > 0 && b && b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, pos, is_del? len : 0, is_del? 0 : len, 0, 0, is_del? QA_VDEL : QA_VINS);
 	int64_t bin = len < QA_HIST? len : QA_HIST - 1;
 	if (len <= 0) return;
@@ -131,11 +175,13 @@ static inline void qa_event(qa_stat_t *st, int64_t len, int is_del, qa_buf_t *b,
 	else { st->ins_n++, st->ins_bp += len; if (len > st->ins_max) st->ins_max = len; }
 }
 
-static void qa_replace(qa_stat_t *st, int64_t lr, int64_t la, qa_buf_t *b, int64_t r0, int why)
+static void qa_replace(qa_stat_t *st, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int64_t r0, int why)
 {
 	if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0, lr, la, (uint8_t)why, 0, QA_VREP);
-	if (lr > 0) qa_event(st, lr, 1, 0, r0); // the REP record already describes it
-	if (la > 0) qa_event(st, la, 0, 0, r0);
+	qa_gset(b, r0, lr, QA_G_DEL);
+	qa_gins(b, r0, A, la);
+	if (lr > 0) qa_event(st, lr, 1, 0, r0, 0); // the REP record already describes it
+	if (la > 0) qa_event(st, la, 0, 0, r0, 0);
 	if (lr > 0 && la > 0) st->rep_n++;
 }
 
@@ -178,6 +224,8 @@ static inline int64_t qa_gapcost(int64_t l)
 	return l <= 0? 0 : c1 < c2? c1 : c2;
 }
 
+static void qa_replace_r(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why);
+static void qa_stat_add(qa_stat_t *d, const qa_stat_t *x);
 static int qa_ksw(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int check_rep)
 {
 #define QA_KSW_B (QA_KSW_MIS - QA_KSW_A)
@@ -205,14 +253,15 @@ static int qa_ksw(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa
 		int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
 		if (op == 0) { // M: target i, query j
 			for (z = 0; z < len; ++z, ++i, ++j) {
+				if (b->gst) qa_gset1(b, r0 + i, R[i], A[j]);
 				if (t[i] != qs[j] && t[i] < 4 && qs[j] < 4) {
 					sp[n_snp++] = r0 + i;
 					if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0 + i, 1, 1, R[i], A[j], QA_VSNP);
 				}
 			}
 			st->aln += len;
-		} else if (op == 1) { qa_event(st, len, 0, b, r0 + i); j += len; } // I: assembly has extra bases
-		else if (op == 2) { qa_event(st, len, 1, b, r0 + i); i += len; }   // D: reference bases missing
+		} else if (op == 1) { qa_event(st, len, 0, b, r0 + i, A + j); j += len; } // I: assembly has extra bases
+		else if (op == 2) { qa_event(st, len, 1, b, r0 + i, 0); i += len; }      // D: reference bases missing
 	}
 	st->snp += n_snp, st->pen += 4 * n_snp;
 	qa_snp_classes(sp, n_snp, st);
@@ -263,7 +312,21 @@ static int QA_CK = 19, QA_COCC = 32; // tunable for experiments (env QA_CK / QA_
 static double QA_CMIN = 0.0;          // minimum chain score as a fraction of the shorter side
 static int qa_chain_on = 0, qa_rescue_on = 0, qa_soft = 0; // env QA_CHAIN / QA_RESCUE / QA_SOFT
 
-/* Read the experimental switches once, before any worker thread starts. */
+// experimental re-alignment of replacements (env QA_REALN*; see qa_replace_r)
+typedef struct { int on, dry, force, win; double ratio, minid, bf; int64_t maxlen, b0, cells; FILE *log; } qa_realn_opt_t;
+static qa_realn_opt_t qa_ro = { 0, 0, 0, 0, 0.5, 0.0, 0.1, 100000, 500, 2000000000LL, 0 };
+// --homology (env QA_HOMO / QA_HOMO_LEN / QA_HOMO_ID / QA_HOMO_K / QA_HOMO_OCC; the options override the env)
+static int qa_homo_on = 0, qa_homo_k = 15, qa_homo_occ = 32;
+static int64_t qa_homo_len = 300;
+static double qa_homo_id = 0.85;
+static int qa_nosplitrep = 0;          // env QA_NOSPLITREP
+static int64_t qa_gapglobal = 0;       // env QA_GAPGLOBAL
+static const char *qa_only = 0;        // env QA_ONLY: align only this reference chromosome
+static FILE *qa_dump_fp = 0;           // env QA_DUMP_ANCHORS: chained syntenic anchors
+
+/* Read the experimental switches once, before any worker thread starts (and before the command-line options,
+ * which override them). Every switch is a number parsed with atoi/atof/atol (QA_X=0 is off) except the file
+ * names QA_REALN_LOG / QA_DUMP_ANCHORS and the chromosome name QA_ONLY. */
 static void qa_env_init(void)
 {
 	char *e;
@@ -273,6 +336,33 @@ static void qa_env_init(void)
 	if ((e = getenv("QA_CK"))) QA_CK = atoi(e);
 	if ((e = getenv("QA_COCC"))) QA_COCC = atoi(e);
 	if ((e = getenv("QA_CMIN"))) QA_CMIN = atof(e);
+	if ((e = getenv("QA_REALN"))) qa_ro.on = atoi(e);
+	if ((e = getenv("QA_REALN_DRY"))) qa_ro.dry = atoi(e);
+	if ((e = getenv("QA_REALN_FORCE"))) qa_ro.force = atoi(e);
+	if ((e = getenv("QA_REALN_WIN"))) qa_ro.win = atoi(e);
+	if ((e = getenv("QA_REALN_RATIO"))) qa_ro.ratio = atof(e);
+	if ((e = getenv("QA_REALN_MINID"))) qa_ro.minid = atof(e);
+	if ((e = getenv("QA_REALN_BF"))) qa_ro.bf = atof(e);
+	if ((e = getenv("QA_REALN_MAX"))) qa_ro.maxlen = atol(e);
+	if ((e = getenv("QA_REALN_B"))) qa_ro.b0 = atol(e);
+	if ((e = getenv("QA_REALN_CELLS"))) qa_ro.cells = atol(e);
+	if ((e = getenv("QA_REALN_LOG")) && qa_ro.log == 0) {
+		qa_ro.log = fopen(e, "w");
+		if (qa_ro.log) fprintf(qa_ro.log, "#r0\tlr\tla\tband\tpen_aln\tpen_rep\tidentity\tn_snp\tn_gap\tgap_bp\taccepted\twhy\n");
+		else fprintf(stderr, "[W::%s] QA_REALN_LOG: cannot write '%s'\n", __func__, e);
+	}
+	if ((e = getenv("QA_HOMO"))) qa_homo_on = atoi(e);
+	if ((e = getenv("QA_HOMO_LEN"))) qa_homo_len = atol(e);
+	if ((e = getenv("QA_HOMO_ID"))) qa_homo_id = atof(e);
+	if ((e = getenv("QA_HOMO_K"))) qa_homo_k = atoi(e);
+	if ((e = getenv("QA_HOMO_OCC"))) qa_homo_occ = atoi(e);
+	if ((e = getenv("QA_NOSPLITREP"))) qa_nosplitrep = atoi(e);
+	if ((e = getenv("QA_GAPGLOBAL"))) qa_gapglobal = atol(e);
+	qa_only = getenv("QA_ONLY");
+	if ((e = getenv("QA_DUMP_ANCHORS")) && qa_dump_fp == 0) {
+		qa_dump_fp = fopen(e, "w");
+		if (qa_dump_fp == 0) fprintf(stderr, "[W::%s] QA_DUMP_ANCHORS: cannot write '%s'\n", __func__, e);
+	}
 	if (QA_CK < 8 || QA_CK > 24) {
 		fprintf(stderr, "[W::%s] QA_CK=%d out of range [8,24]; using 19\n", __func__, QA_CK);
 		QA_CK = 19;
@@ -302,16 +392,23 @@ static int64_t qa_kmers_all(const uint8_t *s, int64_t l, int32_t k, uint64_t **b
 	return n;
 }
 
+static int64_t qa_chain_kmers_p(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int32_t CK, int32_t COCC, double CMIN, int64_t **sr_, int64_t **sa_);
 static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int64_t **sr_, int64_t **sa_)
 {
+	return qa_chain_kmers_p(R, lr, A, la, b, QA_CK, QA_COCC, QA_CMIN, sr_, sa_);
+}
+
+/* Best collinear chain of shared CK-mers (repeats included, at most COCC copies per side), minimap2-style DP. */
+static int64_t qa_chain_kmers_p(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, int32_t CK, int32_t COCC, double CMIN, int64_t **sr_, int64_t **sa_)
+{
 	int64_t nr, na, i, j, np = 0, best = -1, n, *pv;
-	int pb = qa_pos_bits(QA_CK);
+	int pb = qa_pos_bits(CK);
 	uint64_t *pr, pm = (1ULL << pb) - 1;
 	double *f, bf = 0;
 	*sr_ = *sa_ = 0;
 	if (lr >= (1LL << pb) || la >= (1LL << pb)) return 0;
-	nr = qa_kmers_all(R, lr, QA_CK, &b->ka, &b->m_ka);
-	na = qa_kmers_all(A, la, QA_CK, &b->kb, &b->m_kb);
+	nr = qa_kmers_all(R, lr, CK, &b->ka, &b->m_ka);
+	na = qa_kmers_all(A, la, CK, &b->kb, &b->m_kb);
 	pr = (uint64_t*)malloc(QA_CMAXP * sizeof(uint64_t));
 	for (i = j = 0; i < nr && j < na && np < QA_CMAXP; ) {
 		uint64_t ci = b->ka[i] >> pb, cj = b->kb[j] >> pb;
@@ -320,7 +417,7 @@ static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, in
 		if (ci > cj) { while (j < na && b->kb[j] >> pb == cj) ++j; continue; }
 		while (i2 < nr && b->ka[i2] >> pb == ci) ++i2;
 		while (j2 < na && b->kb[j2] >> pb == cj) ++j2;
-		if (i2 - i <= QA_COCC && j2 - j <= QA_COCC)
+		if (i2 - i <= COCC && j2 - j <= COCC)
 			for (x = i; x < i2; ++x) for (y = j; y < j2 && np < QA_CMAXP; ++y)
 				pr[np++] = (b->ka[x] & pm) << 32 | (b->kb[y] & pm);
 		i = i2, j = j2;
@@ -330,21 +427,21 @@ static int64_t qa_chain_kmers(const uint8_t *R, int64_t lr, const uint8_t *A, in
 	f = (double*)malloc(np * sizeof(double)), pv = (int64_t*)malloc(np * sizeof(int64_t));
 	for (i = 0; i < np; ++i) {
 		int64_t ri = (int64_t)(pr[i] >> 32), ai = (int64_t)(pr[i] & 0xffffffff);
-		double fi = QA_CK; int64_t pi = -1;
+		double fi = CK; int64_t pi = -1;
 		for (j = i - 1; j >= 0 && i - j <= QA_CH; --j) {
 			int64_t dr = ri - (int64_t)(pr[j] >> 32), da = ai - (int64_t)(pr[j] & 0xffffffff), d, g;
 			double sc;
 			if (dr <= 0 || da <= 0) continue;
 			d = dr > da? dr - da : da - dr;
 			if (d > QA_CMAXD) continue;
-			g = dr < da? dr : da; if (g > QA_CK) g = QA_CK;
-			sc = f[j] + g - (d? 0.01 * QA_CK * d + 0.5 * log2((double)d) : 0.0);
+			g = dr < da? dr : da; if (g > CK) g = CK;
+			sc = f[j] + g - (d? 0.01 * CK * d + 0.5 * log2((double)d) : 0.0);
 			if (sc > fi) fi = sc, pi = j;
 		}
 		f[i] = fi, pv[i] = pi;
 		if (fi > bf) bf = fi, best = i;
 	}
-	if (best < 0 || bf < QA_CMIN * (lr < la? lr : la)) { free(pr); free(f); free(pv); return 0; }
+	if (best < 0 || bf < CMIN * (lr < la? lr : la)) { free(pr); free(f); free(pv); return 0; }
 	for (n = 0, i = best; i >= 0; i = pv[i]) ++n;
 	*sr_ = (int64_t*)malloc(n * sizeof(int64_t)), *sa_ = (int64_t*)malloc(n * sizeof(int64_t));
 	for (j = n, i = best; i >= 0; i = pv[i]) --j, (*sr_)[j] = (int64_t)(pr[i] >> 32), (*sa_)[j] = (int64_t)(pr[i] & 0xffffffff);
@@ -411,8 +508,8 @@ static int qa_diag(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, q
 	r = ref_long? qa_ksw(R + ws, we - ws, A, la, b, st, r0 + ws, 1)
 	             : qa_ksw(R, lr, A + ws, we - ws, b, st, r0, 1);
 	if (r != 1) return 0;
-	if (ref_long) { if (ws > 0) qa_event(st, ws, 1, b, r0); if (ll - we > 0) qa_event(st, ll - we, 1, b, r0 + we); }
-	else { if (ws > 0) qa_event(st, ws, 0, b, r0); if (ll - we > 0) qa_event(st, ll - we, 0, b, r0 + lr); }
+	if (ref_long) { if (ws > 0) qa_event(st, ws, 1, b, r0, 0); if (ll - we > 0) qa_event(st, ll - we, 1, b, r0 + we, 0); }
+	else { if (ws > 0) qa_event(st, ws, 0, b, r0, A); if (ll - we > 0) qa_event(st, ll - we, 0, b, r0 + lr, A + we); }
 	return 1;
 }
 
@@ -423,7 +520,7 @@ static int qa_diag(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, q
 static void qa_replace_or_rescue(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
 {
 	if (qa_rescue_on && lr >= 200 && la >= 200 && qa_diag(R, lr, A, la, b, st, r0)) return;
-	qa_replace(st, lr, la, b, r0, why);
+	qa_replace_r(R, lr, A, la, b, st, r0, why);
 }
 
 static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, int depth, qa_buf_t *b, qa_stat_t *st, int64_t r0)
@@ -449,7 +546,7 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 			else sr[ns] = (int64_t)(b->ka[i] & 0x3fffffff), sa[ns] = (int64_t)(b->kb[j] & 0x3fffffff), ++ns, ++i, ++j;
 		}
 	}
-	if (ns == 0) { free(sr); free(sa); if (!qa_diag(R, lr, A, la, b, st, r0) && qa_ksw(R, lr, A, la, b, st, r0, 1) != 1) qa_replace(st, lr, la, b, r0, 1); return; }
+	if (ns == 0) { free(sr); free(sa); if (!qa_diag(R, lr, A, la, b, st, r0) && qa_ksw(R, lr, A, la, b, st, r0, 1) != 1) qa_replace_r(R, lr, A, la, b, st, r0, 1); return; }
 	if (!chained) { // order by reference position, then longest increasing subsequence on assembly position
 		uint64_t *o = (uint64_t*)malloc(ns * sizeof(uint64_t));
 		int64_t *tr = (int64_t*)malloc(ns * sizeof(int64_t)), *ta = (int64_t*)malloc(ns * sizeof(int64_t));
@@ -477,11 +574,12 @@ static void qa_seeded(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la
 	for (i = 0; i < nl; ++i) {
 		int64_t r0 = sr[keep[i]], a0 = sa[keep[i]], r1 = r0 + sk, a1 = a0 + sk;
 		if (r0 < pr || a0 < pa) {
-			if (r0 - a0 == pr - pa && r1 > pr) { st->aln += r1 - pr; pr = r1, pa = a1; } // same diagonal: extend
+			if (r0 - a0 == pr - pa && r1 > pr) { st->aln += r1 - pr; qa_gset(b, rb + pr, r1 - pr, QA_G_MATCH); pr = r1, pa = a1; } // same diagonal: extend
 			continue;
 		}
 		qa_align(R + pr, r0 - pr, A + pa, a0 - pa, depth + 1, b, st, rb + pr);
 		st->aln += sk;
+		qa_gset(b, rb + r0, sk, QA_G_MATCH); // shared k-mer: exact match
 		pr = r1, pa = a1;
 	}
 	qa_align(R + pr, lr - pr, A + pa, la - pa, depth + 1, b, st, rb + pr);
@@ -501,18 +599,154 @@ static void qa_stat_add(qa_stat_t *d, const qa_stat_t *x)
 	}
 }
 
+
+/* ---- experimental: re-align replacements (env QA_REALN=1; off by default) ----
+ * A replacement (R deleted, A inserted) is re-aligned end to end with AnchorWave's scoring in a wider band
+ * (|lr-la| + max(QA_REALN_B, QA_REALN_BF * max(lr,la))). The alignment replaces the DEL+INS when
+ *   min(lr,la) >= QA_REALN_RATIO * max(lr,la), max(lr,la) <= QA_REALN_MAX, identity >= QA_REALN_MINID, and
+ *   either its AnchorWave penalty is <= the replacement's (QA_REALN_FORCE=0) or always (QA_REALN_FORCE=1).
+ * QA_REALN_DRY=1 computes and logs only. QA_REALN_LOG=FILE logs every attempt. Segments longer than
+ * QA_REALN_WIN (> 0) are cut into windows of that many bp, proportionally on both sides (AnchorWave -w style). */
+static pthread_mutex_t qa_ro_lock = PTHREAD_MUTEX_INITIALIZER; // QA_REALN_LOG writes
+static int64_t qa_ro_n[4]; // attempts, accepted, accepted ref bp, attempted ref bp
+static const qa_realn_opt_t *qa_realn_opt(void) { return &qa_ro; } // set by qa_env_init()
+
+// one global alignment in a wider band; commits (SNPs / indels / aligned bp + gVCF states) only if accepted
+static int qa_ksw_try(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, const qa_realn_opt_t *o, int why)
+{
+	static const int8_t mat[25] = { QA_KSW_A,-QA_KSW_B,-QA_KSW_B,-QA_KSW_B,-1, -QA_KSW_B,QA_KSW_A,-QA_KSW_B,-QA_KSW_B,-1,
+		-QA_KSW_B,-QA_KSW_B,QA_KSW_A,-QA_KSW_B,-1, -QA_KSW_B,-QA_KSW_B,-QA_KSW_B,QA_KSW_A,-1, -1,-1,-1,-1,-1 };
+	int64_t mx = lr > la? lr : la, bw = (int64_t)(o->bf * mx), w = (lr > la? lr - la : la - lr) + (o->b0 > bw? o->b0 : bw);
+	int64_t i, j, k, n_snp = 0, n_m = 0, n_eq = 0, n_gap = 0, gap_bp = 0, pen, prep = qa_gapcost(lr) + qa_gapcost(la);
+	uint8_t *t, *qs;
+	ksw_extz_t ez;
+	int acc;
+	if (lr <= 0 || la <= 0 || lr > INT32_MAX / 4 || la > INT32_MAX / 4 || (lr + la) * (2 * w + 1) > o->cells) return 0;
+	t = (uint8_t*)malloc(lr + la + 2), qs = t + lr + 1;
+	for (i = 0; i < lr; ++i) t[i] = qa_acgt(R[i])? R[i] - 1 : 4;
+	for (i = 0; i < la; ++i) qs[i] = qa_acgt(A[i])? A[i] - 1 : 4;
+	memset(&ez, 0, sizeof(ez));
+	ksw_extd2_sse(0, (int)la, qs, (int)lr, t, 5, mat, QA_KSW_GO1, QA_KSW_GE1 - QA_KSW_A / 2, QA_KSW_GO2, QA_KSW_GE2 - QA_KSW_A / 2, (int)w, -1, 0, 0, &ez);
+	if (ez.score <= KSW_NEG_INF / 2 || ez.n_cigar == 0) { kfree(0, ez.cigar); free(t); return 0; }
+	pen = (QA_KSW_A / 2) * (lr + la) - ez.score;
+	for (k = 0, i = j = 0; k < ez.n_cigar; ++k) {
+		int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
+		if (op == 0) { for (z = 0; z < len; ++z, ++i, ++j) { ++n_m; if (t[i] == qs[j] && t[i] < 4) ++n_eq; else if (t[i] < 4 && qs[j] < 4) ++n_snp; } }
+		else if (op == 1) j += len, ++n_gap, gap_bp += len;
+		else if (op == 2) i += len, ++n_gap, gap_bp += len;
+	}
+	acc = (o->force || pen <= prep) && (n_m > 0 && (double)n_eq / n_m >= o->minid) && !o->dry;
+	if (o->log) {
+		pthread_mutex_lock(&qa_ro_lock);
+		fprintf(o->log, "%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%.4f\t%ld\t%ld\t%ld\t%d\t%d\n", (long)r0, (long)lr, (long)la, (long)w, (long)pen, (long)prep,
+				n_m? (double)n_eq / n_m : 0.0, (long)n_snp, (long)n_gap, (long)gap_bp, acc, why);
+		pthread_mutex_unlock(&qa_ro_lock);
+	}
+	if (acc) { // commit, exactly as qa_ksw does
+		int64_t *sp = (int64_t*)malloc((lr < la? lr : la) * sizeof(int64_t) + 8), ns = 0;
+		for (k = 0, i = j = 0; k < ez.n_cigar; ++k) {
+			int op = ez.cigar[k] & 0xf, len = ez.cigar[k] >> 4, z;
+			if (op == 0) {
+				for (z = 0; z < len; ++z, ++i, ++j) {
+					if (b->gst) qa_gset1(b, r0 + i, R[i], A[j]);
+					if (t[i] != qs[j] && t[i] < 4 && qs[j] < 4) {
+						sp[ns++] = r0 + i;
+						if (b->dump) qa_var_push(&b->v, &b->n_v, &b->m_v, r0 + i, 1, 1, R[i], A[j], QA_VSNP);
+					}
+				}
+				st->aln += len;
+			} else if (op == 1) { qa_event(st, len, 0, b, r0 + i, A + j); j += len; }
+			else if (op == 2) { qa_event(st, len, 1, b, r0 + i, 0); i += len; }
+		}
+		st->snp += ns, st->pen += 4 * ns;
+		qa_snp_classes(sp, ns, st);
+		free(sp);
+	}
+	kfree(0, ez.cigar); free(t);
+	return acc? 1 : (pen <= prep || o->force)? -2 : -1; // -1: computed, the replacement scores better; -2: rejected by the identity floor
+}
+
+
+/* ---- homology rescue inside replacements (--homology; off by default) ----
+ * A replacement pairs a deleted reference segment R with the inserted assembly segment A between the same aligned
+ * flanks. Diverged but homologous pieces inside (e.g. ~90%-identical repeat copies with no shared unique k-mer, so the
+ * seed-split alignment gave up) are recovered: chain all shared k-mers between R and A (repeats included, at most
+ * qa_homo_occ copies per side; minimap2-style DP), take the best chain's span, align it end to end with AnchorWave's
+ * scoring (banded ksw2), and keep it when both sides are >= qa_homo_len bp, its identity (equal / aligned columns)
+ * is >= qa_homo_id and its penalty is below replacing it. The pieces left and right of an accepted block are searched
+ * the same way (recursively); whatever is left stays a replacement. Unrelated sequence gives no long chain or fails
+ * the identity floor. */
+static int64_t qa_homo_n[3]; // blocks accepted, reference bp aligned, chains rejected by a floor
+
+static void qa_homo_replace(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why, int depth)
+{
+	int64_t ns = 0, *sr = 0, *sa = 0, rs, re, as, ae;
+	int32_t k = qa_homo_k < 9? 9 : qa_homo_k > 17? 17 : qa_homo_k; // k-mer code + 30-bit position must fit in 64 bits
+	if (depth < 16 && lr >= qa_homo_len && la >= qa_homo_len)
+		ns = qa_chain_kmers_p(R, lr, A, la, b, k, qa_homo_occ, 0.0, &sr, &sa);
+	if (ns > 0) {
+		rs = sr[0], re = sr[ns - 1] + k, as = sa[0], ae = sa[ns - 1] + k;
+		if (re - rs >= qa_homo_len && ae - as >= qa_homo_len) {
+			qa_realn_opt_t o = *qa_realn_opt();
+			int64_t n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
+			qa_stat_t t; memset(&t, 0, sizeof(t));
+			o.dry = 0, o.force = 0, o.minid = qa_homo_id, o.b0 = 200, o.bf = 0.05, o.log = 0;
+			if (qa_ksw_try(R + rs, re - rs, A + as, ae - as, b, &t, r0 + rs, &o, why) == 1) {
+				free(sr); free(sa);
+				__sync_fetch_and_add(&qa_homo_n[0], 1); __sync_fetch_and_add(&qa_homo_n[1], re - rs);
+				qa_homo_replace(R, rs, A, as, b, st, r0, why, depth + 1);                          // left of the block
+				qa_stat_add(st, &t); free(t.hist);
+				qa_homo_replace(R + re, lr - re, A + ae, la - ae, b, st, r0 + re, why, depth + 1); // right of it
+				return;
+			}
+			b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; free(t.hist); // states in [rs,re) are overwritten below
+			__sync_fetch_and_add(&qa_homo_n[2], 1);
+		}
+	}
+	free(sr); free(sa);
+	if (lr > 0 || la > 0) qa_replace(st, lr, A, la, b, r0, why);
+}
+
+static void qa_replace_r(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0, int why)
+{
+	const qa_realn_opt_t *o = qa_realn_opt();
+	if (qa_homo_on > 0) { qa_homo_replace(R, lr, A, la, b, st, r0, why, 0); return; }
+	if (o->on && lr > 0 && la > 0) {
+		int64_t mx = lr > la? lr : la, mn = lr < la? lr : la;
+		__sync_fetch_and_add(&qa_ro_n[0], 1); __sync_fetch_and_add(&qa_ro_n[3], lr);
+		if (mn >= o->ratio * mx) {
+			if (o->win > 0 && mx > o->win) { // AnchorWave-style windows: proportional cuts on both sides
+				int64_t nw = (mx + o->win - 1) / o->win, x, n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
+				int ok = 1;
+				qa_stat_t t; memset(&t, 0, sizeof(t));
+				for (x = 0; x < nw && ok; ++x) {
+					int64_t r_a = lr * x / nw, r_b = lr * (x + 1) / nw, a_a = la * x / nw, a_b = la * (x + 1) / nw;
+					ok = qa_ksw_try(R + r_a, r_b - r_a, A + a_a, a_b - a_a, b, &t, r0 + r_a, o, why) == 1;
+				}
+				if (ok) { qa_stat_add(st, &t); free(t.hist); __sync_fetch_and_add(&qa_ro_n[1], 1); __sync_fetch_and_add(&qa_ro_n[2], lr); return; }
+				b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; free(t.hist); // base states are overwritten by the replacement
+			} else if (mx <= o->maxlen && qa_ksw_try(R, lr, A, la, b, st, r0, o, why) == 1) {
+				__sync_fetch_and_add(&qa_ro_n[1], 1); __sync_fetch_and_add(&qa_ro_n[2], lr);
+				return;
+			}
+		}
+	}
+	qa_replace(st, lr, A, la, b, r0, why);
+}
+
 /* Seed-split-and-recurse is a sequence of locally optimal choices; a chance seed between unrelated
  * sequences can make the sum worse than replacing the whole segment. Keep whichever has the lower
  * AnchorWave penalty (variant records of the discarded option are rolled back). */
 static void qa_seeded_or_replace(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, int depth, qa_buf_t *b, qa_stat_t *st, int64_t r0)
 {
 	qa_stat_t t;
-	int64_t n_v0 = b->n_v;
+	int64_t n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
 	memset(&t, 0, sizeof(t));
 	qa_seeded(R, lr, A, la, depth, b, &t, r0);
+	if (qa_nosplitrep) t.pen = 0; // experimental (QA_NOSPLITREP=1): keep the seed-split result even when a replacement scores better
 	if (t.pen > qa_gapcost(lr) + qa_gapcost(la)) {
-		b->n_v = n_v0;
-		qa_replace(st, lr, la, b, r0, 1);
+		b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; // base states are overwritten by the replacement
+		qa_replace_r(R, lr, A, la, b, st, r0, 1);
 	} else qa_stat_add(st, &t);
 	free(t.hist);
 }
@@ -545,14 +779,15 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 {
 	int64_t i, Lr, La, Rr, Ra;
 	if (lr <= 0 && la <= 0) return;
-	if (lr <= 0) { qa_event(st, la, 0, b, r0); return; }
-	if (la <= 0) { qa_event(st, lr, 1, b, r0); return; }
+	if (lr <= 0) { qa_event(st, la, 0, b, r0, A); return; }
+	if (la <= 0) { qa_event(st, lr, 1, b, r0, 0); return; }
 	if (lr == la) { // gapless fast path
 		int64_t mm = 0, lim = (int64_t)(QA_GAPLESS_MM * lr);
 		for (i = 0; i < lr && mm <= lim; ++i)
 			if (R[i] != A[i] && qa_acgt(R[i]) && qa_acgt(A[i])) ++mm;
 		if (mm <= lim) {
 			st->aln += lr, st->snp += mm, st->pen += 4 * mm;
+			if (b->gst) for (i = 0; i < lr; ++i) qa_gset1(b, r0 + i, R[i], A[i]);
 			if (mm) {
 				int64_t *sp = (int64_t*)malloc(mm * sizeof(int64_t)), n = 0;
 				for (i = 0; i < lr; ++i)
@@ -579,8 +814,8 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 	}
 	if (Lr >= lr || La >= la) { // one side used up: aligned piece, then the rest of the other side is one indel
 		if (qa_ksw(R, Lr, A, La, b, st, r0, 0) != 1) qa_replace_or_rescue(R, Lr, A, La, b, st, r0, 3);
-		if (lr > Lr) qa_event(st, lr - Lr, 1, b, r0 + Lr);
-		if (la > La) qa_event(st, la - La, 0, b, r0 + Lr);
+		if (lr > Lr) qa_event(st, lr - Lr, 1, b, r0 + Lr, 0);
+		if (la > La) qa_event(st, la - La, 0, b, r0 + Lr, A + La);
 		return;
 	}
 	qa_extend(R + Lr, lr - Lr, A + La, la - La, 1, &Rr, &Ra);
@@ -590,8 +825,8 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 		const uint8_t *MR = R + Lr, *MA = A + La;
 		int64_t mr = lr - Lr - Rr, ma = la - La - Ra, m0 = r0 + Lr;
 		if (mr <= 0 || ma <= 0) { // a clean indel (one side empty)
-			if (mr > 0) qa_event(st, mr, 1, b, m0);
-			if (ma > 0) qa_event(st, ma, 0, b, m0);
+			if (mr > 0) qa_event(st, mr, 1, b, m0, 0);
+			if (ma > 0) qa_event(st, ma, 0, b, m0, MA);
 			return;
 		}
 		if (depth >= 3 || (Lr == 0 && Rr == 0 && depth > 0)) { // nothing more to find: best of alignment vs replacement
@@ -600,6 +835,59 @@ static void qa_align(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
 		}
 		qa_seeded_or_replace(MR, mr, MA, ma, depth, b, st, m0);
 	}
+}
+
+
+/* --homology, gap level: the seed-split path can cut a gap so that a reference block and its diverged homologous
+ * assembly copy end up in different sub-segments (one deleted, the other inserted). Chain all shared k-mers of the
+ * whole gap (repeats included), keep dense runs of the chain as candidate blocks (>= qa_homo_len on both sides,
+ * consecutive k-mers <= 100 bp apart), align each with AnchorWave's scoring (kept if identity >= qa_homo_id and it
+ * beats replacing it), align the stretches between blocks with the usual heuristics, and keep this alignment of the
+ * gap only if its total AnchorWave penalty is below the usual one. Returns 1 if it was kept (states/stats written). */
+static int qa_homo_gap(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la, qa_buf_t *b, qa_stat_t *st, int64_t r0)
+{
+	int32_t k = qa_homo_k < 9? 9 : qa_homo_k > 17? 17 : qa_homo_k;
+	int64_t ns, *sr = 0, *sa = 0, i, j, n_blk = 0, *bl = 0, pr, pa, n_v0, n_gi0, n_gp0, used = 0;
+	qa_stat_t t1, t2;
+	qa_realn_opt_t o;
+	ns = qa_chain_kmers_p(R, lr, A, la, b, k, qa_homo_occ, 0.0, &sr, &sa);
+	if (ns <= 0) { free(sr); free(sa); return 0; }
+	bl = (int64_t*)malloc(ns * 4 * sizeof(int64_t));
+	for (i = 0; i < ns; i = j + 1) { // dense runs of the chain
+		for (j = i; j + 1 < ns && sr[j + 1] - sr[j] <= 100 && sa[j + 1] - sa[j] <= 100; ++j) {}
+		if (sr[j] + k - sr[i] >= qa_homo_len && sa[j] + k - sa[i] >= qa_homo_len)
+			bl[n_blk * 4] = sr[i], bl[n_blk * 4 + 1] = sr[j] + k, bl[n_blk * 4 + 2] = sa[i], bl[n_blk * 4 + 3] = sa[j] + k, ++n_blk;
+	}
+	free(sr); free(sa);
+	if (n_blk == 0) { free(bl); return 0; }
+	n_v0 = b->n_v, n_gi0 = b->n_gi, n_gp0 = b->n_gp;
+	memset(&t1, 0, sizeof(t1)); memset(&t2, 0, sizeof(t2));
+	qa_align(R, lr, A, la, 0, b, &t1, r0); // the usual alignment, for its penalty
+	b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0;
+	o = *qa_realn_opt();
+	o.dry = 0, o.force = 0, o.minid = qa_homo_id, o.b0 = 200, o.bf = 0.05, o.log = 0;
+	for (i = 0, pr = pa = 0; i < n_blk; ++i) {
+		int64_t rs = bl[i * 4], re = bl[i * 4 + 1], as = bl[i * 4 + 2], ae = bl[i * 4 + 3], mark = b->n_v;
+		int64_t gi = b->n_gi, gp = b->n_gp;
+		qa_stat_t tb; memset(&tb, 0, sizeof(tb));
+		if (rs < pr || as < pa) continue;
+		if (qa_ksw_try(R + rs, re - rs, A + as, ae - as, b, &tb, r0 + rs, &o, 1) != 1) { b->n_v = mark, b->n_gi = gi, b->n_gp = gp; free(tb.hist); continue; }
+		qa_align(R + pr, rs - pr, A + pa, as - pa, 1, b, &t2, r0 + pr);
+		qa_stat_add(&t2, &tb); free(tb.hist);
+		pr = re, pa = ae, ++used;
+	}
+	if (used > 0) qa_align(R + pr, lr - pr, A + pa, la - pa, 1, b, &t2, r0 + pr);
+	free(bl);
+	if (used > 0 && t2.pen < t1.pen) {
+		qa_stat_add(st, &t2);
+		__sync_fetch_and_add(&qa_homo_n[0], used); __sync_fetch_and_add(&qa_homo_n[1], lr);
+		free(t1.hist); free(t2.hist);
+		return 1;
+	}
+	if (used > 0) __sync_fetch_and_add(&qa_homo_n[2], 1);
+	b->n_v = n_v0, b->n_gi = n_gi0, b->n_gp = n_gp0; // the caller re-runs the usual alignment (it overwrites the states)
+	free(t1.hist); free(t2.hist);
+	return 0;
 }
 
 /* Compare the gap between consecutive chain anchors u -> v (reference ascending). */
@@ -620,9 +908,24 @@ static void qa_gap(const uint8_t *rs, const uint8_t *cs, int64_t ur, int64_t uc,
 	}
 	if (lr < 0 || la < 0) { // anchors overlap on one side: net indel only
 		int64_t d = la - lr; // = delta_asm - delta_ref
-		if (d > 0) qa_event(st, d, 0, b, ur + k); else if (d < 0) qa_event(st, -d, 1, b, ur + k);
+		b->gst_off++; // ambiguous placement: counted, but no base states / gVCF records
+		if (d > 0) qa_event(st, d, 0, b, ur + k, 0); else if (d < 0) qa_event(st, -d, 1, b, ur + k, 0);
+		b->gst_off--;
 		return;
 	}
+	{ // experimental (QA_GAPGLOBAL=MAXLEN): the whole inter-anchor gap as one global alignment with AnchorWave's
+	  // scoring (band |lr-la| + max(QA_REALN_B, QA_REALN_BF*max)), replacement when that scores better
+		int64_t gmax = qa_gapglobal;
+		if (gmax > 0 && lr > 0 && la > 0 && lr <= gmax && la <= gmax) {
+			qa_realn_opt_t o = *qa_realn_opt();
+			o.dry = 0, o.force = 0;
+			int r = qa_ksw_try(R, lr, A, la, b, st, ur + k, &o, 9);
+			if (r == 1) return;
+			if (r == -1) { qa_replace(st, lr, A, la, b, ur + k, 9); return; } // the replacement beats the in-band optimum
+			// 0 (too large) or -2 (below the identity floor): the usual breakpoint / seed path
+		}
+	}
+	if (qa_homo_on > 0 && lr >= qa_homo_len && la >= qa_homo_len && qa_homo_gap(R, lr, A, la, b, st, ur + k)) return;
 	qa_align(R, lr, A, la, 0, b, st, ur + k);
 }
 
@@ -658,7 +961,12 @@ typedef struct {
 	int64_t *ref_nb;        // [r] number of stride bins
 	qc_acc_t *acc;          // [t * n_ref + r]
 	const uint8_t **seq;    // [sid] nt6 sequences; NULL = anchors only (lift mode)
+	char **taxa;            // [t] taxon names
+	int32_t ref_plen;       // length of the reference prefix ("B73_") stripped for gVCF contig names
+	struct qc_gpart_s *gp; int32_t n_gp, m_gp; // --gvcf part files written by the workers
 } qc_ctx_t;
+
+typedef struct qc_gpart_s { int32_t t, rsid, csid; int64_t covered; } qc_gpart_t;
 
 static pthread_mutex_t qc_acc_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -801,6 +1109,246 @@ static void qc_soften_chain(const qc_ctx_t *q, qc_chain_t *c, const qc_pt_t *pts
 	c->n_idx = nk;
 	free(kp);
 }
+
+
+/* ---- --gvcf: per-assembly gVCF from the base states of the syntenic chains ----
+ *
+ * Conventions follow the AnchorWave -> maf-to-gvcf-converter gVCFs: haploid GT, ref blocks
+ * "<NON_REF>" with END, SNPs "X,<NON_REF>", indels anchored on the preceding reference base with
+ * literal sequence (deletion REF = anchor + deleted bases, ALT = anchor), the anchor base consumed
+ * by the indel record. Indels are left-aligned. A replacement (reference segment deleted, assembly
+ * segment inserted at the same point) is a deletion record followed by an insertion anchored on the
+ * first aligned base after it. Unaligned reference bases (no chain, other-chromosome / scaffold
+ * blocks, N) get no record = missing. */
+static int qa_cmp_gins(const void *a, const void *b)
+{
+	const qa_gins_t *x = (const qa_gins_t*)a, *y = (const qa_gins_t*)b;
+	if (x->pos != y->pos) return x->pos < y->pos? -1 : 1;
+	return x->off < y->off? -1 : x->off > y->off;
+}
+
+static int qa_has_ins(const qa_gins_t *gi, int64_t ni, int64_t lo, int64_t hi) // any insertion pos in [lo,hi]
+{
+	int64_t a0 = 0, a1 = ni;
+	while (a0 < a1) { int64_t m = (a0 + a1) >> 1; if (gi[m].pos < lo) a0 = m + 1; else a1 = m; }
+	return a0 < ni && gi[a0].pos <= hi;
+}
+
+static void qa_put_seq(FILE *fp, const uint8_t *s, int64_t l)
+{
+	static const char nt[] = "NACGTN";
+	char buf[65536];
+	int64_t i, n = 0;
+	for (i = 0; i < l; ++i) {
+		buf[n++] = nt[s[i] < 6? s[i] : 5];
+		if (n == (int64_t)sizeof(buf)) fwrite(buf, 1, n, fp), n = 0;
+	}
+	if (n) fwrite(buf, 1, n, fp);
+}
+
+#define QA_GV(x) (g[x] & 7)
+static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const uint8_t *R, int64_t len, uint8_t *g, qa_buf_t *b, int64_t cnt[8])
+{
+	static const char nt[] = "NACGTN";
+	qa_gins_t *gi = b->gi;
+	int64_t ni = b->n_gi, x, j, ns = 0;
+	uint8_t *tmp = 0; int64_t m_tmp = 0;
+	qsort(gi, ni, sizeof(qa_gins_t), qa_cmp_gins);
+	// 1) left-align deletions: shift a run left while the base before it equals its last base
+	for (x = 0; x < len; ) {
+		int64_t p, e, e0;
+		if (QA_GV(x) != QA_G_DEL) { ++x; continue; }
+		for (e = x; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+		p = x, e0 = e;
+		while (p > 0 && QA_GV(p - 1) == QA_G_MATCH && R[p - 1] == R[e - 1] && qa_acgt(R[p - 1]) && !qa_has_ins(gi, ni, p - 1, e)) {
+			g[p - 1] = QA_G_DEL | (g[p - 1] & 0xc0);
+			g[e - 1] = QA_G_MATCH | (g[e - 1] & 0xc0);
+			--p, --e, ++ns;
+		}
+		x = e0;
+	}
+	// 2) left-align insertions (rotate the inserted sequence)
+	for (j = 0; j < ni; ++j) {
+		uint8_t *S = b->gpool + gi[j].off;
+		int64_t L = gi[j].len, q = gi[j].pos, t = 0, r;
+		while (q - 1 - t >= 1 && QA_GV(q - 1 - t) == QA_G_MATCH && qa_acgt(R[q - 1 - t]) && R[q - 1 - t] == S[(L - 1 - (t % L))]
+			   && QA_GV(q - 2 - t) >= 1 && QA_GV(q - 2 - t) <= 5 && !(j > 0 && gi[j - 1].pos >= q - 1 - t)) ++t;
+		if (t == 0) continue;
+		r = t % L; // the new sequence = last r bases moved to the front
+		if (r) {
+			if (L > m_tmp) m_tmp = L, tmp = (uint8_t*)realloc(tmp, L);
+			memcpy(tmp, S + L - r, r); memcpy(tmp + r, S, L - r); memcpy(S, tmp, L);
+		}
+		gi[j].pos = q - t, ++ns;
+	}
+	// 3) where each insertion goes: after its preceding base when that base is aligned and is not the
+	// anchor of a deletion; an insertion inside or next to a deleted run (a replacement) is carried by
+	// the run's last base instead (REF = that base, ALT = the inserted sequence), which keeps the
+	// record sequence-exact; elsewhere (no aligned base before it) it is dropped
+	for (j = 0; j < ni; ++j) {
+		int64_t q = gi[j].pos, a = q - 1, e;
+		if (a >= 0 && QA_GV(a) >= 1 && QA_GV(a) <= 5 && !(a + 1 < len && QA_GV(a + 1) == QA_G_DEL)) { gi[j].pos = a; continue; }
+		if (q < len && QA_GV(q) == QA_G_DEL) {
+			for (e = q; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+			gi[j].pos = e - 1, cnt[7]++;
+		} else if (a >= 0 && QA_GV(a) == QA_G_DEL) gi[j].pos = a, cnt[7]++;
+		else gi[j].pos = -1, cnt[6]++;
+	}
+	qsort(gi, ni, sizeof(qa_gins_t), qa_cmp_gins);
+	for (j = 0; j < ni && gi[j].pos < 0; ++j) {}
+	// 4) records
+	for (x = 0; x < len; ) {
+		int v = QA_GV(x);
+		uint8_t fl = g[x] & 0xc0;
+		const char *strand = fl & QA_G_MINUS? "-" : "+", *inv = fl & QA_G_NONDOM? ";INV" : "";
+		if (v == QA_G_DEL) { // a deleted run: x - 1 is its anchor (already written) unless it had none
+			int64_t e, carrier;
+			int anchored = x > 0 && QA_GV(x - 1) >= 1 && QA_GV(x - 1) <= 5;
+			for (e = x; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+			while (j < ni && gi[j].pos < e - 1) ++j, cnt[6]++; // (cannot happen: carriers sit on the run's last base)
+			carrier = j < ni && gi[j].pos == e - 1? e - 1 : -1;
+			if (!anchored) cnt[5] += (carrier >= 0? e - 1 : e) - x;
+			if (carrier >= 0) { // replacement: last deleted base carries the inserted sequence
+				fl = g[carrier] & 0xc0, strand = fl & QA_G_MINUS? "-" : "+", inv = fl & QA_G_NONDOM? ";INV" : "";
+				fprintf(fp, "%s\t%ld\t.\t%c\t", chrom, (long)carrier + 1, nt[R[carrier]]);
+				for (; j < ni && gi[j].pos == carrier; ++j) qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len);
+				fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n", asm_lab, strand, inv);
+				cnt[2]++;
+			}
+			x = e;
+			continue;
+		}
+		if (j < ni && gi[j].pos == x) { // insertion after x
+			fprintf(fp, "%s\t%ld\t.\t%c\t%c", chrom, (long)x + 1, nt[R[x]], v == QA_G_MATCH? nt[R[x]] : nt[v - 1]);
+			for (; j < ni && gi[j].pos == x; ++j) qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len);
+			fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n", asm_lab, strand, inv);
+			cnt[2]++; ++x;
+			continue;
+		}
+		if (v >= 1 && v <= 5 && x + 1 < len && QA_GV(x + 1) == QA_G_DEL) { // deletion after x
+			int64_t e, d_end;
+			for (e = x + 1; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
+			d_end = j < ni && gi[j].pos == e - 1? e - 1 : e; // the run's last base may carry a replacement
+			if (d_end > x + 1) {
+				fprintf(fp, "%s\t%ld\t.\t", chrom, (long)x + 1);
+				qa_put_seq(fp, R + x, d_end - x);
+				fprintf(fp, "\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						v == QA_G_MATCH? nt[R[x]] : nt[v - 1], asm_lab, strand, inv);
+				cnt[3]++, cnt[4] += d_end - x - 1;
+			} else if (v == QA_G_MATCH) // the run is one carrier base: x itself is a plain reference base
+				fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+						chrom, (long)x + 1, nt[R[x]], asm_lab, strand, inv, (long)x + 1), cnt[0]++;
+			else
+				fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, strand, inv), cnt[1]++;
+			x = d_end; // a carrier base (if any) is written by the deleted-run branch
+			continue;
+		}
+		if (v == QA_G_MATCH) { // reference block
+			int64_t y;
+			for (y = x + 1; y < len && QA_GV(y) == QA_G_MATCH && (g[y] & 0xc0) == fl && !(j < ni && gi[j].pos == y)
+				 && !(y + 1 < len && QA_GV(y + 1) == QA_G_DEL); ++y) {}
+			fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+					chrom, (long)x + 1, nt[R[x]], asm_lab, strand, inv, (long)y);
+			cnt[0] += y - x;
+			x = y;
+			continue;
+		}
+		if (v >= 2 && v <= 5) {
+			fprintf(fp, "%s\t%ld\t.\t%c\t%c,<NON_REF>\t.\t.\tASM_Chr=%s;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+					chrom, (long)x + 1, nt[R[x]], nt[v - 1], asm_lab, strand, inv);
+			cnt[1]++; ++x;
+			continue;
+		}
+		++x;
+	}
+	free(tmp);
+	(void)ns;
+}
+#undef QA_GV
+
+static void qc_gvcf_part_path(char *buf, size_t sz, const qc_ctx_t *q, int32_t t, int32_t rsid, int32_t csid)
+{
+	snprintf(buf, sz, "%s/.%s.%d.%d.part", qc_gvcf_dir, q->taxa[t], rsid, csid);
+}
+
+static void qc_gvcf_write_part(qc_ctx_t *q, int32_t rsid, int32_t csid, qa_buf_t *qb)
+{
+	char fn[4096];
+	FILE *fp;
+	int32_t t = q->seq_taxon[csid];
+	int64_t cnt[8], covered;
+	const char *alab = q->sid->name[csid], *u = strchr(alab, '_');
+	memset(cnt, 0, sizeof(cnt));
+	qc_gvcf_part_path(fn, sizeof(fn), q, t, rsid, csid);
+	if ((fp = fopen(fn, "w")) == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", fn); exit(1); }
+	setvbuf(fp, 0, _IOFBF, 1 << 22);
+	qc_gvcf_emit(fp, q->sid->name[rsid] + q->ref_plen, u? u + 1 : alab, q->seq[rsid], q->sid->len[rsid], qb->gst, qb, cnt);
+	fclose(fp);
+	covered = cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4];
+	fprintf(stderr, "[M::%s] %s %s: %ld ref-block bp, %ld SNPs, %ld insertions (%ld carried by a deleted base, %ld dropped), "
+			"%ld deletions (%ld bp), %ld deleted bp without an anchor\n", __func__, q->taxa[t], q->sid->name[rsid] + q->ref_plen,
+			(long)cnt[0], (long)cnt[1], (long)cnt[2], (long)cnt[7], (long)cnt[6], (long)cnt[3], (long)cnt[4], (long)cnt[5]);
+	pthread_mutex_lock(&qc_chain_lock);
+	if (q->n_gp == q->m_gp) q->m_gp = q->m_gp? q->m_gp * 2 : 32, q->gp = (qc_gpart_t*)realloc(q->gp, q->m_gp * sizeof(qc_gpart_t));
+	q->gp[q->n_gp].t = t, q->gp[q->n_gp].rsid = rsid, q->gp[q->n_gp].csid = csid, q->gp[q->n_gp].covered = covered, q->n_gp++;
+	pthread_mutex_unlock(&qc_chain_lock);
+}
+
+/* Concatenate the part files of every taxon into <dir>/<taxon>.g.vcf in reference order. When two
+ * assembly sequences produced calls for one reference chromosome, the one covering more bases wins. */
+static int qc_gvcf_finish(qc_ctx_t *q)
+{
+	int32_t t, i, r;
+	char fn[4096], *buf = (char*)malloc(1 << 22);
+	int ret = 0;
+	for (t = 0; t < q->n_taxa; ++t) {
+		FILE *fp;
+		snprintf(fn, sizeof(fn), "%s/%s.g.vcf", qc_gvcf_dir, q->taxa[t]);
+		if ((fp = fopen(fn, "w")) == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", fn); free(buf); return 1; }
+		fprintf(fp, "##fileformat=VCFv4.2\n");
+		fprintf(fp, "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for the ref and alt alleles in the order listed (constant: assembly call)\">\n");
+		fprintf(fp, "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth (constant: assembly call)\">\n");
+		fprintf(fp, "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
+		fprintf(fp, "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods (constant: assembly call)\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_Chr,Number=1,Type=String,Description=\"Assembly chromosome\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_Strand,Number=1,Type=String,Description=\"Assembly strand\">\n");
+		fprintf(fp, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position of the interval\">\n");
+		fprintf(fp, "##INFO=<ID=INV,Number=0,Type=Flag,Description=\"From a chain against the chromosome's dominant orientation (inversion)\">\n");
+		fprintf(fp, "##ALT=<ID=NON_REF,Description=\"Any possible alternative allele at this location\">\n");
+		fprintf(fp, "##source=ropebwt3 asmqc-fa --gvcf (anchors + AnchorWave-scored ksw2 gap alignment; syntenic chains only)\n");
+		for (i = 0; i < q->sid->n_seq; ++i)
+			if (q->seq_ref[i] >= 0) fprintf(fp, "##contig=<ID=%s,length=%ld>\n", q->sid->name[i] + q->ref_plen, (long)q->sid->len[i]);
+		fprintf(fp, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n", q->taxa[t]);
+		for (r = 0; r < q->sid->n_seq; ++r) {
+			int32_t best = -1;
+			if (q->seq_ref[r] < 0) continue;
+			for (i = 0; i < q->n_gp; ++i)
+				if (q->gp[i].t == t && q->gp[i].rsid == r) {
+					if (best >= 0) fprintf(stderr, "[W::%s] %s: %s has calls from more than one assembly sequence; keeping the one covering more bases\n",
+										   __func__, q->taxa[t], q->sid->name[r]);
+					if (best < 0 || q->gp[i].covered > q->gp[best].covered) best = i;
+				}
+			for (i = 0; i < q->n_gp; ++i) {
+				FILE *in;
+				size_t n;
+				if (q->gp[i].t != t || q->gp[i].rsid != r) continue;
+				qc_gvcf_part_path(fn, sizeof(fn), q, t, r, q->gp[i].csid);
+				if (i == best) {
+					if ((in = fopen(fn, "r")) == 0) { fprintf(stderr, "ERROR: cannot read '%s'\n", fn); ret = 1; continue; }
+					while ((n = fread(buf, 1, 1 << 22, in)) > 0) fwrite(buf, 1, n, fp);
+					fclose(in);
+				}
+				unlink(fn);
+			}
+		}
+		if (fclose(fp) != 0) { fprintf(stderr, "ERROR: failed writing '%s'\n", fn); ret = 1; }
+	}
+	free(buf);
+	return ret;
+}
+
+static FILE *qa_anchor_dump(void) { return qa_dump_fp; } // opened by qa_env_init()
 
 /* Chain one (assembly sequence, reference sequence) group; pts sorted by r then c. */
 static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t rsid, int64_t n, const qc_pt_t *pts, qa_buf_t *qb)
@@ -967,8 +1515,14 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 	// the main chain's gap only deletes what is left unclaimed.
 	if (q->seq && is_syn && n_ch > 0 && qc_soft_on())
 		for (i = 0; i < n_ch; ++i) qc_soften_chain(q, &ch[i], pts, rsid, csid, k, qb);
+	if (q->seq && is_syn && n_ch > 0 && qa_only && strcmp(qc_suffix(q->sid->name[rsid]), qa_only) != 0) n_ch = 0, is_syn = 0; // experiments: one chromosome
 	if (q->seq && is_syn && n_ch > 0) {
 		int64_t nb = q->sid->len[rsid] + 2, z;
+		if (qc_gvcf_dir) {
+			qb->gst_len = q->sid->len[rsid];
+			qb->gst = (uint8_t*)calloc(qb->gst_len + 1, 1);
+			qb->n_gi = qb->n_gp = 0, qb->gst_off = 0;
+		}
 		uint64_t *cl = (uint64_t*)calloc(nb / 64 + 1, 8);
 		int32_t *ord = (int32_t*)malloc(n_ch * sizeof(int32_t)), no = 0, dom = bp_strand[1] > bp_strand[0]? 1 : 0, pass;
 		for (pass = 0; pass < 2; ++pass)
@@ -986,6 +1540,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 			for (pass2 = 0; pass2 < 2; ++pass2) // 0: anchors + balanced gaps; 1: lopsided gaps
 			for (z = 0; z < no; ++z) {
 				qc_chain_t *c = &ch[ord[z]];
+				qb->gst_flag = (c->s? QA_G_MINUS : 0) | (c->s != dom? QA_G_NONDOM : 0);
 				for (j = 0; j < c->n_idx; ++j) {
 					const qc_pt_t *v = &pts[c->idx[j]];
 					int64_t b0, b1, x, tot, got;
@@ -1006,20 +1561,38 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 								int64_t run = 0;
 								for (x = g0; x <= g1; ++x) {
 									if (x < g1 && !QC_CLAIMED(x)) { QC_CLAIM(x); ++run; continue; }
-									if (run > 0) qa_event(&a->b, run, 1, qb, x - run), run = 0;
+									if (run > 0) qa_event(&a->b, run, 1, qb, x - run, 0), run = 0;
 								}
-								if (la > 0) qa_event(&a->b, la, 0, qb, g0);
+								if (la > 0) { // the whole assembly side is inserted
+									const uint8_t *cs = q->seq[csid], *aseq = 0;
+									if (qb->gst) {
+										if (c->s == 0) aseq = cs + u->c + k;
+										else {
+											int64_t y;
+											if (la > qb->m_rc) qb->m_rc = la, qb->rc = (uint8_t*)realloc(qb->rc, la);
+											for (y = 0; y < la; ++y) { uint8_t cc = cs[u->c - 1 - y]; qb->rc[y] = qa_acgt(cc)? 5 - cc : cc; }
+											aseq = qb->rc;
+										}
+									}
+									qa_event(&a->b, la, 0, qb, g0, aseq);
+								}
 							} else if (!skip) {
 								for (x = g0; x < g1; ++x) QC_CLAIM(x);
 								qa_gap(q->seq[rsid], q->seq[csid], u->r, u->c, v->r, v->c, c->s, k, qb, &a->b);
 							}
 						}
 					}
+					if (pass2 == 0 && qa_anchor_dump()) { // experiments (QA_DUMP_ANCHORS=FILE): chained syntenic anchors
+						pthread_mutex_lock(&qc_chain_lock);
+						fprintf(qa_anchor_dump(), "%s\t%ld\t%s\t%ld\t%c\t%d\n", q->sid->name[rsid], (long)v->r, q->sid->name[csid], (long)v->c, "+-"[c->s], ord[z]);
+						pthread_mutex_unlock(&qc_chain_lock);
+					}
 					if (pass2 == 0) { // the anchor itself (exact match)
 						b0 = v->r, b1 = v->r + k;
 						for (x = b0, got = 0; x < b1; ++x) got += QC_CLAIMED(x);
 						if (got * 2 < k) {
 							a->b.aln += k;
+							qa_gset(qb, b0, k, QA_G_MATCH); // anchor: exact unique match
 							for (x = b0; x < b1; ++x) QC_CLAIM(x);
 						}
 					}
@@ -1029,6 +1602,11 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 #undef QC_CLAIMED
 #undef QC_CLAIM
 		free(cl); free(ord);
+		qb->gst_flag = 0;
+		if (qb->gst) {
+			qc_gvcf_write_part((qc_ctx_t*)q, rsid, csid, qb);
+			free(qb->gst); qb->gst = 0, qb->gst_len = 0, qb->n_gi = qb->n_gp = 0;
+		}
 		if (qb->dump && qb->n_v > 0) {
 			int64_t z2;
 			static const char nt[] = "NACGTN";
@@ -1196,6 +1774,7 @@ static int qc_run(const qc_opt_t *opt, const rb3_sid_t *sid, const char *ref_pre
 						"which matches no assembly chromosome; taxon names must not contain '_'\n", __func__, ref_prefix, sid->name[sx], qc_suffix(sid->name[sx]));
 				break;
 			}
+	q.taxa = taxa, q.ref_plen = (int32_t)plen;
 
 	q.ref_nb = (int64_t*)calloc(q.n_ref, sizeof(int64_t));
 	q.ref_cum = (int32_t**)calloc(q.n_ref, sizeof(int32_t*));
@@ -1232,6 +1811,8 @@ static int qc_run(const qc_opt_t *opt, const rb3_sid_t *sid, const char *ref_pre
 
 	q.acc = (qc_acc_t*)calloc((int64_t)q.n_taxa * q.n_ref, sizeof(qc_acc_t));
 	kt_for(n_threads, qc_worker, &q, sid->n_seq);
+	if (qc_gvcf_dir && seqs && qc_gvcf_finish(&q) != 0) return 1;
+	free(q.gp);
 
 	// report
 	for (i = 0; i < (int64_t)q.n_taxa * q.n_ref; ++i)
@@ -1294,6 +1875,11 @@ static ko_longopt_t qc_long_options[] = {
 	{ "chains",      ko_required_argument, 308 },
 	{ "block-diag",  ko_required_argument, 309 },
 	{ "variants",    ko_required_argument, 310 },
+	{ "gvcf",        ko_required_argument, 311 },
+	{ "homology",    ko_no_argument,       312 },
+	{ "homology-len", ko_required_argument, 313 },
+	{ "homology-id", ko_required_argument, 314 },
+	{ "homology-k",  ko_required_argument, 315 },
 	{ 0, 0, 0 }
 };
 
@@ -1324,6 +1910,11 @@ static int qc_opt_parse1(qc_opt_t *opt, int c, const char *arg, int *n_threads, 
 		if (qc_var_fp == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", arg); exit(1); }
 		fprintf(qc_var_fp, "#asm_seq\tref_seq\tpos(1-based)\ttype\tref|ref_len\talt|asm_len\n");
 	}
+	else if (c == 311) qc_gvcf_dir = (char*)arg;
+	else if (c == 312) qa_homo_on = 1;
+	else if (c == 313) qa_homo_len = rb3_parse_num(arg);
+	else if (c == 314) qa_homo_id = atof(arg);
+	else if (c == 315) qa_homo_k = atoi(arg);
 	else if (c == 308) {
 		qc_chain_fp = fopen(arg, "w");
 		if (qc_chain_fp == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", arg); exit(1); }
@@ -1346,6 +1937,11 @@ static void qc_opt_usage(const qc_opt_t *opt, int n_threads)
 	fprintf(stderr, "  --min-span NUM  min reference span of a kept chain [%ld]\n", (long)opt->min_span);
 	fprintf(stderr, "  --chains FILE   also write every kept chain (reference span, assembly span, strand, class)\n");
 	fprintf(stderr, "  --variants FILE (asmqc-fa) also write every SNP and replaced segment on the reference\n");
+	fprintf(stderr, "  --homology      inside replaced segments, align diverged homologous blocks (k-mer chains incl. repeats)\n");
+	fprintf(stderr, "                  instead of calling them deleted+inserted [off]\n");
+	fprintf(stderr, "  --homology-len NUM / --homology-id FLOAT / --homology-k INT  block floors and k [%ld / %.2f / %d]\n", (long)qa_homo_len, qa_homo_id, qa_homo_k);
+	fprintf(stderr, "  --gvcf DIR      (asmqc-fa) write DIR/<taxon>.g.vcf per assembly: SNP/indel records + reference blocks of\n");
+	fprintf(stderr, "                  every aligned base (syntenic chains only; unaligned bases are left uncovered = missing)\n");
 	fprintf(stderr, "  --tight-gap NUM / --tight-diag NUM  collinear-interval limits for the divergence estimate [%ld/%ld]\n",
 			(long)opt->tight_gap, (long)opt->tight_diag);
 }
@@ -1588,13 +2184,93 @@ static void qf_seqs_free(qf_seqs_t *ss)
 	memset(ss, 0, sizeof(*ss));
 }
 
+/* One assembly against the prepared reference table T: anchors, chains, base-level comparison, outputs.
+ * as: the assembly's sequences named "<taxon>_<label>". */
+static int qf_process(const qc_opt_t *opt, qf_tab_t *T, const qf_seqs_t *ref, uint8_t **any, const char *ref_pfx,
+					  const char *taxon, const qf_seqs_t *as, int n_threads, int *header_done, double t0)
+{
+	rb3_sid_t sid;
+	const rb3_liftpt_t **sp;
+	int64_t *sn, np = 0, i;
+	rb3_liftpt_t *pt;
+	int32_t s, n_all;
+	int ret;
+	for (i = 0; i < T->n; ++i) T->a[i].cocc = 0, T->a[i].csid = -1;
+	qf_scan(T, as, ref->n, 0, n_threads);
+	// combined name space: reference sequences, then this assembly's
+	n_all = ref->n + as->n;
+	memset(&sid, 0, sizeof(sid));
+	sid.n_seq = n_all;
+	sid.name = (char**)malloc(n_all * sizeof(char*));
+	sid.len = (int32_t*)malloc(n_all * sizeof(int32_t));
+	for (s = 0; s < ref->n; ++s) sid.name[s] = ref->name[s], sid.len[s] = (int32_t)ref->len[s];
+	for (s = 0; s < as->n; ++s) sid.name[ref->n + s] = as->name[s], sid.len[ref->n + s] = (int32_t)as->len[s];
+	sn = (int64_t*)calloc(n_all, sizeof(int64_t));
+	for (i = 0; i < T->n; ++i)
+		if (T->a[i].rocc == 1 && T->a[i].cocc == 1) sn[T->a[i].csid]++, ++np;
+	pt = (rb3_liftpt_t*)malloc((np > 0? np : 1) * sizeof(rb3_liftpt_t));
+	sp = (const rb3_liftpt_t**)malloc(n_all * sizeof(rb3_liftpt_t*));
+	{
+		int64_t *fill = (int64_t*)calloc(n_all + 1, sizeof(int64_t));
+		for (s = 0; s < n_all; ++s) fill[s + 1] = fill[s] + sn[s];
+		for (s = 0; s < n_all; ++s) sp[s] = pt + fill[s];
+		for (i = 0; i < T->n; ++i)
+			if (T->a[i].rocc == 1 && T->a[i].cocc == 1) {
+				rb3_liftpt_t *p = &pt[fill[T->a[i].csid]++];
+				p->cpos = T->a[i].cpos, p->rpos = T->a[i].rpos, p->csid = T->a[i].csid, p->rsid = T->a[i].rsid;
+			}
+		free(fill);
+	}
+	fprintf(stderr, "[M::%s::%.1f] %s: %d sequences, %ld anchors unique in both\n", __func__, rb3_realtime() - t0, taxon, as->n, (long)np);
+	{
+		const uint8_t **seqs = (const uint8_t**)malloc(n_all * sizeof(uint8_t*));
+		for (s = 0; s < ref->n; ++s) seqs[s] = ref->seq[s];
+		for (s = 0; s < as->n; ++s) seqs[ref->n + s] = as->seq[s];
+		ret = qc_run(opt, &sid, ref_pfx, sp, sn, any, seqs, n_threads, stdout, !*header_done);
+		free((void*)seqs);
+	}
+	fflush(stdout);
+	*header_done = 1;
+	free(pt); free(sp); free(sn); free(sid.name); free(sid.len);
+	return ret;
+}
+
+// reference table + uniqueness, shared by asmqc-fa and asmqc-idx
+static uint8_t **qf_prepare_ref(qc_opt_t *opt, qf_tab_t *T, const qf_seqs_t *ref, int n_threads, double t0)
+{
+	uint8_t **any;
+	int64_t i, n_uniq = 0;
+	int32_t r;
+	memset(T, 0, sizeof(*T));
+	qf_build_table(T, ref, opt->k, opt->stride);
+	qf_scan(T, ref, 0, 1, n_threads);
+	any = (uint8_t**)calloc(ref->n, sizeof(uint8_t*));
+	for (r = 0; r < ref->n; ++r) any[r] = (uint8_t*)calloc(ref->len[r] / opt->stride + 1, 1);
+	for (i = 0; i < T->n; ++i)
+		if (T->a[i].rocc == 1) any[T->a[i].rsid][T->a[i].rpos / opt->stride] = 1, ++n_uniq;
+	fprintf(stderr, "[M::%s::%.1f] %ld stride %d-mers, %ld unique in the reference\n", __func__, rb3_realtime() - t0, (long)T->n, opt->k, (long)n_uniq);
+	return any;
+}
+
+static void qf_finish(qf_tab_t *T, qf_seqs_t *ref, uint8_t **any, double t0)
+{
+	int32_t r;
+	if (qc_soft_on() >= 2) fprintf(stderr, "[M::asmqc] soft anchors: %ld anchors, %ld next to a problem gap, %ld merged windows tried, %ld anchors dropped\n", (long)qc_soft_n[0], (long)qc_soft_n[1], (long)qc_soft_n[2], (long)qc_soft_n[3]);
+	if (qa_homo_on > 0) fprintf(stderr, "[M::asmqc] homology rescue: %ld blocks aligned (%ld reference bp), %ld chains below a floor\n", (long)qa_homo_n[0], (long)qa_homo_n[1], (long)qa_homo_n[2]);
+	fprintf(stderr, "[M::asmqc::%.1f] done\n", rb3_realtime() - t0);
+	if (qc_chain_fp) fclose(qc_chain_fp), qc_chain_fp = 0;
+	if (qc_var_fp) fclose(qc_var_fp), qc_var_fp = 0;
+	for (r = 0; r < ref->n; ++r) free(any[r]);
+	free(any); free(T->a); free(T->slot);
+	qf_seqs_free(ref);
+}
+
 int main_asmqc_fa(int argc, char *argv[])
 {
 	ketopt_t o = KETOPT_INIT;
 	qc_opt_t opt;
 	char *ref_name = 0, *ref_taxon, *ref_pfx;
-	int32_t c, n_threads = 8, a, r, ret = 0, header_done = 0;
-	int64_t i, n_uniq = 0;
+	int32_t c, n_threads = 8, a, ret = 0, header_done = 0;
 	qf_seqs_t ref;
 	qf_tab_t T;
 	uint8_t **any;
@@ -1626,75 +2302,225 @@ int main_asmqc_fa(int argc, char *argv[])
 	memset(&ref, 0, sizeof(ref));
 	if (qf_load(argv[o.ind], ref_taxon, &ref) < 0 || ref.n == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", argv[o.ind]); return 1; }
 	fprintf(stderr, "[M::%s::%.1f] loaded reference %s: %d sequences\n", __func__, rb3_realtime() - t0, ref_taxon, ref.n);
-
-	memset(&T, 0, sizeof(T));
-	qf_build_table(&T, &ref, opt.k, opt.stride);
-	qf_scan(&T, &ref, 0, 1, n_threads);
-	any = (uint8_t**)calloc(ref.n, sizeof(uint8_t*));
-	for (r = 0; r < ref.n; ++r) any[r] = (uint8_t*)calloc(ref.len[r] / opt.stride + 1, 1);
-	for (i = 0; i < T.n; ++i)
-		if (T.a[i].rocc == 1) any[T.a[i].rsid][T.a[i].rpos / opt.stride] = 1, ++n_uniq;
-	fprintf(stderr, "[M::%s::%.1f] %ld stride %d-mers, %ld unique in the reference\n", __func__, rb3_realtime() - t0, (long)T.n, opt.k, (long)n_uniq);
-
+	any = qf_prepare_ref(&opt, &T, &ref, n_threads, t0);
 	for (a = o.ind + 1; a < argc; ++a) {
 		qf_seqs_t as;
 		char *taxon = qf_taxon_from_path(argv[a]);
-		rb3_sid_t sid;
-		const rb3_liftpt_t **sp;
-		int64_t *sn, np = 0;
-		rb3_liftpt_t *pt;
-		int32_t s, n_all;
-
 		memset(&as, 0, sizeof(as));
 		if (strcmp(taxon, ref_taxon) == 0) { fprintf(stderr, "ERROR: assembly '%s' has the reference's taxon name\n", argv[a]); ret = 1; free(taxon); continue; }
 		if (qf_load(argv[a], taxon, &as) < 0 || as.n == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", argv[a]); ret = 1; free(taxon); continue; }
-		for (i = 0; i < T.n; ++i) T.a[i].cocc = 0, T.a[i].csid = -1;
-		qf_scan(&T, &as, ref.n, 0, n_threads);
-
-		// combined name space: reference sequences, then this assembly's
-		n_all = ref.n + as.n;
-		memset(&sid, 0, sizeof(sid));
-		sid.n_seq = n_all;
-		sid.name = (char**)malloc(n_all * sizeof(char*));
-		sid.len = (int32_t*)malloc(n_all * sizeof(int32_t));
-		for (s = 0; s < ref.n; ++s) sid.name[s] = ref.name[s], sid.len[s] = (int32_t)ref.len[s];
-		for (s = 0; s < as.n; ++s) sid.name[ref.n + s] = as.name[s], sid.len[ref.n + s] = (int32_t)as.len[s];
-		sn = (int64_t*)calloc(n_all, sizeof(int64_t));
-		for (i = 0; i < T.n; ++i)
-			if (T.a[i].rocc == 1 && T.a[i].cocc == 1) sn[T.a[i].csid]++, ++np;
-		pt = (rb3_liftpt_t*)malloc((np > 0? np : 1) * sizeof(rb3_liftpt_t));
-		sp = (const rb3_liftpt_t**)malloc(n_all * sizeof(rb3_liftpt_t*));
-		{
-			int64_t *fill = (int64_t*)calloc(n_all + 1, sizeof(int64_t));
-			for (s = 0; s < n_all; ++s) fill[s + 1] = fill[s] + sn[s];
-			for (s = 0; s < n_all; ++s) sp[s] = pt + fill[s];
-			for (i = 0; i < T.n; ++i)
-				if (T.a[i].rocc == 1 && T.a[i].cocc == 1) {
-					rb3_liftpt_t *p = &pt[fill[T.a[i].csid]++];
-					p->cpos = T.a[i].cpos, p->rpos = T.a[i].rpos, p->csid = T.a[i].csid, p->rsid = T.a[i].rsid;
-				}
-			free(fill);
-		}
-		fprintf(stderr, "[M::%s::%.1f] %s: %d sequences, %ld anchors unique in both\n", __func__, rb3_realtime() - t0, taxon, as.n, (long)np);
-		{
-			const uint8_t **seqs = (const uint8_t**)malloc(n_all * sizeof(uint8_t*));
-			for (s = 0; s < ref.n; ++s) seqs[s] = ref.seq[s];
-			for (s = 0; s < as.n; ++s) seqs[ref.n + s] = as.seq[s];
-			ret |= qc_run(&opt, &sid, ref_pfx, sp, sn, any, seqs, n_threads, stdout, !header_done);
-			free((void*)seqs);
-		}
-		fflush(stdout);
-		header_done = 1;
-		free(pt); free(sp); free(sn); free(sid.name); free(sid.len);
+		ret |= qf_process(&opt, &T, &ref, any, ref_pfx, taxon, &as, n_threads, &header_done, t0);
 		qf_seqs_free(&as);
 		free(taxon);
 	}
-	if (qc_soft_on() >= 2) fprintf(stderr, "[M::%s] soft anchors: %ld anchors, %ld next to a problem gap, %ld merged windows tried, %ld anchors dropped\n", __func__, (long)qc_soft_n[0], (long)qc_soft_n[1], (long)qc_soft_n[2], (long)qc_soft_n[3]);
-	fprintf(stderr, "[M::%s::%.1f] done\n", __func__, rb3_realtime() - t0);
-	if (qc_chain_fp) fclose(qc_chain_fp), qc_chain_fp = 0;
-	if (qc_var_fp) fclose(qc_var_fp), qc_var_fp = 0;
-	for (r = 0; r < ref.n; ++r) free(any[r]);
-	free(any); free(T.a); free(T.slot); free(ref_taxon); free(ref_pfx);
-	qf_seqs_free(&ref);
+	qf_finish(&T, &ref, any, t0);
+	free(ref_taxon); free(ref_pfx);
+	return ret;
+}
+
+/* ---- asmqc-idx: the same caller, sequences pulled from a ropebwt3 index (no FASTA) ----
+ *
+ * Every sequence of the reference (names "<ref-prefix>_*") and of each selected assembly ("<taxon>_*",
+ * taxon = name up to the first '_') is extracted from the FMD through the sampled inverse suffix array
+ * (`ropebwt3 isa`, or derived from the .ssa), in parallel 1-Mb chunks, into the same in-memory form
+ * asmqc-fa reads from FASTA; the rest (anchors, chains, alignment, --gvcf / --chains / --variants and the
+ * QC table) is asmqc-fa's code, so the output is the same as asmqc-fa on the FASTAs the index was built
+ * from (verified byte-identical on real lines). */
+#include "fm-index.h"
+#include "isa.h"
+#define QI_CHUNK 1000000
+typedef struct { const rb3_fmi_t *f; const rb3_isa_t *isa; const int64_t *jsid, *st, *en; uint8_t **dst; int err; } qi_ctx_t;
+static void qi_worker(void *data, long i, int tid)
+{
+	qi_ctx_t *c = (qi_ctx_t*)data;
+	(void)tid;
+	if (rb3_isa_extract(c->f, c->isa, c->jsid[i] * 2, c->st[i], c->en[i], c->dst[i]) < 0) c->err = 1;
+}
+
+// load the sequences j in idx[0..n) (len.gz order) into ss, named "<taxon>_<label>"
+static int qi_load(const rb3_fmi_t *f, const rb3_isa_t *isa, const rb3_sid_t *sid, const int64_t *idx, int64_t n, const char *taxon, qf_seqs_t *ss, int n_threads)
+{
+	int64_t i, nc = 0, mc = 0, *jsid = 0, *st = 0, *en = 0;
+	uint8_t **dst = 0;
+	qi_ctx_t c;
+	size_t tl = strlen(taxon);
+	for (i = 0; i < n; ++i) {
+		int64_t j = idx[i], len = sid->len[j], x;
+		const char *nm = sid->name[j];
+		char *full;
+		if (ss->n == ss->m) {
+			ss->m = ss->m? ss->m * 2 : 64;
+			ss->name = (char**)realloc(ss->name, ss->m * sizeof(char*));
+			ss->len = (int64_t*)realloc(ss->len, ss->m * sizeof(int64_t));
+			ss->seq = (uint8_t**)realloc(ss->seq, ss->m * sizeof(uint8_t*));
+		}
+		full = (char*)malloc(strlen(nm) + 2);
+		if (strncmp(nm, taxon, tl) == 0 && nm[tl] == '_') strcpy(full, nm);
+		else sprintf(full, "%s_%s", taxon, nm);
+		ss->name[ss->n] = full, ss->len[ss->n] = len;
+		ss->seq[ss->n] = (uint8_t*)malloc(len + 1);
+		for (x = 0; x < len; x += QI_CHUNK) {
+			if (nc == mc) {
+				mc = mc? mc * 2 : 1024;
+				jsid = (int64_t*)realloc(jsid, mc * 8), st = (int64_t*)realloc(st, mc * 8), en = (int64_t*)realloc(en, mc * 8);
+				dst = (uint8_t**)realloc(dst, mc * sizeof(uint8_t*));
+			}
+			jsid[nc] = j, st[nc] = x, en[nc] = x + QI_CHUNK < len? x + QI_CHUNK : len, dst[nc] = ss->seq[ss->n] + x, ++nc;
+		}
+		ss->n++;
+	}
+	c.f = f, c.isa = isa, c.jsid = jsid, c.st = st, c.en = en, c.dst = dst, c.err = 0;
+	kt_for(n_threads, qi_worker, &c, nc);
+	free(jsid); free(st); free(en); free(dst);
+	return c.err? -1 : 0;
+}
+
+int main_asmqc_idx(int argc, char *argv[])
+{
+	ketopt_t o = KETOPT_INIT;
+	qc_opt_t opt;
+	char *ref_prefix = 0, *ref_pfx, *isa_fn = 0, *list_fn = 0, *buf;
+	int32_t c, n_threads = 8, ret = 0, header_done = 0, use_mmap = 1, a;
+	int64_t i, j, n_tax = 0, m_tax = 0;
+	char **tax = 0;
+	rb3_sid_t *sid;
+	rb3_fmi_t f;
+	rb3_isa_t *isa;
+	qf_seqs_t ref;
+	qf_tab_t T;
+	uint8_t **any;
+	double t0 = rb3_realtime();
+	static ko_longopt_t lopts[64];
+
+	{ // asmqc's long options plus --isa / --lines / --no-mmap
+		int32_t n = 0;
+		while (qc_long_options[n].name) lopts[n] = qc_long_options[n], ++n;
+		lopts[n].name = "isa", lopts[n].has_arg = ko_required_argument, lopts[n++].val = 401;
+		lopts[n].name = "lines", lopts[n].has_arg = ko_required_argument, lopts[n++].val = 402;
+		lopts[n].name = "no-mmap", lopts[n].has_arg = ko_no_argument, lopts[n++].val = 403;
+		lopts[n].name = 0;
+	}
+	qc_opt_init(&opt);
+	qa_env_init();
+	opt.stride = 200;
+	while ((c = ketopt(&o, argc, argv, 1, "k:s:t:h:n:", lopts)) >= 0) {
+		if (c == 401) isa_fn = o.arg;
+		else if (c == 402) list_fn = o.arg;
+		else if (c == 403) use_mmap = 0;
+		else qc_opt_parse1(&opt, c, o.arg, &n_threads, &ref_prefix);
+	}
+	if (argc - o.ind < 1 || ref_prefix == 0) {
+		fprintf(stderr, "Usage: ropebwt3 asmqc-idx --ref-prefix=STR [options] <idx.fmd> [taxon ...]\n");
+		fprintf(stderr, "asmqc-fa (pairwise QC, --gvcf variant calls) for assemblies inside a ropebwt3 index, no FASTA needed.\n");
+		fprintf(stderr, "Sequences are extracted from the FMD with <idx.fmd>.len.gz and the entry points (.isa, else derived\n");
+		fprintf(stderr, "from <idx.fmd>.ssa). Taxon = sequence name up to the first '_'. Without taxa or --lines: every\n");
+		fprintf(stderr, "taxon except the reference, in index order. Output is identical to asmqc-fa on the FASTAs the\n");
+		fprintf(stderr, "index was built from. gVCFs are plain text: compress with `bgzip -@4 X.g.vcf && bcftools index X.g.vcf.gz`.\n");
+		fprintf(stderr, "Options:\n");
+		fprintf(stderr, "  --ref-prefix STR  reference taxon (sequences named STR_*; no '_' in STR), e.g. B73 [required]\n");
+		fprintf(stderr, "  --lines FILE      taxa to call, one per line\n");
+		fprintf(stderr, "  --isa FILE        entry points [<idx.fmd>.isa, else derived from <idx.fmd>.ssa]\n");
+		fprintf(stderr, "  --no-mmap         read the FMD into memory instead of mmap\n");
+		qc_opt_usage(&opt, n_threads);
+		fprintf(stderr, "Memory: the FMD (mmap, shared between processes) + one assembly and the reference (~8-10 GB for maize).\n");
+		return 1;
+	}
+	if (opt.k > 1000 || opt.k < 16) { fprintf(stderr, "ERROR: -k must be in [16,1000]\n"); return 1; }
+	if (strchr(ref_prefix, '_')) { // taxon = sequence name up to the first '_' (as in asmqc / asmqc-fa)
+		fprintf(stderr, "ERROR: --ref-prefix '%s' contains '_': a taxon is the sequence name up to the first '_'\n", ref_prefix);
+		return 1;
+	}
+	buf = (char*)calloc(strlen(argv[o.ind]) + 16, 1);
+	sid = rb3_sid_read(strcat(strcpy(buf, argv[o.ind]), ".len.gz"));
+	if (sid == 0 || sid->n_seq == 0) { fprintf(stderr, "ERROR: failed to read '%s'\n", buf); return 1; }
+	memset(&f, 0, sizeof(f));
+	rb3_fmi_restore(&f, argv[o.ind], use_mmap);
+	if (f.e == 0 && f.r == 0) { fprintf(stderr, "ERROR: failed to load the FM-index '%s'\n", argv[o.ind]); return 1; }
+	if (f.acc[1] != sid->n_seq * 2) { fprintf(stderr, "ERROR: the index has %ld strings but .len.gz lists %ld sequences\n", (long)f.acc[1], (long)sid->n_seq); return 1; }
+	if (isa_fn) isa = rb3_isa_restore(isa_fn);
+	else {
+		FILE *fp;
+		strcat(strcpy(buf, argv[o.ind]), ".isa");
+		if ((fp = fopen(buf, "rb")) != 0) { fclose(fp); isa = rb3_isa_restore(buf); }
+		else isa = rb3_isa_from_ssa_file(strcat(strcpy(buf, argv[o.ind]), ".ssa"), sid->n_seq, sid->len, 12, RB3_ISA_FWD);
+	}
+	if (isa == 0 || rb3_isa_check_fmi(isa, &f) < 0) { fprintf(stderr, "ERROR: no usable entry points (.isa/.ssa) for this index\n"); return 1; }
+	fprintf(stderr, "[M::%s::%.1f] index loaded: %ld sequences\n", __func__, rb3_realtime() - t0, (long)sid->n_seq);
+	// taxa in index order
+	for (i = 0; i < sid->n_seq; ++i) {
+		const char *nm = sid->name[i], *u = strchr(nm, '_');
+		int32_t l = u? (int32_t)(u - nm) : (int32_t)strlen(nm);
+		if (n_tax > 0 && (int32_t)strlen(tax[n_tax - 1]) == l && strncmp(tax[n_tax - 1], nm, l) == 0) continue;
+		for (j = 0; j < n_tax; ++j) if ((int32_t)strlen(tax[j]) == l && strncmp(tax[j], nm, l) == 0) break;
+		if (j < n_tax) continue;
+		if (n_tax == m_tax) m_tax = m_tax? m_tax * 2 : 64, tax = (char**)realloc(tax, m_tax * sizeof(char*));
+		tax[n_tax] = (char*)calloc(l + 1, 1), memcpy(tax[n_tax], nm, l), ++n_tax;
+	}
+	// reference
+	{
+		int64_t *idx = (int64_t*)malloc(sid->n_seq * 8), n = 0;
+		size_t pl = strlen(ref_prefix);
+		for (i = 0; i < sid->n_seq; ++i)
+			if (strncmp(sid->name[i], ref_prefix, pl) == 0 && sid->name[i][pl] == '_') idx[n++] = i;
+		if (n == 0) { fprintf(stderr, "ERROR: no sequence named %s_*\n", ref_prefix); return 1; }
+		memset(&ref, 0, sizeof(ref));
+		if (qi_load(&f, isa, sid, idx, n, ref_prefix, &ref, n_threads) < 0) { fprintf(stderr, "ERROR: extraction failed for the reference\n"); return 1; }
+		free(idx);
+	}
+	fprintf(stderr, "[M::%s::%.1f] extracted reference %s: %d sequences\n", __func__, rb3_realtime() - t0, ref_prefix, ref.n);
+	ref_pfx = (char*)malloc(strlen(ref_prefix) + 2);
+	sprintf(ref_pfx, "%s_", ref_prefix);
+	any = qf_prepare_ref(&opt, &T, &ref, n_threads, t0);
+	// selected taxa
+	{
+		char **want = 0;
+		int64_t n_want = 0, m_want = 0;
+		if (list_fn) {
+			FILE *fp = fopen(list_fn, "r");
+			char line[4096];
+			if (fp == 0) { fprintf(stderr, "ERROR: cannot read '%s'\n", list_fn); return 1; }
+			while (fgets(line, sizeof(line), fp)) {
+				char *p = line + strcspn(line, " \t\r\n");
+				*p = 0;
+				if (line[0] == 0 || line[0] == '#') continue;
+				if (n_want == m_want) m_want = m_want? m_want * 2 : 64, want = (char**)realloc(want, m_want * sizeof(char*));
+				want[n_want++] = strdup(line);
+			}
+			fclose(fp);
+		}
+		for (a = o.ind + 1; a < argc; ++a) {
+			if (n_want == m_want) m_want = m_want? m_want * 2 : 64, want = (char**)realloc(want, m_want * sizeof(char*));
+			want[n_want++] = strdup(argv[a]);
+		}
+		if (n_want == 0) for (j = 0; j < n_tax; ++j) if (strcmp(tax[j], ref_prefix) != 0) {
+			if (n_want == m_want) m_want = m_want? m_want * 2 : 64, want = (char**)realloc(want, m_want * sizeof(char*));
+			want[n_want++] = strdup(tax[j]);
+		}
+		for (a = 0; a < n_want; ++a) {
+			int64_t *idx = (int64_t*)malloc(sid->n_seq * 8), n = 0;
+			size_t tl = strlen(want[a]);
+			qf_seqs_t as;
+			double t1 = rb3_realtime();
+			if (strcmp(want[a], ref_prefix) == 0) { fprintf(stderr, "[W::%s] skipping the reference %s\n", __func__, want[a]); free(idx); continue; }
+			if (strchr(want[a], '_')) { fprintf(stderr, "ERROR: taxon '%s' contains '_': a taxon is the sequence name up to the first '_'\n", want[a]); ret = 1; free(idx); continue; }
+			for (i = 0; i < sid->n_seq; ++i)
+				if (strncmp(sid->name[i], want[a], tl) == 0 && sid->name[i][tl] == '_') idx[n++] = i;
+			if (n == 0) { fprintf(stderr, "ERROR: no sequence named %s_* in the index\n", want[a]); ret = 1; free(idx); continue; }
+			memset(&as, 0, sizeof(as));
+			if (qi_load(&f, isa, sid, idx, n, want[a], &as, n_threads) < 0) { fprintf(stderr, "ERROR: extraction failed for %s\n", want[a]); ret = 1; free(idx); qf_seqs_free(&as); continue; }
+			fprintf(stderr, "[M::%s::%.1f] %s: extracted %ld sequences in %.1f s\n", __func__, rb3_realtime() - t0, want[a], (long)n, rb3_realtime() - t1);
+			ret |= qf_process(&opt, &T, &ref, any, ref_pfx, want[a], &as, n_threads, &header_done, t0);
+			qf_seqs_free(&as);
+			free(idx);
+		}
+		for (a = 0; a < n_want; ++a) free(want[a]);
+		free(want);
+	}
+	qf_finish(&T, &ref, any, t0);
+	for (j = 0; j < n_tax; ++j) free(tax[j]);
+	free(tax); free(ref_pfx); free(buf);
+	rb3_isa_destroy(isa);
+	rb3_fmi_free(&f);
+	rb3_sid_destroy(sid);
 	return ret;
 }
