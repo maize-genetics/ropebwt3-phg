@@ -15,6 +15,7 @@ int main_lift(int argc, char *argv[]);
 int main_asmqc(int argc, char *argv[]);
 int main_asmqc_fa(int argc, char *argv[]);
 int main_asmqc_idx(int argc, char *argv[]);
+int main_regsnp(int argc, char *argv[]);
 int main_suffix(int argc, char *argv[]);
 int main_search(int argc, char *argv[]);
 int main_kount(int argc, char *argv[]);
@@ -45,6 +46,7 @@ static int usage(FILE *fp)
 	fprintf(fp, "    asmqc      quick assembly-vs-reference QC from a liftover map\n");
 	fprintf(fp, "    asmqc-fa   pairwise assembly-vs-reference QC straight from FASTA\n");
 	fprintf(fp, "    asmqc-idx  asmqc-fa (QC, --gvcf variant calls) for the assemblies inside an index, no FASTA\n");
+	fprintf(fp, "    regsnp     per-region SNP/indel calls of assemblies located by the lift (prototype)\n");
 	fprintf(fp, "    isa        derive extraction entry points (sampled inverse SA) from the .ssa\n");
 	fprintf(fp, "  Miscellaneous:\n");
 	fprintf(fp, "    get        retrieve the i-th sequence from BWT\n");
@@ -75,6 +77,7 @@ int main(int argc, char *argv[])
 	else if (strcmp(argv[1], "asmqc") == 0) ret = main_asmqc(argc-1, argv+1);
 	else if (strcmp(argv[1], "asmqc-fa") == 0) ret = main_asmqc_fa(argc-1, argv+1);
 	else if (strcmp(argv[1], "asmqc-idx") == 0) ret = main_asmqc_idx(argc-1, argv+1);
+	else if (strcmp(argv[1], "regsnp") == 0) ret = main_regsnp(argc-1, argv+1);
 	else if (strcmp(argv[1], "stat") == 0) ret = main_stat(argc-1, argv+1);
 	else if (strcmp(argv[1], "suffix") == 0) ret = main_suffix(argc-1, argv+1);
 	else if (strcmp(argv[1], "get") == 0) ret = main_get(argc-1, argv+1);

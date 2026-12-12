@@ -105,7 +105,7 @@ for g in genes:
     for n in names:
         h = d["haps"][n]
         if not h["intervals"] or h.get("n_masked"): continue
-        m = refmap(h["blocks"]); vs = sorted(h["variants"], key=lambda v: (v[0], v[3] != "SNP"))
+        m = refmap(h["blocks"]); vs = sorted(h["variants"], key=lambda v: (v[0], {"SNP": 0, "ins": 1, "INS": 1}.get(v[3], 2)))   # at one anchor: SNP, insertion, deletion
         for s, e in h["intervals"]:
             s0, e0 = s - R0, e - R0
             if s0 not in m or (e0 - 1) not in m: continue
