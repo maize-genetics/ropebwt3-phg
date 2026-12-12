@@ -35,6 +35,26 @@ python3 $P/msa_compare.py --in $O/pilot --genes $O/msa_genes.tsv --assemblies $I
     --threads 16 --out $O/msa
 ```
 
+### Follow-up steps (gene models, copy location, discordance)
+
+```bash
+F=$IMP/pangenome_rb/full; PAN=/local/workdir/esb33/tripsacum_grits/panel
+# translate the reference CDS of each pilot gene, flag clean models, add zea_shared
+python3 $P/gene_models.py --in $O/pilot --genes $O/pilot_genes.tsv --gff $GFF \
+    --sharing /home/esb33/tripsacum-freezing-expression/results/impute27/pangenome/sharing_genes.tsv --out $O/pilot/gene_models.tsv
+# ropebwt3 mem hits of the pilot genes (8 chunks in parallel), then the collinearity tie rule
+for c in 0 1 2 3 4 5 6 7; do zcat $F/q_$c.mem.gz | awk -F'\t' 'NR==FNR{S[$1]=1;next} {i=index($1,"_"); if(substr($1,1,i-1) in S) print}' \
+    $O/relocate/pilot_idx.txt - | gzip -1 > $O/relocate/hits_$c.mem.gz & done; wait
+python3 $P/relocate.py --near 0.98 --hits "$O/relocate/hits_*.mem.gz" --gene-list $F/genes_all.tsv --genomes $PAN/genomes.tsv \
+    --cells $IMP/pangenome_rb/rb_presence_cells.tsv --genes $O/pilot_genes.tsv --out $O/relocate/cells_relocated_near098.tsv
+# synteny of each located copy against the panel lift; failing cells become missing
+python3 $P/synteny.py --lift $PAN/panel.k50_s200.lift --lens $PAN/panel.len.txt --cells $O/relocate/cells_relocated_near098.tsv \
+    --genes $O/pilot_genes.tsv --gff $GFF --out $O/relocate/cells_syn_reloc098.tsv
+# then align_call.py --cells $O/relocate/cells_syn_reloc098.tsv --out $O/pilot_syn, merge.py, metrics.py --models ...
+python3 $P/discordance.py --in $O/pilot_syn --genes $O/pilot_genes.tsv --gff $GFF --out $O/pilot_syn/discordance.txt
+```
+(`pilot_idx.txt` = query indices of the pilot genes in `$F/genes_all.tsv`.)
+
 `--norm ref` on `align_call.py` / `msa_compare.py` switches to bcftools-norm-like left normalisation against the
 reference alone (kept for comparison in `$O/pilot_refnorm`, `$O/msa_refnorm`; its call sets do not always spell the
 haplotype, see metrics a2). Timing: `align_call.py --threads 1 --out $O/pilot_t1` under `/usr/bin/time -v`.
@@ -64,4 +84,8 @@ end-to-end between the end anchors, BiWFA memory mode; score cap 0.25 x longer +
 + 200); whole alignment up to 30 kb else segments >= 1 kb between chain anchors; large indel >= 50 bp; large INS of one
 position are one allele when lengths are within 10%; SNP runs split into single SNPs; adjacent D/I kept as two events;
 positions aligned to N masked; simple repeats homopolymer >= 5, di/tri >= 4 units; checks b/c need >= 1 kb jointly
-aligned; repeat-representation window = repeat +/- 5 bp.
+aligned; repeat-representation window = repeat +/- 5 bp. Tie rule: clusters >= 0.98 x best coverage are near-ties,
+nearest to the midpoint of the neighbouring genes' copies (up to 5 genes each side, cov_in_place >= 0.5) wins.
+Synteny: lift anchors in 50 kb reference flanks, nearest 3 per side, on the copy's side (1 kb + cluster excess
+overlap) within 2 d + 20 kb, >= 2 per side or >= 3 total with >= 1 per side; reference passes if its copy overlaps
+its gene +/- 20 kb. Discordance: clustered gene = >= 5 calls and > 1 per kb; homopolymer run >= 5.

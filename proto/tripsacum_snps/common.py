@@ -303,3 +303,35 @@ def blocks_map_cache(blocks):
         if len(_bm) > 64: _bm.clear()
         _bm[k] = (blocks, refmap(blocks))
     return _bm[k][1]
+
+
+CODON = {}
+_b = "TCAG"; _aa = "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
+for _i, _x in enumerate(_b):
+    for _j, _y in enumerate(_b):
+        for _k, _z in enumerate(_b): CODON[_x + _y + _z] = _aa[16 * _i + 4 * _j + _k]
+_cmp = {"A": "T", "C": "G", "G": "C", "T": "A", "N": "N"}
+
+
+def cds_positions(ann):
+    """Chrom 0-based CDS positions in transcript order (5' to 3' of the mRNA)."""
+    p = [q for s, e in sorted(ann["cds"]) for q in range(s, e)]
+    return p if ann["strand"] == "+" else p[::-1]
+
+
+def cds_seq(ann, base_at):
+    """CDS sequence in transcript orientation; base_at(pos0) gives the reference base (forward strand)."""
+    s = [base_at(q) for q in cds_positions(ann)]
+    return "".join(s) if ann["strand"] == "+" else "".join(_cmp.get(b, "N") for b in s)
+
+
+def translate(s):
+    return "".join(CODON.get(s[i:i + 3], "X") for i in range(0, len(s) - len(s) % 3, 3))
+
+
+def model_check(cds):
+    """Clean model: length multiple of 3, starts ATG, ends with a stop codon, no internal stop."""
+    pr = translate(cds); m3 = len(cds) % 3 == 0
+    atg = cds[:3] == "ATG"; stop = m3 and len(pr) > 0 and pr[-1] == "*"; internal = pr[:-1].count("*") if stop else pr.count("*")
+    return dict(len=len(cds), mult3=m3, atg=atg, stop_end=stop, internal_stops=internal,
+                clean=m3 and atg and stop and internal == 0, first=cds[:3], last=cds[-3:], protein=pr)

@@ -13,11 +13,11 @@ import argparse, bisect, collections, gzip, os, pickle, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (REF, T066, ONE_PER_PLANT, read_assemblies, read_gff, repeat_mask, allele_keys, need, span, refmap,
-                    repeat_representations, revcomp)
+                    repeat_representations, revcomp, cds_positions)
 
 ap = argparse.ArgumentParser()
 for x in ("in", "genes", "assemblies", "gff", "out"): ap.add_argument("--" + x, required=True)
-ap.add_argument("--min-joint", type=int, default=1000, help="min jointly aligned bp for a gene to enter checks b, c")
+ap.add_argument("--models", default=""); ap.add_argument("--min-joint", type=int, default=1000, help="min jointly aligned bp for a gene to enter checks b, c")
 a = ap.parse_args()
 names = [n for n, f in read_assemblies(a.assemblies)]; NI = {n: i for i, n in enumerate(names)}
 genes = [l.split("\t")[0].strip() for l in open(a.genes) if l.strip() and l.split("\t")[0].strip() != "gene"]
@@ -187,119 +187,123 @@ for n in names:
 P(f"mean aligned share over the 24 full assemblies: {np.mean([shares[n] for n in FULL]):.4f}; over the 23 non-reference full: {np.mean([shares[n] for n in FULL if n != REF]):.4f}")
 
 # ---------------------------------------------------------------- e. annotation
-P("\n== e. annotation classes ==")
-sites = [l.rstrip("\n").split("\t") for l in open(os.path.join(a.out, "sites.tsv"))]; hs = sites[0]; sites = sites[1:]
-ix = {k: i for i, k in enumerate(hs)}
-cnt = collections.Counter((r[ix["region_class"]], r[ix["cds_effect"]], r[ix["type"]]) for r in sites)
-P("region_class\tcds_effect\ttype\tallele_rows")
-for k in sorted(cnt): P("\t".join(k) + f"\t{cnt[k]}")
-cdsind = [r for r in sites if r[ix["region_class"]] == "CDS" and r[ix["type"]] != "SNP"]
-m3 = sum(int(r[ix["length"]]) % 3 == 0 for r in cdsind)
-P(f"CDS indel allele rows: {len(cdsind)}; length multiple of 3: {m3} = {m3 / max(1, len(cdsind)):.4f} (small only: "
-  f"{sum(int(r[ix['length']]) % 3 == 0 for r in cdsind if r[ix['type']] in ('del', 'ins'))}/{sum(r[ix['type']] in ('del', 'ins') for r in cdsind)})")
-
+COMP = {"A": "T", "C": "G", "G": "C", "T": "A", "N": "N"}
 def ng_syn_frac(codon, pos):
     if codon not in CODE or CODE[codon] == "*": return None
     s = 0
     for b in "ACGT":
         if b == codon[pos]: continue
-        n = codon[:pos] + b + codon[pos + 1:]
-        if CODE[n] == CODE[codon]: s += 1
+        if CODE[codon[:pos] + b + codon[pos + 1:]] == CODE[codon]: s += 1
     return s / 3
 
-# per gene: class per position, NG weights, per hap allele per position
+sites = [l.rstrip("\n").split("\t") for l in open(os.path.join(a.out, "sites.tsv"))]; hs = sites[0]; sites = sites[1:]
+ix = {k: i for i, k in enumerate(hs)}
 setdefs = {"full24": FULL, "one_per_plant14": ONE_PER_PLANT}
-acc = {k: collections.Counter() for k in setdefs}
-start_cells = collections.Counter(); splice_cells = collections.Counter(); start_cells_full = collections.Counter()
-for g in genes:
-    d = D[g]; R0, R = d["R0"], d["ref"]; ann = GFF[g]; L = len(R)
-    cls = np.zeros(L, np.int8)                                  # 0 flank 1 intron 2 UTR 3 CDS
-    s0, e0 = ann["start0"] - R0, ann["end"] - R0; cls[max(0, s0):min(L, e0)] = 1
-    for k in ("utr5", "utr3"):
-        for s, e in ann[k]: cls[max(0, s - R0):max(0, e - R0)] = 2
-    for s, e in ann["cds"]: cls[max(0, s - R0):max(0, e - R0)] = 3
-    cpos = [p - R0 for s, e in ann["cds"] for p in range(s, e)]
-    if ann["strand"] == "-": cpos = cpos[::-1]
-    wsyn = np.zeros(L); cod_of = {}
-    for i in range(0, len(cpos) - len(cpos) % 3, 3):
-        c = "".join(R[q] for q in cpos[i:i + 3])
-        if ann["strand"] == "-": c = revcomp(c)
-        for k in range(3):
-            f = ng_syn_frac(c, k)
-            if f is None: cls[cpos[i + k]] = 4 if cls[cpos[i + k]] == 3 else cls[cpos[i + k]]   # stop/odd codon: excluded
-            else: wsyn[cpos[i + k]] = f; cod_of[cpos[i + k]] = (i, k)
-    # per hap: has base, SNP alleles
-    has = np.zeros((len(names), L), bool); alt = [dict() for _ in names]
-    for j, n in enumerate(names):
-        h = d["haps"][n]
-        for s, e in h["intervals"]: has[j, s - R0:e - R0] = True
-        for v in h["variants"]:
-            k, s, e = span(v)
-            if k == "D": has[j, max(0, s - R0):max(0, e - R0)] = False
-            elif v[3] == "SNP": alt[j][v[0] - R0] = v[2]
-    snp_pos = sorted({p for j in range(len(names)) for p in alt[j]})
-    for sname, members in setdefs.items():
-        J = [NI[n] for n in members]; H = has[J]; nd = H.sum(0); pairs = nd * (nd - 1) / 2; ok = nd >= 2
-        A = acc[sname]
-        for c, nm in ((1, "intron"), (0, "flank"), (2, "UTR")): A[nm + "_sites"] += ok[cls == c].sum()
-        cm = (cls == 3) & ok; A["syn_sites"] += wsyn[cm].sum(); A["nonsyn_sites"] += (1 - wsyn[cm]).sum()
-        for p in snp_pos:
-            if not ok[p]: continue
-            al = [alt[j].get(p, R[p]) for j in J if has[j, p]]
-            cnts = collections.Counter(al); tot = pairs[p]
-            if len(cnts) < 2: continue
-            c = cls[p]
-            if c in (0, 1, 2):
-                diff = (tot - sum(x * (x - 1) / 2 for x in cnts.values())) / tot
-                A[{0: "flank", 1: "intron", 2: "UTR"}[c] + "_diff"] += diff
-            elif c == 3:
-                i, k = cod_of[p]; cod = "".join(R[q] for q in cpos[i:i + 3])
-                if ann["strand"] == "-": cod = revcomp(cod)
-                def aa(b):
-                    bb = b if ann["strand"] == "+" else revcomp(b)
-                    return CODE.get(cod[:k] + bb + cod[k + 1:])
-                ks = list(cnts); sd = nd_ = 0.0
-                for x in range(len(ks)):
-                    for y in range(x + 1, len(ks)):
-                        npair = cnts[ks[x]] * cnts[ks[y]]
-                        if aa(ks[x]) == aa(ks[y]): sd += npair
-                        else: nd_ += npair
-                A["syn_diff"] += sd / tot; A["nonsyn_diff"] += nd_ / tot
-    # start codon and splice sites, all 26 non-reference haplotypes
-    if cpos:
-        st3 = cpos[:3]; c = "".join(R[q] for q in st3)
-        if ann["strand"] == "-": c = revcomp(c)
-        if c == "ATG":
-            lo, hi = min(st3) + R0, max(st3) + 1 + R0
-            for j, n in enumerate(names):
+
+def section_e(gsub, label, full_table=False):
+    gs = set(gsub)
+    P(f"\n== e. annotation classes: {label} ({len(gsub)} genes) ==")
+    sub = [r for r in sites if r[ix["gene"]] in gs]
+    cnt = collections.Counter((r[ix["region_class"]], r[ix["cds_effect"]], r[ix["type"]]) for r in sub)
+    if full_table:
+        P("region_class\tcds_effect\ttype\tallele_rows")
+        for k in sorted(cnt): P("\t".join(k) + f"\t{cnt[k]}")
+    c2 = collections.Counter()
+    for (rc, ef, ty), v in cnt.items(): c2[ef if ef else rc] += v
+    P("allele rows by class: " + ", ".join(f"{k} {c2[k]}" for k in ("synonymous", "nonsynonymous", "stop_gained", "start_lost", "stop_lost",
+      "cds_indel_inframe", "cds_indel_frameshift", "splice_donor", "splice_acceptor", "UTR", "intron", "flank")))
+    cdsind = [r for r in sub if r[ix["region_class"]] == "CDS" and r[ix["type"]] != "SNP"]
+    sm = [r for r in cdsind if r[ix["type"]] in ("del", "ins")]
+    m3 = sum(int(r[ix["length"]]) % 3 == 0 for r in cdsind); m3s = sum(int(r[ix["length"]]) % 3 == 0 for r in sm)
+    nsnp = sum(c2[k] for k in ("synonymous", "nonsynonymous", "stop_gained", "start_lost", "stop_lost"))
+    P(f"CDS indel rows {len(cdsind)}, length multiple of 3 {m3 / max(1, len(cdsind)):.3f}; small only {m3s}/{len(sm)} = {m3s / max(1, len(sm)):.3f}; "
+      f"stop_gained {c2['stop_gained']} = {c2['stop_gained'] / max(1, nsnp):.4f} of CDS SNP rows")
+    acc = {k: collections.Counter() for k in setdefs}; cells = collections.Counter()
+    for g in gsub:
+        d = D[g]; R0, R = d["R0"], d["ref"]; ann = GFF[g]; L = len(R); plus = ann["strand"] == "+"
+        cls = np.zeros(L, np.int8)                              # 0 flank 1 intron 2 UTR 3 CDS 4 CDS excluded
+        s0, e0 = ann["start0"] - R0, ann["end"] - R0; cls[max(0, s0):min(L, e0)] = 1
+        for k in ("utr5", "utr3"):
+            for s, e in ann[k]: cls[max(0, s - R0):max(0, e - R0)] = 2
+        for s, e in ann["cds"]: cls[max(0, s - R0):max(0, e - R0)] = 3
+        cpos = [q - R0 for q in cds_positions(ann)]             # transcript order
+        tb = lambda q, b=None: (b or R[q]) if plus else COMP[b or R[q]]   # transcript-strand base
+        wsyn = np.zeros(L); cod_of = {}
+        for i in range(0, len(cpos) - len(cpos) % 3, 3):
+            c = "".join(tb(q) for q in cpos[i:i + 3])
+            for k in range(3):
+                f = ng_syn_frac(c, k)
+                if f is None: cls[cpos[i + k]] = 4
+                else: wsyn[cpos[i + k]] = f; cod_of[cpos[i + k]] = (c, k)
+        has = np.zeros((len(names), L), bool); alt = [dict() for _ in names]
+        for j, n in enumerate(names):
+            h = d["haps"][n]
+            for s, e in h["intervals"]: has[j, s - R0:e - R0] = True
+            for v in h["variants"]:
+                k, s, e = span(v)
+                if k == "D": has[j, max(0, s - R0):max(0, e - R0)] = False
+                elif v[3] == "SNP": alt[j][v[0] - R0] = v[2]
+        snp_pos = sorted({p for j in range(len(names)) for p in alt[j]})
+        for sname, members in setdefs.items():
+            J = [NI[n] for n in members]; nd = has[J].sum(0); pairs = nd * (nd - 1) / 2; ok = nd >= 2; A = acc[sname]
+            for c, nm in ((1, "intron"), (0, "flank"), (2, "UTR")): A[nm + "_sites"] += ok[cls == c].sum()
+            cm = (cls == 3) & ok; A["syn_sites"] += wsyn[cm].sum(); A["nonsyn_sites"] += (1 - wsyn[cm]).sum()
+            for p in snp_pos:
+                if not ok[p] or cls[p] == 4: continue
+                cnts = collections.Counter(alt[j].get(p, R[p]) for j in J if has[j, p]); tot = pairs[p]
+                if len(cnts) < 2: continue
+                if cls[p] in (0, 1, 2):
+                    A[{0: "flank", 1: "intron", 2: "UTR"}[cls[p]] + "_diff"] += (tot - sum(x * (x - 1) / 2 for x in cnts.values())) / tot
+                else:
+                    cod, k = cod_of[p]; aa = lambda b: CODE.get(cod[:k] + tb(p, b) + cod[k + 1:])
+                    ks = list(cnts); sd = nn = 0.0
+                    for x in range(len(ks)):
+                        for y in range(x + 1, len(ks)):
+                            if aa(ks[x]) == aa(ks[y]): sd += cnts[ks[x]] * cnts[ks[y]]
+                            else: nn += cnts[ks[x]] * cnts[ks[y]]
+                    A["syn_diff"] += sd / tot; A["nonsyn_diff"] += nn / tot
+        # start codon (all 26 non-reference haplotypes)
+        if len(cpos) >= 3 and "".join(tb(q) for q in cpos[:3]) == "ATG":
+            lo, hi = min(cpos[:3]) + R0, max(cpos[:3]) + 1 + R0
+            for n in names:
                 if n == REF: continue
                 h = d["haps"][n]
                 if not any(s <= lo - 1 and hi + 1 <= e for s, e in h["intervals"]): continue
                 ch = any((span(v)[0] != "I" and span(v)[1] < hi and span(v)[2] > lo) or (span(v)[0] == "I" and lo < span(v)[1] < hi) for v in h["variants"])
-                start_cells["cells"] += 1; start_cells["changed"] += ch
-                if n in FULL: start_cells_full["cells"] += 1; start_cells_full["changed"] += ch
-        else: start_cells["genes_ref_not_ATG"] += 1
-    for s, e in ann["introns"]:
-        don, acc_ = ((s, s + 2), (e - 2, e)) if ann["strand"] == "+" else ((e - 2, e), (s, s + 2))
-        dn = R[don[0] - R0:don[1] - R0]; ac = R[acc_[0] - R0:acc_[1] - R0]
-        if ann["strand"] == "-": dn, ac = revcomp(dn), revcomp(ac)
-        if (dn, ac) != ("GT", "AG"): splice_cells["introns_ref_noncanonical"] += 1; continue
-        splice_cells["introns"] += 1
-        for j, n in enumerate(names):
-            if n == REF: continue
-            h = d["haps"][n]
-            if not all(any(s2 <= lo - 1 and hi + 1 <= e2 for s2, e2 in h["intervals"]) for lo, hi in (don, acc_)): continue
-            ch = any((span(v)[0] != "I" and span(v)[1] < hi and span(v)[2] > lo) or (span(v)[0] == "I" and lo < span(v)[1] < hi)
-                     for v in h["variants"] for lo, hi in (don, acc_))
-            splice_cells["cells"] += 1; splice_cells["changed"] += ch
-P("\nnucleotide diversity (SNPs only; per site; sites with >= 2 haplotypes having a base; NG site counts on the reference codon)")
-P("set\tpi_syn\tpi_nonsyn\tpiN/piS\tpi_intron\tpi_UTR\tpi_flank\tsyn_sites\tnonsyn_sites\tintron_sites\tflank_sites")
-for sname, A in acc.items():
-    ps = A["syn_diff"] / A["syn_sites"]; pn = A["nonsyn_diff"] / A["nonsyn_sites"]
-    P(f"{sname}\t{ps:.5f}\t{pn:.5f}\t{pn / ps:.3f}\t{A['intron_diff'] / A['intron_sites']:.5f}\t{A['UTR_diff'] / A['UTR_sites']:.5f}\t{A['flank_diff'] / A['flank_sites']:.5f}\t{A['syn_sites']:.0f}\t{A['nonsyn_sites']:.0f}\t{A['intron_sites']:.0f}\t{A['flank_sites']:.0f}")
-P(f"start codon (reference ATG) changed, gene x haplotype cells (26 non-reference haplotypes): {start_cells['changed']}/{start_cells['cells']} = {start_cells['changed'] / max(1, start_cells['cells']):.4f}; "
-  f"23 non-reference full: {start_cells_full['changed']}/{start_cells_full['cells']} = {start_cells_full['changed'] / max(1, start_cells_full['cells']):.4f}; genes whose reference CDS does not start with ATG: {start_cells['genes_ref_not_ATG']}")
-P(f"intron x haplotype cells with GT or AG changed (canonical reference introns {splice_cells['introns']}, non-canonical skipped {splice_cells['introns_ref_noncanonical']}): {splice_cells['changed']}/{splice_cells['cells']} = {splice_cells['changed'] / max(1, splice_cells['cells']):.4f}")
+                cells["start"] += 1; cells["start_ch"] += ch
+        elif cpos: cells["ref_not_atg"] += 1
+        for s, e in ann["introns"]:
+            don, acc_ = ((s, s + 2), (e - 2, e)) if plus else ((e - 2, e), (s, s + 2))
+            dn = R[don[0] - R0:don[1] - R0]; ac = R[acc_[0] - R0:acc_[1] - R0]
+            if not plus: dn, ac = revcomp(dn), revcomp(ac)
+            if (dn, ac) != ("GT", "AG"): cells["intr_noncanon"] += 1; continue
+            cells["introns"] += 1
+            for n in names:
+                if n == REF: continue
+                h = d["haps"][n]
+                if not all(any(s2 <= lo - 1 and hi + 1 <= e2 for s2, e2 in h["intervals"]) for lo, hi in (don, acc_)): continue
+                ch = any((span(v)[0] != "I" and span(v)[1] < hi and span(v)[2] > lo) or (span(v)[0] == "I" and lo < span(v)[1] < hi)
+                         for v in h["variants"] for lo, hi in (don, acc_))
+                cells["spl"] += 1; cells["spl_ch"] += ch
+    P("set\tpi_syn\tpi_nonsyn\tpiN/piS\tpi_intron\tpi_UTR\tpi_flank\tsyn_sites\tnonsyn_sites")
+    for sname, A in acc.items():
+        ps = A["syn_diff"] / max(1e-9, A["syn_sites"]); pn = A["nonsyn_diff"] / max(1e-9, A["nonsyn_sites"])
+        P(f"{sname}\t{ps:.5f}\t{pn:.5f}\t{pn / ps if ps else float('nan'):.3f}\t{A['intron_diff'] / max(1, A['intron_sites']):.5f}\t{A['UTR_diff'] / max(1, A['UTR_sites']):.5f}\t{A['flank_diff'] / max(1, A['flank_sites']):.5f}\t{A['syn_sites']:.0f}\t{A['nonsyn_sites']:.0f}")
+    P(f"start codon changed: {cells['start_ch']}/{cells['start']} = {cells['start_ch'] / max(1, cells['start']):.4f} gene x haplotype cells (reference not ATG: {cells['ref_not_atg']} genes); "
+      f"GT/AG changed: {cells['spl_ch']}/{cells['spl']} = {cells['spl_ch'] / max(1, cells['spl']):.4f} intron x haplotype cells ({cells['introns']} canonical introns, {cells['intr_noncanon']} non-canonical skipped)")
+
+orf = {}; zea = {}
+if a.models:
+    f = open(a.models); h = f.readline().rstrip("\n").split("\t")
+    for l in f:
+        x = dict(zip(h, l.rstrip("\n").split("\t"))); orf[x["gene"]] = (x["clean"] == "1", x["orf_status"]); zea[x["gene"]] = x["zea_shared"]
+section_e(genes, "all pilot genes", full_table=True)
+if a.models:
+    cl = [g for g in genes if orf[g][0] and orf[g][1] == "complete"]; nc = [g for g in genes if not (orf[g][0] and orf[g][1] == "complete")]
+    section_e(cl, "clean models (clean CDS and orf_status complete)")
+    section_e([g for g in cl if zea[g] == "1"], "clean models, zea_shared 1")
+    section_e([g for g in cl if zea[g] == "0"], "clean models, zea_shared 0")
+    section_e(nc, "non-clean models (orf_status repaired; all 1,001 CDS pass the clean definition)")
 
 # ---------------------------------------------------------------- simple-repeat representations, pairwise route, all genes
 ev = mu = 0
