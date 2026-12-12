@@ -65,7 +65,7 @@ for ur in regs:
     for chrom, s, e, g, u in by_unit[u]:
         R0, R1 = int(s), int(e); U0 = units[u][0]; ctg = chrom if chrom in rf.idx else f"{REF}_{chrom}"
         R = rf.fetch(ctg, R0, R1)
-        out = dict(gene=g, chrom=chrom, R0=R0, R1=R1, ref=R, strand=GFF[g]["strand"], haps={})
+        out = dict(gene=g, chrom=chrom, R0=R0, R1=R1, ref=R, strand=GFF[g]["strand"] if g in GFF else ".", haps={})
         for n in names:
             c = cells.get((u, n), {}); st = c.get("status", "absent")
             status = "aligned" if st in ("aligned", "ref") else st
