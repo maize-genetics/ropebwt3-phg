@@ -11,6 +11,16 @@ def setUpModule():
     toylib.tier1()
 
 
+def diverged_block_check(T, run):
+    """The 300 bp at 70% identity in hA: no hA call inside, one unaligned stretch covering the block (shared with the mutation tests)."""
+    c = T["cases"]["diverged_block"]; k = c["custom"]
+    inside = [s for s in run.rows("diverged_block") if run.gt(s, "hA") == 1 and k["b0"] <= s.pos < k["b1"]]
+    iv = run.intervals[("diverged_block", "hA")]; hole = [(iv[i][1], iv[i + 1][0]) for i in range(len(iv) - 1)]
+    ok = not inside and len(hole) == 1 and k["b0"] - k["slack"] <= hole[0][0] <= k["b0"] + 20 and k["b1"] - 20 <= hole[0][1] <= k["b1"] + k["slack"]
+    return (f"0 hA calls in the block; one unaligned stretch covering it, at most {k['slack']} bp beyond each side",
+            f"{len(inside)} calls; unaligned {[(a - k['b0'], b - k['b1']) for a, b in hole]} (start - block start, end - block end)", ok)
+
+
 class Tier1(Base):
     @classmethod
     def setUpClass(cls):
@@ -81,13 +91,7 @@ class Tier1(Base):
 
     # ---- diverged sequence ----
     def test_diverged_block_unaligned_calls_outside_intact(self):
-        c = self.exact("diverged_block"); k = c["custom"]; r = self.run_
-        inside = [s for s in self.carried("diverged_block", "hA") if k["b0"] <= s.pos < k["b1"]]
-        iv = r.intervals[("diverged_block", "hA")]
-        hole = [(iv[i][1], iv[i + 1][0]) for i in range(len(iv) - 1)]
-        ok = not inside and len(hole) == 1 and k["b0"] - k["slack"] <= hole[0][0] <= k["b0"] + 20 and k["b1"] - 20 <= hole[0][1] <= k["b1"] + k["slack"]
-        self.check(f"0 hA calls in the block; one unaligned stretch covering it, at most {k['slack']} bp beyond each side",
-                   f"{len(inside)} calls; unaligned {[(a - k['b0'], b - k['b1']) for a, b in hole]} (start - block start, end - block end)", ok)
+        self.exact("diverged_block"); self.check(*diverged_block_check(self.T, self.run_))
 
     def test_diverged_block_div_rows_with_D(self):
         # documented (-D): one row per distinct non-reference sequence of the block cluster span. hA (diverged) is one
@@ -110,6 +114,17 @@ class Tier1(Base):
         ok = len(ins) == 1 and ins[0].length == k["u1"] - k["u0"] and k["u0"] - 1 <= ins[0].pos <= k["u1"] and len(snp) in (0, 3) and len(rows) == len(ins) + len(snp)
         self.check("hB: one <INS> of 1000 bp inside the unit, 0 or all 3 marker SNPs, region aligned end to end",
                    f"{[(s.pos - k['u0'], s.type, s.length) for s in rows]}", ok)
+
+    @known_issue("tandem duplicate of 4 kb whose copy in place carries the haplotype's own substitutions and whose second copy is nearer "
+                 "the reference at those places: lift k-mers that are unique in the carrier (in the second copy) anchor the region to the "
+                 "second copy; planted substitutions are missed and the second copy's differences are called")
+    def test_tandem_duplicate_copy_in_place_with_own_variants(self):
+        c = self.exact("tandem_duplicate_variants_in_place", rows=False); r = self.run_
+        got = self.carried("tandem_duplicate_variants_in_place", "hB"); exp = {(e["key"][0], e["key"][2]) for e in c["rows"]}
+        snp = {(s.pos, s.alt) for s in got if s.type == "SNP"}; other = [s for s in got if s.type != "SNP"]
+        ok = snp == exp and len(other) == 1 and other[0].type == "INS" and other[0].length == c["custom"]["u1"] - c["custom"]["u0"]
+        self.check(f"hB: the {len(exp)} planted substitutions and no other, one <INS> of 4000 bp",
+                   f"{len(exp & snp)} planted found, {len(snp - exp)} other substitutions, {[(s.type, s.length) for s in other]}", ok)
 
     def test_dispersed_duplicate_syntenic_copy_chosen(self): self.exact("dispersed_duplicate")
 

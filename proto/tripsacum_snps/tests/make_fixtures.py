@@ -183,6 +183,17 @@ def build(out):
     c["custom"] = dict(u0=u0, u1=u1, markers=[u0 + 200, u0 + 500, u0 + 800])
     c["intervals"] = {"hB": [[R0, R1]]}
 
+    # tandem duplicate of 4 kb whose copy in place carries the haplotype's own 32 substitutions (0.8%), while the second
+    # copy is an older one: reference sequence with 3% other substitutions, none within 60 bp of the haplotype's own
+    c, R0, R1 = fx.slot("tandem_duplicate_variants_in_place", 5000)
+    u0, u1 = R0 + 500, R0 + 4500; u = list(fx.r(u0, u1)); own = list(range(60, 4000, 125))
+    cand = [i for i in range(20, 3980) if all(abs(i - m) > 60 for m in own)]
+    for m in sorted(fx.rng.choice(cand, 120, replace=False).tolist()): u[m] = fx.other(u[m])
+    fx.edits["hB"]["chr1"].append((u1, 0, "".join(u)))
+    for m in own: row(c, fx.snp("hB", u0 + m), hB=1)
+    c["custom"] = dict(u0=u0, u1=u1)
+    c["intervals"] = {"hB": [[R0, R1]]}
+
     # dispersed duplicate: a marked copy of 1.2 kb of the region inserted 3 kb downstream in hB; the copy in place is
     # the syntenic one and equals the reference
     c, R0, R1 = fx.slot("dispersed_duplicate")

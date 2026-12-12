@@ -85,6 +85,9 @@ def build_panel(asm_tsv, out_dir, threads=None):
 def run_regsnp(d, prefix, extra=(), threads=None, bed="regions.bed", base=BASE_OPTS):
     """Run the caller on the panel in directory d; returns the output prefix (absolute)."""
     out = os.path.join(d, prefix)
+    if os.environ.get("REGSNP_RUNNER"):      # another caller: RUNNER DIR PREFIX THREADS BED [extra options]; must write PREFIX.* (see the top of this file)
+        sh([os.environ["REGSNP_RUNNER"], d, out, str(threads or THREADS), os.path.join(d, bed)] + list(extra), log=out + ".log")
+        return out
     cmd = [BIN, "regsnp", "-t", str(threads or THREADS)] + list(base) + list(extra) + [
         "-a", os.path.join(d, "assemblies.tsv"), "-L", os.path.join(d, "panel.lift"), "-l", os.path.join(d, "panel.len.txt"),
         "-b", os.path.join(d, bed), "-F", os.path.join(d, "fai"), "-o", out]
@@ -243,3 +246,17 @@ def tier1():
         ref = {k.split("_", 1)[1]: v for k, v in read_fasta(os.path.join(d, exp["ref"] + ".fa")).items()}
         return dict(dir=d, cases={c["name"]: c for c in exp["cases"]}, run=r, run_div=rd, ref=ref, haps=exp["haps"], refname=exp["ref"])
     return memo("tier1", make)
+
+
+def sim():
+    """Simulated panel (simulate_panel.py) + lift + the default run and the -D run, scored contexts (score.Ctx)."""
+    def make():
+        import time, simulate_panel, score
+        d = os.path.join(tmp_root(), "sim"); t = [time.time()]
+        simulate_panel.simulate(d); t.append(time.time())
+        build_panel(os.path.join(d, "assemblies.tsv"), d); t.append(time.time())
+        base = run_regsnp(d, "base"); div = run_regsnp(d, "div", extra=["-D"]); t.append(time.time())
+        S = score.SimData(d)
+        return dict(dir=d, sim=S, ctx=score.Ctx(S, Run(base)), ctx_div=score.Ctx(S, Run(div)), regions=read_bed(os.path.join(d, "regions.bed")),
+                    asm=read_assemblies(os.path.join(d, "assemblies.tsv")), seconds=dict(simulate=t[1] - t[0], panel=t[2] - t[1], caller=t[3] - t[2]))
+    return memo("sim", make)

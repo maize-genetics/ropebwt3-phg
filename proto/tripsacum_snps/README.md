@@ -192,3 +192,125 @@ merge.py, metrics.py, discordance.py, cds_indels.py and scorecard.py on that dir
 Species-specific names (reference, full assemblies, truth-set parents and gametes, one-haplotype-per-plant set, plant
 grouping) are in `common.py` (REF, T066, ONE_PER_PLANT), `discordance.py`, `metrics.py`, `cds_indels.py` and
 `biochecks.py`; change them for another panel. Every cut-off is a first choice listed in the scripts' headers.
+
+## Tests
+
+```bash
+./run_tests.sh --fast     # tiers 1 and 2, about 1 s
+./run_tests.sh --all      # adds tier 3 (simulated panel, mutation tests, private pilot hook), about 25 s on 8 threads
+./run_tests.sh --all -k tandem --tsv table.tsv -v      # a subset; the table as a file; one line per finished test
+```
+Prints one table (test, expected, measured, result) and exits non-zero when a test fails. Needs Python 3 with numpy
+and the built `ropebwt3-dev` (never rebuilt by the tests). Everything is built in a temporary directory (kept in
+`$REGSNP_TEST_TMP` when set); at most `$REGSNP_TEST_THREADS` threads (default 8). The test modules in `tests/` also run
+under `python3 -m unittest` and pytest. No real sequence is in the repository: fixtures and the simulated panel are
+random sequence from a fixed seed.
+
+**Toy panel** (`tests/build_toy_panel.sh ASSEMBLIES.tsv OUT_DIR`): `ropebwt3 build -d` on all FASTAs (reference first)
+-> `panel.fmd`; `ropebwt3 ssa -s8`; names and lengths in index order -> `panel.fmd.len.gz` and `panel.len.txt`;
+`ropebwt3 lift --ref-prefix=REF_ -k 50 -s 200` -> `panel.lift`. FASTA headers are `NAME_CONTIG`. A 5-haplotype, 250 kb
+panel takes 0.2 s, the 15-haplotype, 2.5 Mbp simulated panel 9 s.
+
+**Result words**: pass; FAIL; xfail = a known issue: the test is written from the documented behaviour, the code
+disagrees, the note under the table says how (it turns into XPASS, which is red, when the code starts to agree, so
+the mark gets removed); skip.
+
+### Tier 1: unit fixtures (`tests/make_fixtures.py`, `tests/test_tier1_units.py`)
+
+Reference + 4 haplotypes, one region of 2 to 5 kb per case, each in its own 12 kb slot. Expected rows come from the
+planted edit and the documented rules; the tests assert the exact rows of the joint table, the exact genotype codes
+and, where it matters, the exact aligned intervals.
+
+| test | what it guards |
+|---|---|
+| snp, two_adjacent_snps | a substitution is one row; a run of substitutions is split into single rows (association tests one site at a time) |
+| snp_next_to_indel | two alignments score the same; whichever is written, both carriers get the same two rows |
+| homopolymer_indel, dinucleotide_indel | slippage alleles: carriers that differ by a nearby substitution share one left-aligned row; -1, +1 and +2 units are separate rows; another insertion at the site is coded 2 |
+| indel_and_snp_in_tract | haplotype-aware left alignment: a substitution inside the tract does not split the deletion into two representations |
+| insertion_at_region_start, deletion_across_region_end | a call that needs a base outside the region is dropped and its span leaves the aligned intervals (-1 for that haplotype, never a half-written event, never 0) |
+| large_events | 50 bp is the boundary of symbolic `<INS>` / `<DEL>` with length |
+| mid_size_indels (xfail) | indels of 16 to 49 bp are documented as spelled-out del / ins rows |
+| same_insertion_5pct / 30pct | one transposon insertion with slightly different length in two assemblies is one row; clearly different lengths are two rows, the other carrier coded 2 |
+| diverged_block (+ `-D`) | 300 bp at 70% identity is not forced into substitution calls: unaligned (-1), calls outside intact; with `-D` typed as `<DIV>` alleles |
+| absent_copy, copy_on_other_contig | a haplotype without the region (or with it on another contig) is missing (-1), not reference |
+| tandem_duplicate, dispersed_duplicate | the copy in place is aligned, the extra copy is an `<INS>` (or ignored when elsewhere) |
+| tandem_duplicate_copy_in_place_with_own_variants (xfail) | the same when the copy in place carries the haplotype's own variants and the second copy is older |
+| n_bases, n_run_20 (xfail) | N in an assembly is missing data at the N positions only |
+| identical | no rows where nothing differs |
+
+### Tier 2: invariants, zero tolerance (`tests/invariants.py`, `tests/test_tier2_invariants.py`)
+
+`python3 tests/invariants.py --prefix PREFIX --assemblies ASSEMBLIES.tsv --regions REGIONS.bed [--fai-dir DIR]` checks any
+run: genotype codes in {-1, 0, 1, 2} and count columns equal to the matrix; reference column 0, no reference calls,
+reference aligned end to end; rows of a region contiguous, sorted, no duplicate key except `<INS>` rows of different
+length and `<DIV>` rows; **rebuild**: reference + the calls inside every aligned interval spell a sequence found, in
+order, in the haplotype window of that cell; **repeats**: in every simple repeat +- 5 bp, haplotypes aligned over the
+window that spell the same sequence carry the same calls; **joint**: the joint table equals the one rebuilt from the
+per-haplotype calls and intervals (`tests/joint.py`). The test module runs them on the tier 1 runs (with and without
+`-D`) and on the simulated panel, and adds: a copy of the reference under another name gives 0 calls and all 0;
+two runs and 1 against 8 threads give byte-identical sites, matrix, calls and intervals; 40 haplotypes (xfail).
+
+### Tier 3a: simulated panel with planted biology (`tests/simulate_panel.py`, `tests/score.py`, `tests/test_tier3_sim.py`)
+
+`python3 tests/simulate_panel.py OUT_DIR [--seed N]` (1 s, numpy only) writes a 2.5 Mbp random genome in 3 contigs with
+160 gene models (valid ORFs, GT..AG introns, UTRs, both strands), 8 haplotypes on a coalescent tree (the reference is
+the root; events sit on branches, so clades share them), two plants (P1 = leaves P1a, P1b; P2 = P2a, P2b) with 3
+gametes each (1 to 2 crossovers per contig), FASTAs, `genes.gff`, `methylation.tsv`, `labels.tsv`, `crossovers.tsv`,
+`truth_events.tsv` / `truth.tsv` (per haplotype, reference coordinates, the caller's documented representation) and
+`expected.json` (parameters and what they predict). Planted, every value a first choice (`PARAM` in the script):
+substitution diversity 0.8% between two haplotypes, all three changes equally likely; C>T at methylated CpG 8 x
+(methylated share 0.3 in gene bodies, 0.6 in region flanks, 0.7 elsewhere); slippage in every isolated homopolymer
+(>= 5) and di / tri repeat (>= 4 units) at rate 0.006 x (units / minimum)^2.5 per unit time, 85% one-unit changes;
+non-repeat indels of 1 to 12 bp at 1/6 of the substitution rate, and 160 of 20 to 45 bp; 70 transposon insertions
+of 6 families (120 bp to 9.5 kb, terminal inverted repeats or LTRs, target site duplication 3 to 9 bp; 60 older copies
+sit in the reference), 30 large deletions (50 bp to 2 kb), 40 diverged blocks (100 to 2,000 bp at 15 to 30%), 4
+tandem gene duplications (gene +- 1.5 kb, copy 3% diverged), one 40 kb segment missing in one haplotype, 400 bp
+replaced by 1,000 N in another; in CDS, nonsynonymous changes kept 25%, stop gains 2%, frameshifts 50% on leaf
+branches and 5% on internal ones; start, stop and splice sites never hit. Events do not overlap, and carriers of a
+tandem duplicate keep the reference sequence in the copy in place (so the truth has one representation; the tier 1
+xfail covers the case this leaves out).
+
+`python3 tests/score.py SIM_DIR PREFIX` scores a run. Against the truth (planted value 1.0 or 0 unless stated; the
+threshold is the tolerance): substitutions found >= 0.995 and false <= 0.01 per kb; indels found >= 0.98 (non-repeat)
+and >= 0.95 per repeat class (mono, di, tri), false <= 0.01 per kb; 20 to 45 bp indels (xfail); transposon insertions
+(position exact, length within 5%) and large deletions >= 0.95, false <= 0.002 per kb; genotypes at planted sites
+>= 0.999; aligned share >= 0.97; regions inside the missing segment all -1 with no interval; N gap not aligned, rest
+of the region aligned; diverged blocks (>= 20%, >= 300 bp) unaligned in carriers and aligned in the others, `<DIV>`
+rows with `-D`; tandem-duplicated genes without false calls. From the caller's output alone (reference, GFF,
+methylation table and gamete labels are the only other inputs; the truth is used only to print the planted value):
+
+| test | biology | planted value, tolerance |
+|---|---|---|
+| bio_tsd_at_breakpoints | a transposon insertion repeats its target site; a breakpoint off by a few bp loses it | TSD >= 3 bp at >= 0.9 of large insertions; <= 0.1 at breakpoints moved 3, 7, 11 bp (chance 0.016) |
+| bio_cpg_methylated_ct | deamination: C>T at methylated CpG | share ratio (1 - e^(-8k)) / (1 - e^(-k)) = 7.8, k = mu/3 x tree length; +- 25% |
+| bio_pin_pis | purifying selection on proteins; needs the right frame | piN/piS 0.25 +- 0.08, and piN below intron diversity |
+| bio_inframe_shared_vs_private | frameshifts are removed with time: indels shared by >= 2 unrelated haplotypes are mostly in frame | shared - private > 0.2; each within 0.15 of the truth table (about 0.8 and 0.3) |
+| bio_slippage_rises_with_tract_length, bio_slippage_one_unit | replication slippage | variable share rises over length bins in mono, di, tri (longest >= 1.5 x shortest); one-unit rows >= 0.75 |
+| bio_sisters_two_of_three | three gametes of a plant hold two copies | two identical in >= 0.95 of regions (crossovers inside a region are the rest) |
+| bio_gamete_vs_parent_copy | a gamete is a mosaic of its parent's copies | <= 0.05 differing rows per kb, 0 in >= 0.95 of regions |
+
+### Tier 3b: mutation tests (`tests/mutate.py`, `tests/test_tier3_mutations.py`)
+
+Each damages one thing and asserts which tests turn red and which stay green: (i) `regsnp -i 0` (the existing option
+that switches the diverged-block mask off) -> truth_diverged_blocks_unaligned and the tier 1 diverged_block check;
+(ii) `<INS>` / `<DEL>` breakpoints moved 3 bp -> large insertions, large deletions, TSD share, rebuild; (iii) repeat
+indels written at the right end of the tract in every second haplotype -> indel sensitivity in mono, di, tri, the
+repeats invariant, gamete against parent copy (rebuild stays green: the sequence is still spelled); (iv) CDS moved
+1 bp -> piN/piS.
+
+### Tier 3c: private pilot hook (`tests/test_tier3_private.py`)
+
+`REGSNP_PRIVATE_PILOT=DIR ./run_tests.sh --all` runs `run_all.sh` on the inputs listed in `DIR/pilot.conf` (KEY=VALUE:
+ASSEMBLIES, LIFT, LENS, REGIONS, GFF, FAI_DIR; optional SHARING, EXTRA, THREADS, LABEL, OUT_DIR) and compares the
+scorecard row with `DIR/bands.tsv` (column, item, low, high). Skipped when the variable is not set. Inputs, bands and
+outputs of a private data set stay outside the repository.
+
+### Another caller through the suite
+
+Anything that writes, for one prefix, `sites.tsv`, `geno.npy` (int8 rows x haplotypes), `geno.names`, `intervals.tsv`
+and `calls.tsv` in the format at the top of `tests/toylib.py` (the format of "Outputs" above; `cells.tsv` is optional
+and only narrows where the rebuild check looks) can be scored: `tests/invariants.py` on any run; `tests/score.py` on
+a run over `simulate_panel.py`'s `assemblies.tsv` + `regions.bed`. To run the whole suite, set `REGSNP_RUNNER` to an
+executable called as `RUNNER DIR PREFIX THREADS BED [options]` that reads `DIR/assemblies.tsv` (and `DIR/panel.lift`,
+`DIR/panel.len.txt`, `DIR/fai` if it wants them) and writes `PREFIX.*`; the options are the ones the tests add
+(`-D`, `-i 0`), which another caller may ignore (those tests then fail and say so).
