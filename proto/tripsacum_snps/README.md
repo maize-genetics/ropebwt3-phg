@@ -128,3 +128,18 @@ regsnp cut-offs added: lift anchors dropped when their reference position recurs
 when a side has no 3-anchor run (-X); diverged-block mask: 100-bp windows < 85% identity (>= 50 counted columns, large
 events excluded) and between-anchor gaps < 80% identity (>= 20 columns) are not aligned; calls touching masked/N positions
 or straddling a region end are dropped with their original and left-shifted span.
+
+### Round 6: regsnp speed (same calls)
+
+```bash
+# all functional genes to sites + matrix in one command (timed path); per-haplotype outputs dropped with -N
+./ropebwt3-dev regsnp -t 16 -X 200000 -p -K -R -Q -M -J -N -a $IMP/snp27v2/assemblies_fasta.tsv -L $PAN/panel.k50_s200.lift \
+    -l $PAN/panel.len.txt -b $O/genes_all/units.bed -F $O/fai -o OUT      # OUT.sites.tsv, OUT.geno.npy (int8 rows x 27), OUT.geno.names
+python3 rebuild.py --in PICKLE_DIR --regions units.bed                     # rebuild check on unit-level pickles (c2pickle.py without --gene-bed)
+```
+-p locate all cells, then read each assembly in file order (reference in memory); -K skip ksw2 for byte-identical N-free
+segments; -Q emit equal-length segments with <= 3 substitutions, none within 10 bp, directly (first choice, uncalibrated;
+verified identical to ksw2 on 297,887 pilot segments with -Y); -R reuse the alignment of a haplotype whose sequence,
+reference span and fixed points equal an earlier one in the region; -M per-region memo of between-anchor gap alignments
+(gaps with lr + la >= 200). -J joint table with merge.py's rules (regions = merged units, no gene annotation). -B (narrow
+first band) and -W (shorter sequence as ksw2 target) are kept as options but change calls; off.
