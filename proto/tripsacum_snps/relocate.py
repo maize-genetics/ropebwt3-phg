@@ -19,6 +19,7 @@ ap = argparse.ArgumentParser()
 for x in ("hits", "gene-list", "genomes", "cells", "genes", "out"): ap.add_argument("--" + x, required=True)
 ap.add_argument("--near", type=float, default=0.90); ap.add_argument("--k", type=int, default=31)
 ap.add_argument("--max-occ", type=int, default=200); ap.add_argument("--max-steps", type=int, default=5)
+ap.add_argument("--clusters-out", default="", help="write every cluster with coverage >= 0.05 (gene, assembly, contig, start, end, coverage)")
 a = ap.parse_args(); K = a.k
 gids = [l.split("\t")[0] for l in open(a.genomes) if l.strip()]; nH = len(gids)
 glist = {}
@@ -63,6 +64,9 @@ def finish(gi, rec, out, stats):
             cv = bytearray(ln)
             for p, o, _ in hits[k0:k1]: cv[o:o + K] = b"\x01" * len(cv[o:o + K])
             clusters.append((sum(cv), hits[k0][2], hits[k0][0], hits[k1 - 1][0] + K)); k0 = k1
+        if CL is not None:
+            for c in clusters:
+                if ninf and c[0] / ninf >= 0.05: CL.write(f"{g}\t{gids[h]}\t{c[1]}\t{c[2]}\t{c[3]}\t{c[0] / ninf:.4f}\n")
         old = None
         for c in clusters:
             if old is None or c[0] > old[0]: old = c
@@ -85,6 +89,8 @@ def finish(gi, rec, out, stats):
         out.write("\t".join(y) + "\n")
 
 stats = collections.Counter(); out = open(a.out, "w"); out.write(header)
+CL = open(a.clusters_out, "w") if a.clusters_out else None
+if CL: CL.write("gene\tassembly\tcontig\tstart\tend\tcoverage\n")
 for fn in sorted(glob.glob(a.hits)):
     cur = None; rec = None
     for l in gzip.open(fn, "rt"):
@@ -101,6 +107,7 @@ for fn in sorted(glob.glob(a.hits)):
             if ch == chrom: rec["inp"][gids.index(gname)].append((int(p), o, c))
     if cur is not None: finish(cur, rec, out, stats)
 out.close()
+if CL: CL.close()
 ch = stats.pop("changed_list", [])
 print(dict(stats))
 for c in ch[:40]: print("  changed", c)

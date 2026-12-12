@@ -335,3 +335,44 @@ def model_check(cds):
     atg = cds[:3] == "ATG"; stop = m3 and len(pr) > 0 and pr[-1] == "*"; internal = pr[:-1].count("*") if stop else pr.count("*")
     return dict(len=len(cds), mult3=m3, atg=atg, stop_end=stop, internal_stops=internal,
                 clean=m3 and atg and stop and internal == 0, first=cds[:3], last=cds[-3:], protein=pr)
+
+
+class Lift:
+    """Panel lift (ropebwt3 lift): per carrier sequence, points (carrier forward start, reference forward start)."""
+    def __init__(self, fn, lens):
+        import numpy as np
+        hdr = open(fn, "rb").read(21); assert hdr[:5] == b"LIFT\x01"
+        self.n_seq, self.n_pt = np.frombuffer(hdr[5:21], np.int64)
+        self.off = np.fromfile(fn, np.int64, count=self.n_seq + 1, offset=21)
+        dt = np.dtype([("cpos", "<i8"), ("rpos", "<i8"), ("csid", "<i4"), ("rsid", "<i4")])
+        self.pt = np.memmap(fn, dt, "r", offset=21 + 8 * (self.n_seq + 1), shape=(self.n_pt,))
+        self.names = [l.split("\t")[0] for l in open(lens)]; self.sidx = {n: i for i, n in enumerate(self.names)}
+
+    def points(self, hap, chrom, r0, r1):
+        """Points of contig HAP_chrom mapping to reference chrom in [r0, r1), sorted by reference position."""
+        import numpy as np
+        cs = self.sidx.get(f"{hap}_{chrom}")
+        if cs is None: return np.zeros(0, np.int64), np.zeros(0, np.int64)
+        s = np.asarray(self.pt[self.off[cs]:self.off[cs + 1]]); rs = self.sidx[f"{REF}_{chrom}"]
+        s = s[(s["rsid"] == rs) & (s["rpos"] >= r0) & (s["rpos"] < r1)]; o = np.argsort(s["rpos"], kind="stable")
+        return s["rpos"][o], s["cpos"][o]
+
+
+def lift_chain(r, c):
+    """Collinear chain of lift points (as liftlocate.py): returns (orientation, indices)."""
+    import numpy as np
+    best = None
+    for o in (1, -1):
+        cc = o * c; n = len(r); f = [1.0] * n; p = [-1] * n
+        for i in range(n):
+            for j in range(max(0, i - 50), i):
+                dr = r[i] - r[j]; dc = cc[i] - cc[j]
+                if dr <= 0 or dc <= 0 or dc > 3 * dr + 30000: continue
+                s = f[j] + 1 - min(1.0, abs(dc - dr) / 20000)
+                if s > f[i]: f[i] = s; p[i] = j
+        if n == 0: continue
+        i = int(np.argmax(f)); idx = []
+        while i >= 0: idx.append(i); i = p[i]
+        idx = idx[::-1]
+        if best is None or len(idx) > len(best[1]): best = (o, idx)
+    return best

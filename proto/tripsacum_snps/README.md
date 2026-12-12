@@ -89,3 +89,27 @@ nearest to the midpoint of the neighbouring genes' copies (up to 5 genes each si
 Synteny: lift anchors in 50 kb reference flanks, nearest 3 per side, on the copy's side (1 kb + cluster excess
 overlap) within 2 d + 20 kb, >= 2 per side or >= 3 total with >= 1 per side; reference passes if its copy overlaps
 its gene +/- 20 kb. Discordance: clustered gene = >= 5 calls and > 1 per kb; homopolymer run >= 5.
+
+### Round 3: lift-guided locating, diagnostics, failure gallery
+
+```bash
+python3 $P/relocate.py ... --clusters-out $O/relocate/clusters.tsv          # every k-mer cluster (coverage >= 0.05)
+python3 $P/liftlocate.py --lift $PAN/panel.k50_s200.lift --lens $PAN/panel.len.txt --clusters $O/relocate/clusters.tsv \
+    --fallback $O/relocate/cells_syn_reloc098.tsv --cells $IMP/pangenome_rb/rb_presence_cells.tsv --genes $O/pilot_genes.tsv \
+    --gff $GFF --out $O/relocate/cells_lift.tsv                               # modes in cells_lift.tsv.modes.tsv
+# align_call.py --cells $O/relocate/cells_lift.tsv --out $O/pilot_lift; merge.py; metrics.py --models; discordance.py
+python3 $P/cds_indels.py --in $O/pilot_lift --models $O/pilot_lift/gene_models.tsv --gff $GFF \
+    --assemblies $IMP/snp27v2/assemblies_fasta.tsv --out-tsv $O/pilot_lift/cds_indels.tsv
+python3 $P/clustered.py --in $O/pilot_lift --genes $O/pilot_genes.tsv --gff $GFF --clusters $O/relocate/clusters.tsv \
+    --cells $O/relocate/cells_lift.tsv --assemblies $IMP/snp27v2/assemblies_fasta.tsv --fai-dir $O/fai --out-dir $O/pilot_lift/clustered --cap 70
+python3 $P/synfail.py --synteny $O/relocate/cells_syn_reloc098.tsv.synteny.tsv --lift $PAN/panel.k50_s200.lift --lens $PAN/panel.len.txt \
+    --clusters $O/relocate/clusters.tsv --modes $O/relocate/cells_lift.tsv.modes.tsv --gff $GFF \
+    --assemblies $IMP/snp27v2/assemblies_fasta.tsv --fai-dir $O/fai --runs $O/pilot_syn $O/pilot_lift --out $O/pilot_lift/synfail.tsv
+python3 $P/failures.py --proto $O --gff $GFF --lift $PAN/panel.k50_s200.lift --lens $PAN/panel.len.txt --out $O/failures
+```
+Lift-guided cut-offs: flank 50 kb; chain look-back 50, step d(o*c) <= 3 dr + 30 kb, penalty min(1, |dc - dr| / 20 kb);
+run >= 3 chain anchors each side; cluster inside the interval +/- 1 kb; interval used as window when <= 3 x region + 20 kb.
+Clustered-gene classes: switch <= max(1, 10%) informative positions off with >= 2 each side; low complexity >= 80% of
+calls in 300 bp with >= 25% simple repeat or dinucleotide entropy < 3 bits; alternative clusters coverage >= 0.3 (3 per
+haplotype), match < 5 calls or <= 1/kb. CDS indels: compensating partner within 30 bp in the same CDS segment; segment
+end within 6 bp; plants as in cds_indels.py.
