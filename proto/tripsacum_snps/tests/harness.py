@@ -11,7 +11,7 @@ import argparse, functools, os, sys, time, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 FAST = ["test_tier1_units", "test_tier2_invariants"]
-SLOW = ["test_tier3_sim", "test_tier3_mutations", "test_tier3_private"]
+SLOW = ["test_tier3_sim", "test_tier3_contig", "test_tier3_mutations", "test_tier3_private"]
 
 
 class Base(unittest.TestCase):

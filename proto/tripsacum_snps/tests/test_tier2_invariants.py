@@ -70,8 +70,6 @@ class SelfAndDeterminism(Base):
                 if not filecmp.cmp(a + s, p + s, shallow=False)]
         self.check("sites, matrix, calls, intervals byte-identical: 8 threads twice, 1 thread", "identical" if not diff else f"differ: {diff}", not diff)
 
-    @known_issue("regsnp -J keeps the carriers of a row in a 32-bit mask (rs_joint, `1u << h`): from the 33rd haplotype on, "
-                 "carriers are written to the wrong columns of the matrix; per-haplotype calls are right. The 27-haplotype panel is not affected")
     def test_more_than_32_haplotypes(self):
         """40 haplotypes, each with its own SNP: every row has exactly its one carrier."""
         T = self.T; d = os.path.join(toylib.tmp_root(), "hap40"); os.makedirs(d, exist_ok=True)

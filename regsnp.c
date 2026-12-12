@@ -699,14 +699,17 @@ static void rs_hap(rs_ctx_t *c, int ri, int h, int tid, rs_cache_t *cache, rs_re
 			pe = (int64_t*)calloc(LR + 1, 8); pd = (int64_t*)calloc(LR + 1, 8);
 			for (x = 0; x < LR; ++x) pe[x + 1] = pe[x] + eq[x], pd[x + 1] = pd[x] + den[x];
 			if (c->mask_mode == 2) { // -y 2: events per aligned column; an event = a mismatch or one gap opening (any length)
-				int32_t *al = (int32_t*)calloc(LR + 1, 4), *evn = (int32_t*)calloc(LR + 1, 4); int64_t *pa = (int64_t*)calloc(LR + 1, 8), *pv = (int64_t*)calloc(LR + 1, 8), r2 = 0;
-				for (k = 0; k < ops.n; ++k) {
+				int32_t *al = (int32_t*)calloc(LR + 1, 4), *evn = (int32_t*)calloc(LR + 1, 4); int64_t *pa = (int64_t*)calloc(LR + 1, 8), *pv = (int64_t*)calloc(LR + 1, 8), r2 = 0, q2 = 0;
+				for (k = 0; k < ops.n; ++k) { // N in the reference or the haplotype: neither an aligned column nor an event
 					char op = ops.a[k].op; int64_t len = ops.a[k].len;
-					if (op == '=') { for (x = 0; x < len; ++x) al[r2 + x] = 1; r2 += len; }
-					else if (op == 'X') { for (x = 0; x < len; ++x) al[r2 + x] = 1, evn[r2 + x] = 1; r2 += len; }
+					if (op == '=' || op == 'X') {
+						for (x = 0; x < len; ++x) { if (R[r2 + x] == 'N' || H[q2 + x] == 'N') continue; al[r2 + x] = 1; if (op == 'X') evn[r2 + x] = 1; }
+						r2 += len, q2 += len;
+					}
 					else if (op == 'D') { evn[r2] += 1; r2 += len; }
 					else if (op == 'U') r2 += len;
-					else if (op == 'I') evn[r2 > 0? r2 - 1 : 0] += 1;
+					else if (op == 'I') { if (!memchr(H + q2, 'N', len)) evn[r2 > 0? r2 - 1 : 0] += 1; q2 += len; }
+					else if (op == 'V') q2 += len;
 				}
 				for (x = 0; x < LR; ++x) pa[x + 1] = pa[x] + al[x], pv[x + 1] = pv[x] + evn[x];
 				for (x = 0; x + 100 <= LR; ++x) {
@@ -953,10 +956,10 @@ static int64_t rs_joint(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, 
 	{
 		// per haplotype: its calls sorted by need start, with prefix max of need end (overlap search)
 		rs_jc_t ***byh = (rs_jc_t***)calloc(c->n_hap, sizeof(rs_jc_t**)); int64_t *nh = (int64_t*)calloc(c->n_hap, 8), **pmax = (int64_t**)calloc(c->n_hap, sizeof(int64_t*));
-		uint32_t *car = (uint32_t*)calloc(na, 4); int64_t *first = (int64_t*)malloc(na * 8);
+		int W = (c->n_hap + 63) / 64; uint64_t *car = (uint64_t*)calloc((size_t)na * W, 8); int64_t *first = (int64_t*)malloc(na * 8);  // carrier bit sets, any number of haplotypes
 		for (i = 0; i < n; ++i) nh[a[i].h]++;
 		for (h = 0; h < c->n_hap; ++h) byh[h] = (rs_jc_t**)malloc((nh[h] + 1) * sizeof(rs_jc_t*)), pmax[h] = (int64_t*)malloc((nh[h] + 1) * 8), nh[h] = 0;
-		for (i = 0; i < n; ++i) byh[a[i].h][nh[a[i].h]++] = &a[i], car[a[i].aid] |= 1u << a[i].h;
+		for (i = 0; i < n; ++i) byh[a[i].h][nh[a[i].h]++] = &a[i], car[(size_t)a[i].aid * W + a[i].h / 64] |= 1ULL << (a[i].h % 64);
 		for (h = 0; h < c->n_hap; ++h) {
 			qsort(byh[h], nh[h], sizeof(rs_jc_t*), rs_cmp_ns);
 			for (k = 0; k < nh[h]; ++k) pmax[h][k] = k? (pmax[h][k - 1] > byh[h][k]->ne? pmax[h][k - 1] : byh[h][k]->ne) : byh[h][k]->ne;
@@ -965,13 +968,13 @@ static int64_t rs_joint(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, 
 		for (i = 0; i < n; ++i) if (first[a[i].aid] < 0) first[a[i].aid] = i;
 		for (k = 0; k < na; ++k) {
 			const rs_jc_t *x = &a[first[k]];
-			int64_t ns = x->ns, ne = x->ne, nalt = 0, nref = 0, nmis = 0, noth = 0, lens[64], nl = 0;
-			char hs[64][16]; int nhs = 0;
+			int64_t ns = x->ns, ne = x->ne, nalt = 0, nref = 0, nmis = 0, noth = 0, nl = 0, *lens = (int64_t*)malloc((c->n_hap + 1) * 8);
+			char (*hs)[16] = (char(*)[16])malloc((c->n_hap + 1) * 16); int nhs = 0;
 			for (h = 0; h < c->n_hap; ++h) {
 				int8_t gt; int u, inside = 0;
 				for (u = 0; u < res[h].niv; ++u) if (res[h].iv[u][0] <= ns && ne <= res[h].iv[u][1]) { inside = 1; break; }
 				if (!inside) gt = -1;
-				else if (car[k] >> h & 1) gt = 1;
+				else if (car[(size_t)k * W + h / 64] >> (h % 64) & 1) gt = 1;
 				else {
 					int64_t lo = 0, hi = nh[h], q; int oth = 0;
 					while (lo < hi) { int64_t md = (lo + hi) / 2; if (byh[h][md]->ns < ne) lo = md + 1; else hi = md; }  // calls with need start < ne
@@ -985,10 +988,10 @@ static int64_t rs_joint(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, 
 			if (x->type == 'I') { // median carrier length, distinct hashes
 				for (i = first[k]; i < n && a[i].aid == k; ++i) {
 					int z, dup = 0; char hb[16];
-					if (nl < 64) lens[nl++] = a[i].len;
+					if (nl < c->n_hap) lens[nl++] = a[i].len;
 					snprintf(hb, sizeof(hb), "%012llx", (unsigned long long)a[i].hash);
 					for (z = 0; z < nhs; ++z) if (strcmp(hs[z], hb) == 0) dup = 1;
-					if (!dup && nhs < 64) strcpy(hs[nhs++], hb);
+					if (!dup && nhs < c->n_hap) strcpy(hs[nhs++], hb);
 				}
 				qsort(lens, nl, 8, rs_cmp_i64);
 			}
@@ -1001,6 +1004,7 @@ static int64_t rs_joint(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, 
 				}
 				rs_printf(ss, "\t%s\t%ld\t%ld\t%ld\t%ld\n", g->name, (long)nalt, (long)nref, (long)nmis, (long)noth);
 			}
+			free(lens); free(hs);
 		}
 		for (h = 0; h < c->n_hap; ++h) free(byh[h]), free(pmax[h]);
 		free(byh); free(nh); free(pmax); free(car); free(first);
@@ -1053,8 +1057,9 @@ static int rs_edit_le(const char *a, int64_t la, const char *b, int64_t lb, int6
 }
 static int64_t rs_div_one(const rs_ctx_t *c, int ri, rs_res_t *res, int64_t s0, int64_t e0, rs_str_t *ss, rs_str_t *sd, int8_t **G_, int64_t nrow)
 {
-	const rs_reg_t *g = &c->reg[ri]; int64_t i, j; int h, na = 0, code[64], ac[64], grp[64], ng = 0, gid[64], rep[64];
-	char *aseq[64]; int64_t alen[64]; const char *ref = 0; int8_t *G = *G_;
+	const rs_reg_t *g = &c->reg[ri]; int64_t i, j; int h, na = 0, ng = 0, NH = c->n_hap + 1;
+	int *code = (int*)malloc(NH * sizeof(int)), *ac = (int*)malloc(NH * sizeof(int)), *grp = (int*)malloc(NH * sizeof(int)), *gid = (int*)malloc(NH * sizeof(int)), *rep = (int*)malloc(NH * sizeof(int));
+	char **aseq = (char**)malloc(NH * sizeof(char*)); int64_t *alen = (int64_t*)malloc(NH * 8); const char *ref = 0; int8_t *G = *G_;
 	for (h = 0; h < c->n_hap; ++h) { // allele per haplotype: -1 edges not aligned, 0 reference, >= 1 allele index + 1
 		const rs_res_t *r = &res[h]; int64_t qa, qb, L; const char *hs;
 		code[h] = -1;
@@ -1066,8 +1071,8 @@ static int64_t rs_div_one(const rs_ctx_t *c, int ri, rs_res_t *res, int64_t s0, 
 		hs = r->H + qa + 1; L = qb - qa - 1;
 		if (L == e0 - s0 && memcmp(hs, r->R + (s0 - r->rL), L) == 0) { code[h] = 0; continue; }
 		for (i = 0; i < na; ++i) if (alen[i] == L && memcmp(aseq[i], hs, L) == 0) break;
-		if (i == na && na < 64) aseq[na] = (char*)hs, alen[na] = L, ac[na] = 0, ++na;
-		if (i < 64) code[h] = (int)i + 1, ac[i]++;
+		if (i == na) aseq[na] = (char*)hs, alen[na] = L, ac[na] = 0, ++na;
+		code[h] = (int)i + 1, ac[i]++;
 	}
 	// groups: single linkage at edit distance <= max(2, frac x longer length) (-E); off: one group per sequence
 	for (i = 0; i < na; ++i) grp[i] = (int)i;
@@ -1095,6 +1100,7 @@ static int64_t rs_div_one(const rs_ctx_t *c, int ri, rs_res_t *res, int64_t s0, 
 		++nrow;
 	}
 	*G_ = G;
+	free(code); free(ac); free(grp); free(gid); free(rep); free(aseq); free(alen);
 	return nrow;
 }
 static int64_t rs_div(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, rs_str_t *sd, int8_t **G_, int64_t nrow0)
@@ -1288,7 +1294,7 @@ int main_regsnp(int argc, char *argv[])
 	const char *asm_tsv = 0, *lift_fn = 0, *lens_fn = 0, *bed_fn = 0, *prefix = "regsnp", *fai_dir = 0, *only = 0;
 	rs_ctx_t c; rb3_lift_t *lf; rs_load_t L; double T0, Tload, Trun; char line[8192];
 	FILE *fp;
-	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80, c.mask_mode = 1, c.mask_rate = 0.15, c.mask_gap_rate = 0.20;
+	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80, c.mask_mode = 2, c.mask_rate = 0.10, c.mask_gap_rate = 0.20;
 	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MWfDE:Z:G:y:T:", 0)) >= 0) {
 		if (ch == 'a') asm_tsv = o.arg; else if (ch == 'L') lift_fn = o.arg; else if (ch == 'l') lens_fn = o.arg;
 		else if (ch == 'b') bed_fn = o.arg; else if (ch == 'o') prefix = o.arg; else if (ch == 't') n_threads = atoi(o.arg);
@@ -1308,15 +1314,15 @@ int main_regsnp(int argc, char *argv[])
 		fprintf(stderr, "  -m INT   longest haplotype interval [1000000]\n");
 		fprintf(stderr, "  -U       keep lift anchors that are not unique in the carrier (default: drop them)\n");
 		fprintf(stderr, "  -S INT   also accept >= INT chain anchors on one side with >= 1 on the other [0 = off]\n");
-		fprintf(stderr, "  -i FLOAT diverged-block mask: 100-bp windows below this identity are not aligned [0.85; 0 = off]\n");
-		fprintf(stderr, "  -g FLOAT ... and between-anchor gaps below this identity [0.80]\n");
+		fprintf(stderr, "  -i FLOAT diverged-block mask (-y 1): 100-bp windows below this identity are not aligned [0.85]; 0 switches the mask off in both rules\n");
+		fprintf(stderr, "  -g FLOAT (-y 1) ... and between-anchor gaps below this identity [0.80]\n");
 		fprintf(stderr, "  -p       locate all, then read each assembly in file order (and the reference into memory) before aligning\n");
 		fprintf(stderr, "  -K       skip ksw2 for byte-identical segments   -Q emit equal-length segments with <= 3 isolated substitutions directly\n");
 		fprintf(stderr, "  -Y       verify -Q against ksw2 (ksw2 result used; PREFIX.snp_verify.tsv)   -R reuse alignments of identical haplotypes in a region\n");
 		fprintf(stderr, "  -J       write the joint table PREFIX.sites.tsv and PREFIX.geno.npy (int8 rows x haplotypes)   -N no per-haplotype outputs\n");
 		fprintf(stderr, "  -E FLOAT with -D: group <DIV> alleles by single linkage at edit distance <= max(2, FLOAT x length) [0 = off]\n");
-		fprintf(stderr, "  -y INT   diverged-block mask rule: 1 identity of all columns (indel bases counted) [1]; 2 events per aligned column,\n           an event = a mismatch or one gap opening of any length\n");
-		fprintf(stderr, "  -T FLOAT with -y 2: mask 100-bp windows with >= FLOAT events per aligned column [0.15]; between-anchor gaps at >= 0.20\n");
+		fprintf(stderr, "  -y INT   diverged-block mask rule: 1 identity of all columns (indel bases counted; until v2); 2 events per aligned column [2],\n           an event = a mismatch or one gap opening of any length\n");
+		fprintf(stderr, "  -T FLOAT with -y 2: mask 100-bp windows with >= FLOAT events per aligned column [0.10]; between-anchor gaps at >= 0.20\n");
 		fprintf(stderr, "  -G INT   levels of unique 21-mer seeding inside gaps too big for one alignment [1]\n");
 		fprintf(stderr, "  -Z INT   with -D: cut block clusters at runs of >= INT bp aligned (=/X) in every haplotype [0 = off]\n");
 		fprintf(stderr, "  -D with -J: masked diverged blocks as <DIV> allele rows (one per distinct sequence per block cluster; PREFIX.div_alleles.tsv)\n");
@@ -1342,6 +1348,12 @@ int main_regsnp(int argc, char *argv[])
 		}
 		fclose(fp); c.ref_idx = 0;
 	}
+	for (i = 1; i < c.n_hap; ++i) // lift --ref-prefix=REF_ matches sequence names by prefix: another assembly named REF... would be taken as reference
+		if (strncmp(c.hap[i], c.hap[0], strlen(c.hap[0])) == 0) {
+			fprintf(stderr, "[E::regsnp] assembly '%s' begins with the reference name '%s': ropebwt3 lift --ref-prefix matches names by prefix, so its "
+					"sequences may have been taken as reference when the lift was built; rename it (no assembly name may begin with the reference name)\n", c.hap[i], c.hap[0]);
+			return 1;
+		}
 	// regions
 	{
 		int m = 0, mc = 0; fp = fopen(bed_fn, "r");

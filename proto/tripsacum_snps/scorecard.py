@@ -10,6 +10,7 @@ import argparse, gzip, os, pickle, re
 ap = argparse.ArgumentParser()
 ap.add_argument("--label", required=True); ap.add_argument("--dir", required=True); ap.add_argument("--timing", default="")
 ap.add_argument("--header", action="store_true"); ap.add_argument("--genes", default="", help="gene list (default: the Tripsacum pilot list)")
+ap.add_argument("--contig", default="", help="contig_metrics.py output file: adds the contiguity columns")
 a = ap.parse_args(); D = a.dir
 m = open(os.path.join(D, "metrics.txt")).read(); dc = open(os.path.join(D, "discordance.txt")).read()
 ci = open(os.path.join(D, "cds_indels.txt")).read() if os.path.exists(os.path.join(D, "cds_indels.txt")) else ""
@@ -34,5 +35,9 @@ if a.timing and os.path.exists(a.timing):
 cols = ["label", "self", "rebuild_fail", "aligned24", "haps_per_gene", "T007_all/unclust(.xxx) C011 C023 C027 C050", "T020_pair", "T020_2of3",
         "piN/piS_zea", "inframe_all", "inframe_2plants", "INS>=10kb", "wall16_s"]
 row = [a.label, selfv, reb, al, f"{hp / len(genes):.2f}", t7s, t20, two, pnps, inf.group(1) if inf else "na", sh.group(1) if sh else "na", str(nins), wall]
+if a.contig and os.path.exists(a.contig):
+    h, v = [l.rstrip("\n").split("\t") for l in open(a.contig)][:2]
+    for k, x in zip(h, v):
+        if k != "carrier_cells": cols.append(k); row.append(x)
 if a.header: print("\t".join(cols))
 print("\t".join(row))

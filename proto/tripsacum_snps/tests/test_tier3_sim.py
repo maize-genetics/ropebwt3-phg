@@ -9,8 +9,7 @@ import toylib, score
 from toylib import run_regsnp
 from test_tier2_invariants import InvariantMixin
 
-KNOWN = {"truth_indel_mid_size_sensitivity": "indels of 20-45 bp are planted in otherwise ordinary sequence; the caller masks indels of 16-49 bp as "
-                                             "diverged blocks (same issue as tier 1 mid_size_indels)"}
+KNOWN = {}
 
 
 class SimPanel(Base):

@@ -165,6 +165,48 @@ the region's ordinary rows; alt <DIV>, type DIV, length = reference span, ins_ha
 OUT.div_alleles.tsv holds region, span, hash, allele length, carriers, sequence. In <DIV>-aware checks a block cluster is
 one event and ordinary rows inside its span are not counted.
 
+### Round 10: mask rule 2 by default, test-suite defects, contiguity columns
+
+```bash
+# pilot at several event rates (rule 2 is the default; -T sets the rate)
+BIN=$W/ropebwt3-dev10 ./run_c_pilot.sh r12_T0.10 -T 0.10 -X 200000 -p -K -R -Q -M -f
+# contiguity of a run (pickles of c2pickle.py; each gene its own unit) -> one line of first-level metrics
+python3 contig_scan.py --pkl-dir RUN/genes --genes-bed GENES_5COL.bed --gff $GFF --assemblies ASM --fai-dir FAI --out-dir RUN/contig --workers 8
+python3 contig_metrics.py --dir RUN/contig [--out FILE]      # end_to_end, cds_whole, genes_whole_all_carriers, masked Mb CDS/UTR/intron
+python3 gw_summary.py --run old=PREFIX_A --run new=PREFIX_B --out FILE   # rows by type, aligned share, clustered SNPs, indel length spectrum
+```
+Mask rule 2 (`-y 2`, now the default): in 100-bp windows with >= 50 aligned columns, events / aligned columns >= `-T`
+(0.10) is masked; an event is a mismatch or one gap opening of any length; between-anchor gaps at >= 0.20. Columns
+where the reference or the haplotype has N are neither aligned columns nor events (so an N run no longer masks its
+neighbours). `-y 1` gives the old rule (identity of all columns, indel bases counted, < 0.85) and reproduces the frozen
+calls byte for byte. T = 0.10 is a first choice, not calibrated: the simulated panel passes every truth test equally
+at T = 0.08, 0.10, 0.12 and 0.15 (its diverged blocks are 15-30% substitutions only, far above every T, and its
+ordinary sequence is far below), so it cannot place T; the pilot shows the trade-off (CHANGES below).
+contig_scan.py, contig_common.py and contig_report.py are copied from the expression repository (machine paths
+removed); contig_metrics.py turns contig_scan.py output into scorecard columns; run_all.sh writes them into scorecard.tsv.
+`common.REF` can be set with `REGSNP_REF` (run_all.sh sets it from the first line of the assemblies file).
+
+Naming requirement: `ropebwt3 lift --ref-prefix=NAME` selects reference sequences by name prefix, so no assembly name may
+begin with the reference name (with `--ref-prefix=REF_`, no other assembly may be called `REF_...`); `regsnp` now stops
+with an error when an assembly name begins with the reference name.
+
+## CHANGES (regsnp v2, tag regsnp-v2-2026-12-12, against regsnp-frozen-2026-12-12)
+
+- Default diverged-block mask is rule 2 at T = 0.10 (was rule 1, identity < 0.85). Plainly: **more of each gene is
+  aligned and called, and the sister-gamete check gets worse.** Pilot (1,001 genes): end-to-end gene x haplotype cells
+  0.611 -> 0.840, whole CDS 0.830 -> 0.937, genes whole in every carrier 0.224 -> 0.523, aligned share (24) 0.905 ->
+  0.930; T020 closest pair 0.026 -> 0.039 per kb and two-of-three 0.940 -> 0.917; T007 per kb up by 0.01 to 0.02 (all
+  genes) and 0.005 (without clustered genes); indels of 16-49 bp are called (before: none), SNPs with >= 10 others within
+  50 bp 0.0035 -> 0.0000, INS >= 10 kb 309 -> 453. `-y 1` restores the frozen calls exactly.
+- N in the reference or a haplotype no longer counts in the mask (rule 2): only the N positions are missing.
+- Joint table carriers kept as bit sets of any width: matrices with more than 32 haplotypes were wrong from the 33rd
+  column on (the 27-haplotype panel was not affected).
+- `regsnp` stops when an assembly name begins with the reference name (lift `--ref-prefix` is a prefix match).
+- Unchanged and still open: a tandem duplicate whose copy in place carries its own variants while the second copy
+  matches the reference at those places is aligned to the second copy (tier 1 expected failure; see the test note).
+- Scorecard rows (run_all.sh) carry contiguity columns; new tier 3 contiguity tests; tests that documented the fixed
+  defects are ordinary tests now.
+
 ## How to score another method or species
 
 `run_all.sh` takes every input as an argument (see its header) and writes sites + matrix + a scorecard row. To score a
@@ -229,13 +271,13 @@ and, where it matters, the exact aligned intervals.
 | indel_and_snp_in_tract | haplotype-aware left alignment: a substitution inside the tract does not split the deletion into two representations |
 | insertion_at_region_start, deletion_across_region_end | a call that needs a base outside the region is dropped and its span leaves the aligned intervals (-1 for that haplotype, never a half-written event, never 0) |
 | large_events | 50 bp is the boundary of symbolic `<INS>` / `<DEL>` with length |
-| mid_size_indels (xfail) | indels of 16 to 49 bp are documented as spelled-out del / ins rows |
+| mid_size_indels | indels of 16 to 49 bp are documented as spelled-out del / ins rows |
 | same_insertion_5pct / 30pct | one transposon insertion with slightly different length in two assemblies is one row; clearly different lengths are two rows, the other carrier coded 2 |
 | diverged_block (+ `-D`) | 300 bp at 70% identity is not forced into substitution calls: unaligned (-1), calls outside intact; with `-D` typed as `<DIV>` alleles |
 | absent_copy, copy_on_other_contig | a haplotype without the region (or with it on another contig) is missing (-1), not reference |
 | tandem_duplicate, dispersed_duplicate | the copy in place is aligned, the extra copy is an `<INS>` (or ignored when elsewhere) |
 | tandem_duplicate_copy_in_place_with_own_variants (xfail) | the same when the copy in place carries the haplotype's own variants and the second copy is older |
-| n_bases, n_run_20 (xfail) | N in an assembly is missing data at the N positions only |
+| n_bases, n_run_20 | N in an assembly is missing data at the N positions only |
 | identical | no rows where nothing differs |
 
 ### Tier 2: invariants, zero tolerance (`tests/invariants.py`, `tests/test_tier2_invariants.py`)
@@ -248,7 +290,7 @@ order, in the haplotype window of that cell; **repeats**: in every simple repeat
 window that spell the same sequence carry the same calls; **joint**: the joint table equals the one rebuilt from the
 per-haplotype calls and intervals (`tests/joint.py`). The test module runs them on the tier 1 runs (with and without
 `-D`) and on the simulated panel, and adds: a copy of the reference under another name gives 0 calls and all 0;
-two runs and 1 against 8 threads give byte-identical sites, matrix, calls and intervals; 40 haplotypes (xfail).
+two runs and 1 against 8 threads give byte-identical sites, matrix, calls and intervals; 40 haplotypes (each row has its one carrier).
 
 ### Tier 3a: simulated panel with planted biology (`tests/simulate_panel.py`, `tests/score.py`, `tests/test_tier3_sim.py`)
 
@@ -272,7 +314,7 @@ xfail covers the case this leaves out).
 
 `python3 tests/score.py SIM_DIR PREFIX` scores a run. Against the truth (planted value 1.0 or 0 unless stated; the
 threshold is the tolerance): substitutions found >= 0.995 and false <= 0.01 per kb; indels found >= 0.98 (non-repeat)
-and >= 0.95 per repeat class (mono, di, tri), false <= 0.01 per kb; 20 to 45 bp indels (xfail); transposon insertions
+and >= 0.95 per repeat class (mono, di, tri), false <= 0.01 per kb; 20 to 45 bp indels >= 0.98; transposon insertions
 (position exact, length within 5%) and large deletions >= 0.95, false <= 0.002 per kb; genotypes at planted sites
 >= 0.999; aligned share >= 0.97; regions inside the missing segment all -1 with no interval; N gap not aligned, rest
 of the region aligned; diverged blocks (>= 20%, >= 300 bp) unaligned in carriers and aligned in the others, `<DIV>`
@@ -288,6 +330,13 @@ methylation table and gamete labels are the only other inputs; the truth is used
 | bio_slippage_rises_with_tract_length, bio_slippage_one_unit | replication slippage | variable share rises over length bins in mono, di, tri (longest >= 1.5 x shortest); one-unit rows >= 0.75 |
 | bio_sisters_two_of_three | three gametes of a plant hold two copies | two identical in >= 0.95 of regions (crossovers inside a region are the rest) |
 | bio_gamete_vs_parent_copy | a gamete is a mosaic of its parent's copies | <= 0.05 differing rows per kb, 0 in >= 0.95 of regions |
+
+### Tier 3a': contiguity (`contig_scan.py`, `contig_metrics.py`, `tests/test_tier3_contig.py`)
+
+The simulated run through c2pickle.py and contig_scan.py (each gene region its own unit). Gene x haplotype cells whose
+gene span touches no planted diverged block, missing segment or N gap of that haplotype: aligned end to end >= 0.98
+and whole CDS aligned >= 0.98 (planted 1.0); cells holding a planted diverged block >= 300 bp: not end to end >= 0.9
+(the metric sees breaks); contig_metrics.py writes all its columns. Tolerances are first choices.
 
 ### Tier 3b: mutation tests (`tests/mutate.py`, `tests/test_tier3_mutations.py`)
 

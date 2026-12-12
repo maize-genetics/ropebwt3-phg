@@ -5,7 +5,7 @@ complement, simple-repeat mask, variant calling from a CIGAR with left normalisa
 """
 import hashlib, os, re
 
-REF = "Td-FL-9056069-6-REFERENCE-PanAnd-2.0a"
+REF = os.environ.get("REGSNP_REF", "Td-FL-9056069-6-REFERENCE-PanAnd-2.0a")   # reference assembly name (REGSNP_REF for other panels)
 T066 = ("T066p-gC030", "T066p-gC031", "T066p-gC032")
 ONE_PER_PLANT = ["Td-FL-9056069-6-REFERENCE-PanAnd-2.0a", "Td-C062-T156", "Td-C062-T020", "Td-Pete2-hap1", "T007p-copy1",
                  "C009-T009", "C009-T086", "C011-T055", "C023-unknown", "C027-T065", "C050-T102", "C070-T158", "C076-T198",

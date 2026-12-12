@@ -77,8 +77,6 @@ class Tier1(Base):
     # ---- large events ----
     def test_large_events_symbolic_from_50bp(self): self.exact("large_events")
 
-    @known_issue("clean indels of 16-49 bp (deletions) / 18-49 bp (insertions) are masked as a diverged block (100-bp window < 85% identity "
-                 "counts the indel columns): no row, about 200 bp missing; README 'Outputs' documents del / ins rows for < 50 bp")
     def test_mid_size_indels_30bp_called(self): self.exact("mid_size_indels")
 
     def test_same_insertion_5pct_length_one_row(self):
@@ -131,8 +129,6 @@ class Tier1(Base):
     # ---- N ----
     def test_n_bases_missing_only_at_n(self): self.exact("n_bases")
 
-    @known_issue("a run of >= 16 N in a haplotype counts as mismatches in the diverged-block mask: about 85 bp on each side "
-                 "become missing and calls there are lost (with -D the N block becomes a <DIV> allele); documented: N positions are not aligned")
     def test_n_run_20_missing_only_at_n(self): self.exact("n_run_20")
 
     def test_identical_region_no_rows(self): self.exact("identical")
