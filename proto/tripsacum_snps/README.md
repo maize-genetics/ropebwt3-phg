@@ -143,3 +143,24 @@ verified identical to ksw2 on 297,887 pilot segments with -Y); -R reuse the alig
 reference span and fixed points equal an earlier one in the region; -M per-region memo of between-anchor gap alignments
 (gaps with lr + la >= 200). -J joint table with merge.py's rules (regions = merged units, no gene annotation). -B (narrow
 first band) and -W (shorter sequence as ksw2 target) are kept as options but change calls; off.
+
+### Round 7: fallback locating, <DIV> block alleles, genes + UMR regions
+
+```bash
+# genes + UMR candidate regions: UMR region + 200 bp each side (first choice), merged with the gene units
+./ropebwt3-dev regsnp -t 16 -X 200000 -p -K -R -Q -M -f -J -D [-N] -a ... -L ... -l ... -b $O/r7/gu/regions.bed -F $O/fai -o OUT
+python3 div_checks.py --prefix OUT --pickles PICKLES --regions REGIONS --out FILE    # <DIV>-aware gamete checks, <DIV> rebuild
+python3 class_stats.py --prefix OUT --regions REGIONS --umr umr_core.bed --gff $GFF --out FILE   # UMR vs exon/intron/flank
+python3 cds_indel_diff.py --a RUN_A --b RUN_B --models gene_models.tsv --gff $GFF
+python3 masked_blocks.py --in PICKLES --genes GENES --out FILE; python3 ins_consistency.py --in PICKLES --genes GENES
+```
+-f (first choices): for no_run / bad_anchor cells, haplotype window from the nearest lift chain anchors (a side without one
+extrapolated from the outermost in-region anchor + 20 kb; <= 500 kb); exact 31-mers unique in both the reference span
+(region +- 1 kb) and the window, longest increasing chain, end anchors supported by >= 2 anchors within 300 bp on a
+diagonal within 20 bp, >= 3 anchors. -D (with -J): masked diverged blocks as <DIV> rows. Block cluster = union of
+overlapping masked spans of all haplotypes in a region; allele = the haplotype's full sequence between the bases aligned
+to span start - 1 and span end (aligned parts included); reference sequence -> 0 (the reference haplotype always 0);
+one row per distinct non-reference sequence (1 this allele, 2 another); -1 when an edge base is not aligned. Rows follow
+the region's ordinary rows; alt <DIV>, type DIV, length = reference span, ins_hashes = hash:allele length;
+OUT.div_alleles.tsv holds region, span, hash, allele length, carriers, sequence. In <DIV>-aware checks a block cluster is
+one event and ordinary rows inside its span are not counted.
