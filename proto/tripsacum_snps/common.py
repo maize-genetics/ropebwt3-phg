@@ -270,12 +270,13 @@ def refmap(blocks):
     return m
 
 
-def repeat_representations(R, haps, flank=5):
+def repeat_representations(R, haps, flank=5, ivs=None):
     """Simple repeats (homopolymer >= 5, di/tri >= 4 units) with an indel: per repeat, haplotypes aligned across the
     repeat +/- flank (both flank bases aligned by =/X) are grouped by their local sequence; a group of >= 2 haplotypes
     whose local sequence differs from the reference and that contains an indel call is one event; it has more than
     one representation when its haplotypes carry different sets of variant calls over the window.
-    haps: list of (H, blocks, variants in region coords). Returns (events, events_multi, details)."""
+    haps: list of (H, blocks, variants in region coords); ivs: optional aligned intervals per haplotype (region coords),
+    a haplotype then counts only when the window and its edges lie inside one of them. Returns (events, events_multi, details)."""
     rep = repeat_mask(R); events = 0; multi = 0; det = []
     for s, e in rep:
         w0, w1 = s - flank, e + flank                       # window [w0, w1)
@@ -283,6 +284,7 @@ def repeat_representations(R, haps, flank=5):
         groups = {}
         for j, (H, blocks, vars_) in enumerate(haps):
             if not blocks: continue
+            if ivs is not None and not any(x <= w0 - 1 and w1 + 1 <= y for x, y in ivs[j]): continue   # window inside one aligned interval
             m = blocks_map_cache(blocks)
             if (w0 - 1) not in m or w1 not in m: continue
             loc = H[m[w0 - 1] + 1:m[w1]]

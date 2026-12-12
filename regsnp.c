@@ -111,9 +111,10 @@ typedef struct {
 	rs_reg_t *reg;
 	int *reg_chr;
 	rs_pts_t *pts;          // [hap * n_chr + chr]
-	int64_t flank, cells, max_ivl; int min_run;
+	int64_t flank, cells, max_ivl; int min_run, uniq, one_sided; int64_t wide; double win_id, gap_id; int64_t n_masked_bp; int64_t *n_drop_c, *n_drop_r, *n_kept;
 	// per task results
 	char **out_calls, **out_ivl, **out_cell;
+	uint8_t *done; long next_out, n_task; FILE *fc, *fi, *fs; pthread_mutex_t out_lock;
 	double *t_loc, *t_fetch, *t_aln, *t_call; // per thread
 } rs_ctx_t;
 
@@ -278,7 +279,7 @@ static int64_t rs_chain(const rs_pt_t *p, int64_t n, int o, int64_t *idx, double
 static int rs_cmp_i64(const void *a, const void *b) { int64_t x = *(const int64_t*)a, y = *(const int64_t*)b; return x < y? -1 : x > y; }
 static uint64_t rs_fnv(const char *s, int64_t l) { uint64_t h = 1469598103934665603ULL; int64_t i; for (i = 0; i < l; ++i) h ^= (uint8_t)s[i], h *= 1099511628211ULL; return h; }
 
-typedef struct { int64_t pos; int64_t len; char type; char *ref, *alt, *ins; } rs_var_t; // pos: chrom 0-based anchor/SNP
+typedef struct { int64_t pos, opos; int64_t len; char type; char *ref, *alt, *ins; } rs_var_t; // opos: anchor before the left shift // pos: chrom 0-based anchor/SNP
 
 static void rs_task(void *data, long jid, int tid)
 {
@@ -289,9 +290,10 @@ static void rs_task(void *data, long jid, int tid)
 	rs_str_t sc = {0,0,0}, si = {0,0,0}, sv = {0,0,0};
 	double t0 = rs_now(), t1;
 	const char *status = "aligned"; char ori = '.';
-	int64_t I0 = -1, I1 = -1, n_anchor = 0, n_seg = 0, n_rep = 0, n_big = 0, nl = 0, nr = 0, big_lr = 0, big_la = 0;
+	int64_t I0 = -1, I1 = -1, n_anchor = 0, n_seg = 0, n_rep = 0, n_big = 0, nl = 0, nr = 0, big_lr = 0, big_la = 0, n_masked_div = 0;
 	char *R = 0, *H = 0, ctg[1024];
 	rs_ops_t ops = {0,0,0};
+	int64_t (*sg)[2] = 0; int nsg = 0, msg = 0; // between-anchor gaps (reference, relative to the alignment start)
 	int64_t rL = 0, hL = 0; // alignment start in reference (chrom) and in H
 	snprintf(ctg, sizeof(ctg), "%s_%s", c->hap[h], g->chrom);
 	if (h == c->ref_idx) {  // the reference against itself: identity
@@ -309,19 +311,24 @@ static void rs_task(void *data, long jid, int tid)
 		int64_t a0, a1, n, m1, m2, *ix1, *ix2, *pr, *idx, L = -1, Rr = -1;
 		double *f;
 		rs_pt_t *w;
-		for (a0 = 0, a1 = P->n; a0 < a1;) { int64_t mid = (a0 + a1) / 2; if (P->p[mid].r < R0 - c->flank) a0 = mid + 1; else a1 = mid; }
-		for (a1 = a0; a1 < P->n && P->p[a1].r < R1 + c->flank; ++a1);
-		n = a1 - a0; w = P->p + a0;
-		ix1 = (int64_t*)malloc((n + 1) * 8 * 3), ix2 = ix1 + n + 1, pr = ix2 + n + 1; f = (double*)malloc((n + 1) * sizeof(double));
-		m1 = n? rs_chain(w, n, 1, ix1, f, pr) : 0;
-		m2 = n? rs_chain(w, n, -1, ix2, f, pr) : 0;
-		idx = m2 > m1? ix2 : ix1; m1 = m2 > m1? m2 : m1; ori = n? (idx == ix2? '-' : '+') : '.';
-		for (k = 0; k < m1; ++k) {
-			if (w[idx[k]].r < R0) ++nl, L = k;
-			else if (w[idx[k]].r >= R1) { if (Rr < 0) Rr = k; ++nr; }
-		}
+		{ int pass; int64_t fl = c->flank;
+		ix1 = 0; f = 0;
+		for (pass = 0; pass < 2; ++pass) { // second pass (-X): wider flank window when the first finds no run on a side
+			if (pass == 1) { if (!c->wide || (nl >= c->min_run && nr >= c->min_run)) break; fl = c->wide; free(ix1); free(f); nl = nr = 0; L = Rr = -1; }
+			for (a0 = 0, a1 = P->n; a0 < a1;) { int64_t mid = (a0 + a1) / 2; if (P->p[mid].r < R0 - fl) a0 = mid + 1; else a1 = mid; }
+			for (a1 = a0; a1 < P->n && P->p[a1].r < R1 + fl; ++a1);
+			n = a1 - a0; w = P->p + a0;
+			ix1 = (int64_t*)malloc((n + 1) * 8 * 3), ix2 = ix1 + n + 1, pr = ix2 + n + 1; f = (double*)malloc((n + 1) * sizeof(double));
+			m1 = n? rs_chain(w, n, 1, ix1, f, pr) : 0;
+			m2 = n? rs_chain(w, n, -1, ix2, f, pr) : 0;
+			idx = m2 > m1? ix2 : ix1; m1 = m2 > m1? m2 : m1; ori = n? (idx == ix2? '-' : '+') : '.';
+			for (k = 0; k < m1; ++k) {
+				if (w[idx[k]].r < R0) ++nl, L = k;
+				else if (w[idx[k]].r >= R1) { if (Rr < 0) Rr = k; ++nr; }
+			}
+		} }
 		t1 = rs_now(); c->t_loc[tid] += t1 - t0; t0 = t1;
-		if (nl < c->min_run || nr < c->min_run) status = "no_run";
+		if (!((nl >= c->min_run && nr >= c->min_run) || (c->one_sided && ((nl >= c->one_sided && nr >= 1) || (nr >= c->one_sided && nl >= 1))))) status = "no_run";
 		else {
 			int64_t cL = w[idx[L]].c, cR = w[idx[Rr]].c;
 			const rs_faie_t *e = rs_fai_get(c->fa[h], ctg), *er;
@@ -353,6 +360,7 @@ static void rs_task(void *data, long jid, int tid)
 						rs_gap(R + pr_r + RS_K, lr, H + pr_h + RS_K, la, c->cells, &ops, 0, &n_rep, &n_big, &big_lr, &big_la);
 						if (n_big > nb0) { int64_t z; for (z = 0; z < ops.n; ++z) if (ops.a[z].op == 'U') { status = "partial"; break; } }
 					} else if (k != L) break;
+					if (pr_r >= 0) { if (nsg == msg) { msg = msg? msg * 2 : 64; sg = (int64_t(*)[2])realloc(sg, msg * sizeof(*sg)); } sg[nsg][0] = pr_r + RS_K, sg[nsg][1] = ar, ++nsg; }
 					rs_op_push(&ops, '=', RS_K); ++n_anchor;
 					pr_r = ar, pr_h = ah;
 				}
@@ -375,6 +383,35 @@ static void rs_task(void *data, long jid, int tid)
 	}
 	if (ops.n) {
 		int64_t r = 0, q = 0, prev_eq = 0, bstart = 0, nv = 0, mv = 0, *mask = 0, nm = 0, mm = 0;
+		if (c->win_id > 0) { // diverged-block mask: 100-bp windows with identity < win_id, gaps with identity < gap_id
+			int64_t LR = 0, x, y, *pe, *pd; int32_t *eq, *den; uint8_t *mk; int64_t rr = 0, run = 0;
+			for (k = 0; k < ops.n; ++k) if (ops.a[k].op != 'I' && ops.a[k].op != 'V') LR += ops.a[k].len;
+			eq = (int32_t*)calloc(LR + 1, 4); den = (int32_t*)calloc(LR + 1, 4); mk = (uint8_t*)calloc(LR + 1, 1);
+			for (k = 0; k < ops.n; ++k) {
+				char op = ops.a[k].op; int64_t len = ops.a[k].len;
+				if (op == '=') { for (x = 0; x < len; ++x) eq[rr + x] = den[rr + x] = 1; rr += len; }
+				else if (op == 'X') { for (x = 0; x < len; ++x) den[rr + x] = 1; rr += len; }
+				else if (op == 'D') { if (len < RS_LARGE) for (x = 0; x < len; ++x) den[rr + x] = 1; rr += len; }
+				else if (op == 'U') rr += len;
+				else if (op == 'I' && len < RS_LARGE) den[rr > 0? rr - 1 : 0] += (int32_t)len;
+			}
+			pe = (int64_t*)calloc(LR + 1, 8); pd = (int64_t*)calloc(LR + 1, 8);
+			for (x = 0; x < LR; ++x) pe[x + 1] = pe[x] + eq[x], pd[x + 1] = pd[x] + den[x];
+			for (x = 0; x + 100 <= LR; ++x) {
+				int64_t E = pe[x + 100] - pe[x], Dn = pd[x + 100] - pd[x];
+				if (Dn >= 50 && E < c->win_id * Dn) { for (y = x; y < x + 100; ++y) mk[y] = 1; }
+			}
+			for (k = 0; k < nsg; ++k) {
+				int64_t E = pe[sg[k][1]] - pe[sg[k][0]], Dn = pd[sg[k][1]] - pd[sg[k][0]];
+				if (Dn >= 20 && E < c->gap_id * Dn) for (y = sg[k][0]; y < sg[k][1]; ++y) mk[y] = 1;
+			}
+			for (x = 0; x < LR; ++x) if (mk[x]) {
+				if (nm == mm) { mm = mm? mm * 2 : 1024; mask = (int64_t*)realloc(mask, mm * 8); }
+				mask[nm++] = rL + x; ++run;
+			}
+			n_masked_div += run;
+			free(eq); free(den); free(mk); free(pe); free(pd);
+		}
 		int64_t ivs[4096][2]; int niv = 0, in_blk = 0;  // aligned blocks (reference, chrom coords), before region clipping
 		rs_var_t *v = 0;
 		rs_str_t blk = {0,0,0};
@@ -392,7 +429,7 @@ static void rs_task(void *data, long jid, int tid)
 					if (a == 'N' || b == 'N') { if (nm == mm) { mm = mm? mm * 2 : 64; mask = (int64_t*)realloc(mask, mm * 8); } mask[nm++] = rL + r + i; }
 					else if (op == 'X') {
 						if (nv == mv) { mv = mv? mv * 2 : 64; v = (rs_var_t*)realloc(v, mv * sizeof(rs_var_t)); }
-						v[nv].pos = rL + r + i, v[nv].len = 1, v[nv].type = 'S';
+						v[nv].pos = v[nv].opos = rL + r + i, v[nv].len = 1, v[nv].type = 'S';
 						v[nv].ref = (char*)malloc(2), v[nv].alt = (char*)malloc(2), v[nv].ins = 0;
 						v[nv].ref[0] = a, v[nv].ref[1] = 0, v[nv].alt[0] = b, v[nv].alt[1] = 0; ++nv;
 					}
@@ -411,7 +448,7 @@ static void rs_task(void *data, long jid, int tid)
 				}
 				if (p - 1 >= 0) {
 					if (nv == mv) { mv = mv? mv * 2 : 64; v = (rs_var_t*)realloc(v, mv * sizeof(rs_var_t)); }
-					v[nv].pos = rL + p - 1, v[nv].len = len, v[nv].ins = 0;
+					v[nv].pos = rL + p - 1, v[nv].opos = rL + r - 1, v[nv].len = len, v[nv].ins = 0;
 					if (op == 'D') {
 						v[nv].type = len >= RS_LARGE? 'D' : 'd';
 						if (len >= RS_LARGE) { v[nv].ref = (char*)malloc(2); v[nv].ref[0] = R[p - 1]; v[nv].ref[1] = 0; v[nv].alt = strdup("<DEL>"); }
@@ -431,13 +468,39 @@ static void rs_task(void *data, long jid, int tid)
 		}
 		if (in_blk) ivs[niv - 1][1] = rL + r;
 		if (nm > 1) qsort(mask, nm, sizeof(int64_t), rs_cmp_i64);
-		// clip blocks to the region, subtract N positions
+		// drop calls that touch a masked / N position or straddle the region ends, and mask their whole span, so the
+		// aligned intervals never hold part of a dropped call (repeat until stable); then clip intervals and write
 		{
-			int64_t cl[8192][2]; int ncl = 0, u;
+			int64_t cl[8192][2]; int ncl = 0, u, iter; uint8_t *drop = (uint8_t*)calloc(nv + 1, 1);
+			#define RS_NEED(i, ns, ne) do { if (v[i].type == 'S') ns = v[i].pos, ne = v[i].pos + 1; \
+				else if (v[i].type == 'd' || v[i].type == 'D') ns = v[i].pos, ne = v[i].pos + 1 + v[i].len; else ns = v[i].pos, ne = v[i].pos + 2; } while (0)
+			for (iter = 0; iter < 4; ++iter) {
+				int changed = 0;
+				if (nm > 1) qsort(mask, nm, sizeof(int64_t), rs_cmp_i64);
+				for (i = 0; i < nv; ++i) {
+					int64_t ns, ne, x; int bad = 0;
+					if (drop[i]) continue;
+					RS_NEED(i, ns, ne);
+					if (ne <= R0 || ns >= R1) continue;                         // outside the region: not written anyway
+					if ((ns < R0 && ne > R0) || (ns < R1 && ne > R1)) bad = 1;   // straddles a region end
+					{ int64_t ms = ns < v[i].opos? ns : v[i].opos, me = ne + (v[i].opos - v[i].pos); if (me < ne) me = ne; // shifted and original span
+					  if (!bad && (ms < R0 || me > R1) && !(me <= R0 || ms >= R1)) bad = 1;
+					  if (!bad && nm) { int64_t lo = 0, hi = nm; while (lo < hi) { int64_t md = (lo + hi) / 2; if (mask[md] < ms) lo = md + 1; else hi = md; } if (lo < nm && mask[lo] < me) bad = 1; } }
+					if (!bad && v[i].ins && strchr(v[i].ins, 'N')) bad = 1;
+					if (!bad && (strchr(v[i].ref, 'N') || (v[i].alt[0] != '<' && strchr(v[i].alt, 'N')))) bad = 1; // <INS> contains an N
+					if (bad) {
+						drop[i] = 1; changed = 1;
+						int64_t ms = ns < v[i].opos? ns : v[i].opos, me = ne + (v[i].opos - v[i].pos); // shifted and original span
+						if (me < ne) me = ne;
+						for (x = ms > R0? ms : R0; x < (me < R1? me : R1); ++x) { if (nm == mm) { mm = mm? mm * 2 : 1024; mask = (int64_t*)realloc(mask, mm * 8); } mask[nm++] = x; }
+					}
+				}
+				if (!changed) break;
+			}
+			if (nm > 1) qsort(mask, nm, sizeof(int64_t), rs_cmp_i64);
 			for (u = 0; u < niv; ++u) {
 				int64_t s = ivs[u][0] > R0? ivs[u][0] : R0, e = ivs[u][1] < R1? ivs[u][1] : R1, x;
 				if (s >= e) continue;
-				// mask sorted ascending
 				for (x = 0; x < nm; ++x) {
 					if (mask[x] < s || mask[x] >= e) continue;
 					if (mask[x] > s && ncl < 8192) cl[ncl][0] = s, cl[ncl][1] = mask[x], ++ncl;
@@ -447,14 +510,9 @@ static void rs_task(void *data, long jid, int tid)
 			}
 			for (u = 0; u < ncl; ++u) rs_printf(&si, "%s\t%s\t%s\t%ld\t%ld\n", g->name, c->hap[h], g->chrom, (long)cl[u][0] + 1, (long)cl[u][1]);
 			for (i = 0; i < nv; ++i) {
-				int64_t ns, ne, x; int ok = 0;
-				if (v[i].type == 'S') ns = v[i].pos, ne = v[i].pos + 1;
-				else if (v[i].type == 'd' || v[i].type == 'D') ns = v[i].pos, ne = v[i].pos + 1 + v[i].len;
-				else ns = v[i].pos, ne = v[i].pos + 2;
-				for (u = 0; u < ncl; ++u) if (cl[u][0] <= ns && ne <= cl[u][1]) { ok = 1; break; }
-				for (x = 0; ok && x < nm; ++x) if (mask[x] >= ns && mask[x] <= ne) ok = 0;
-				if (ok && v[i].ins && strchr(v[i].ins, 'N')) ok = 0;
-				if (ok && (strchr(v[i].ref, 'N') || (v[i].alt[0] != '<' && strchr(v[i].alt, 'N')))) ok = 0; // <INS> contains an N
+				int64_t ns, ne; int ok = 0;
+				RS_NEED(i, ns, ne);
+				if (!drop[i]) for (u = 0; u < ncl; ++u) if (cl[u][0] <= ns && ne <= cl[u][1]) { ok = 1; break; }
 				if (ok) {
 					const char *ty = v[i].type == 'S'? "SNP" : v[i].type == 'd'? "del" : v[i].type == 'i'? "ins" : v[i].type == 'D'? "DEL" : "INS";
 					rs_printf(&sv, "%s\t%s\t%s\t%ld\t%s\t%s\t%s\t%ld\t", g->name, c->hap[h], g->chrom, (long)v[i].pos + 1, v[i].ref, v[i].alt, ty, (long)v[i].len);
@@ -463,6 +521,8 @@ static void rs_task(void *data, long jid, int tid)
 				}
 				free(v[i].ref); free(v[i].alt); free(v[i].ins);
 			}
+			free(drop);
+			#undef RS_NEED
 		}
 		// blocks clipped to the region (region-relative reference start, H-relative start, cigar)
 		{
@@ -496,30 +556,74 @@ static void rs_task(void *data, long jid, int tid)
 		free(blk.s); free(v); free(mask);
 	} else rs_printf(&sc, "%s\t%s\t%s\t%c\t%s\t%ld\t%ld\t%ld\t%ld\t0\t0\t0\t0\t0\t\n", g->name, c->hap[h], status, ori, ctg, (long)I0, (long)I1, (long)nl, (long)nr);
 	(void)j; (void)hL;
-	free(ops.a); free(R); free(H);
+	free(ops.a); free(R); free(H); free(sg);
+	__atomic_add_fetch(&c->n_masked_bp, n_masked_div, __ATOMIC_RELAXED);
 	c->out_calls[jid] = sv.s; c->out_ivl[jid] = si.s; c->out_cell[jid] = sc.s;
+	pthread_mutex_lock(&c->out_lock);   // stream: write every finished task once all earlier ones are written
+	c->done[jid] = 1;
+	while (c->next_out < c->n_task && c->done[c->next_out]) {
+		long x = c->next_out++;
+		if (c->out_calls[x]) fputs(c->out_calls[x], c->fc);
+		if (c->out_ivl[x]) fputs(c->out_ivl[x], c->fi);
+		if (c->out_cell[x]) fputs(c->out_cell[x], c->fs);
+		free(c->out_calls[x]); free(c->out_ivl[x]); free(c->out_cell[x]);
+		c->out_calls[x] = c->out_ivl[x] = c->out_cell[x] = 0;
+	}
+	pthread_mutex_unlock(&c->out_lock);
 	c->t_call[tid] += rs_now() - t0;
 }
 
 typedef struct { rs_ctx_t *c; const rb3_lift_t *lf; char **lnames; int64_t n_lnames; int ref_rsid_base; } rs_load_t;
 static int64_t rs_name_idx(char **names, int64_t n, const char *s) { int64_t i; for (i = 0; i < n; ++i) if (strcmp(names[i], s) == 0) return i; return -1; }
-static void rs_load_pts(void *data, long jid, int tid)
+static int rs_cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b; return x < y? -1 : x > y; }
+static int rs_in_sorted(const uint64_t *a, int64_t n, uint64_t x) { int64_t lo = 0, hi = n; while (lo < hi) { int64_t m = (lo + hi) / 2; if (a[m] < x) lo = m + 1; else hi = m; } return lo < n && a[lo] == x; }
+/* one job per haplotype: same-chromosome points per chromosome, sorted by reference position. With c->uniq, drop anchors
+ * whose (reference sequence, position) occurs more than once in this carrier (any of its contigs) and anchors whose
+ * carrier position carries more than one reference position. */
+static void rs_load_pts(void *data, long h, int tid)
 {
 	rs_load_t *L = (rs_load_t*)data; rs_ctx_t *c = L->c;
-	int h = jid / c->n_chr, ci = jid % c->n_chr;
-	char nm[1024]; int64_t cs, rs, n, i, m = 0; const rb3_liftpt_t *p;
-	rs_pts_t *P = &c->pts[jid];
-	P->n = 0, P->p = 0;
-	if (h == c->ref_idx) return;
-	snprintf(nm, sizeof(nm), "%s_%s", c->hap[h], c->chr[ci]); cs = rs_name_idx(L->lnames, L->n_lnames, nm);
-	snprintf(nm, sizeof(nm), "%s_%s", c->hap[c->ref_idx], c->chr[ci]); rs = rs_name_idx(L->lnames, L->n_lnames, nm);
-	if (cs < 0 || rs < 0) return;
-	p = rb3_lift_seq_points(L->lf, cs, &n);
-	P->p = (rs_pt_t*)malloc((n + 1) * sizeof(rs_pt_t));
-	for (i = 0; i < n; ++i) if (p[i].rsid == rs) P->p[m].r = p[i].rpos, P->p[m].c = p[i].cpos, ++m;
-	P->n = m;
-	qsort(P->p, m, sizeof(rs_pt_t), rs_cmp_pt);
+	char nm[1024]; int64_t i, ci, n_dup = 0, m_dup = 0, nk = 0; uint64_t *keys = 0, *dup = 0;
+	size_t pl;
 	(void)tid;
+	if (h == c->ref_idx) return;
+	snprintf(nm, sizeof(nm), "%s_", c->hap[h]); pl = strlen(nm);
+	if (c->uniq) { // duplicate reference positions within the carrier
+		int64_t s, n, tot = 0;
+		for (s = 0; s < L->n_lnames; ++s) if (strncmp(L->lnames[s], nm, pl) == 0) { rb3_lift_seq_points(L->lf, s, &n); tot += n; }
+		keys = (uint64_t*)malloc((tot + 1) * 8);
+		for (s = 0; s < L->n_lnames; ++s) if (strncmp(L->lnames[s], nm, pl) == 0) {
+			const rb3_liftpt_t *p = rb3_lift_seq_points(L->lf, s, &n);
+			for (i = 0; i < n; ++i) keys[nk++] = (uint64_t)p[i].rsid << 40 | (uint64_t)p[i].rpos;
+		}
+		qsort(keys, nk, 8, rs_cmp_u64);
+		for (i = 1; i < nk; ++i)
+			if (keys[i] == keys[i - 1] && (n_dup == 0 || dup[n_dup - 1] != keys[i])) {
+				if (n_dup == m_dup) { m_dup = m_dup? m_dup * 2 : 1024; dup = (uint64_t*)realloc(dup, m_dup * 8); }
+				dup[n_dup++] = keys[i];
+			}
+		free(keys);
+	}
+	for (ci = 0; ci < c->n_chr; ++ci) {
+		int64_t cs, rs, n, m = 0; const rb3_liftpt_t *p; rs_pts_t *P = &c->pts[h * c->n_chr + ci];
+		snprintf(nm, sizeof(nm), "%s_%s", c->hap[h], c->chr[ci]); cs = rs_name_idx(L->lnames, L->n_lnames, nm);
+		snprintf(nm, sizeof(nm), "%s_%s", c->hap[c->ref_idx], c->chr[ci]); rs = rs_name_idx(L->lnames, L->n_lnames, nm);
+		P->n = 0, P->p = 0;
+		if (cs < 0 || rs < 0) continue;
+		p = rb3_lift_seq_points(L->lf, cs, &n);   // sorted by carrier position
+		P->p = (rs_pt_t*)malloc((n + 1) * sizeof(rs_pt_t));
+		for (i = 0; i < n; ++i) {
+			if (p[i].rsid != rs) continue;
+			if (c->uniq) {
+				if ((i > 0 && p[i - 1].cpos == p[i].cpos) || (i + 1 < n && p[i + 1].cpos == p[i].cpos)) { c->n_drop_c[h] += 1; continue; }
+				if (n_dup && rs_in_sorted(dup, n_dup, (uint64_t)p[i].rsid << 40 | (uint64_t)p[i].rpos)) { c->n_drop_r[h] += 1; continue; }
+			}
+			P->p[m].r = p[i].rpos, P->p[m].c = p[i].cpos, ++m;
+		}
+		P->n = m; c->n_kept[h] += m;
+		qsort(P->p, m, sizeof(rs_pt_t), rs_cmp_pt);
+	}
+	free(dup);
 }
 
 int main_regsnp(int argc, char *argv[])
@@ -528,12 +632,12 @@ int main_regsnp(int argc, char *argv[])
 	const char *asm_tsv = 0, *lift_fn = 0, *lens_fn = 0, *bed_fn = 0, *prefix = "regsnp", *fai_dir = 0, *only = 0;
 	rs_ctx_t c; rb3_lift_t *lf; rs_load_t L; double T0, Tload, Trun; char line[8192];
 	FILE *fp;
-	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000;
-	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:", 0)) >= 0) {
+	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80;
+	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:", 0)) >= 0) {
 		if (ch == 'a') asm_tsv = o.arg; else if (ch == 'L') lift_fn = o.arg; else if (ch == 'l') lens_fn = o.arg;
 		else if (ch == 'b') bed_fn = o.arg; else if (ch == 'o') prefix = o.arg; else if (ch == 't') n_threads = atoi(o.arg);
 		else if (ch == 'F') fai_dir = o.arg; else if (ch == 'w') c.flank = atol(o.arg); else if (ch == 'c') c.cells = atoll(o.arg);
-		else if (ch == 'r') c.min_run = atoi(o.arg); else if (ch == 'm') c.max_ivl = atol(o.arg); else if (ch == 'H') only = o.arg;
+		else if (ch == 'r') c.min_run = atoi(o.arg); else if (ch == 'm') c.max_ivl = atol(o.arg); else if (ch == 'U') c.uniq = 0; else if (ch == 'S') c.one_sided = atoi(o.arg); else if (ch == 'X') c.wide = atol(o.arg); else if (ch == 'i') c.win_id = atof(o.arg); else if (ch == 'g') c.gap_id = atof(o.arg); else if (ch == 'H') only = o.arg;
 	}
 	if (!asm_tsv || !lift_fn || !lens_fn || !bed_fn) {
 		fprintf(stderr, "Usage: ropebwt3 regsnp [options] -a asm.tsv -L panel.lift -l panel.len.txt -b regions.bed\n");
@@ -544,6 +648,11 @@ int main_regsnp(int argc, char *argv[])
 		fprintf(stderr, "  -o STR   output prefix [regsnp]    -t INT threads [4]    -w INT flank for anchors [50000]\n");
 		fprintf(stderr, "  -r INT   chain anchors needed on each side [3]    -c INT ksw2 cell cap [4e8]    -H STR only these haplotypes (comma list)\n");
 		fprintf(stderr, "  -m INT   longest haplotype interval [1000000]\n");
+		fprintf(stderr, "  -U       keep lift anchors that are not unique in the carrier (default: drop them)\n");
+		fprintf(stderr, "  -S INT   also accept >= INT chain anchors on one side with >= 1 on the other [0 = off]\n");
+		fprintf(stderr, "  -i FLOAT diverged-block mask: 100-bp windows below this identity are not aligned [0.85; 0 = off]\n");
+		fprintf(stderr, "  -g FLOAT ... and between-anchor gaps below this identity [0.80]\n");
+		fprintf(stderr, "  -X INT   retry cells without a run on a side with this flank window [0 = off]\n");
 		return 1;
 	}
 	T0 = rs_now();
@@ -592,7 +701,10 @@ int main_regsnp(int argc, char *argv[])
 	}
 	L.c = &c, L.lf = lf;
 	c.pts = (rs_pts_t*)calloc(c.n_hap * c.n_chr, sizeof(rs_pts_t));
-	kt_for(n_threads, rs_load_pts, &L, (long)c.n_hap * c.n_chr);
+	c.n_drop_c = (int64_t*)calloc(c.n_hap, 8); c.n_drop_r = (int64_t*)calloc(c.n_hap, 8); c.n_kept = (int64_t*)calloc(c.n_hap, 8);
+	kt_for(n_threads, rs_load_pts, &L, (long)c.n_hap);
+	{ int64_t a1 = 0, a2 = 0, a3 = 0; for (i = 0; i < c.n_hap; ++i) a1 += c.n_kept[i], a2 += c.n_drop_c[i], a3 += c.n_drop_r[i];
+	  fprintf(stderr, "[M::regsnp] same-chromosome lift anchors kept %ld; dropped: carrier position with > 1 reference position %ld, reference position > 1x in the carrier %ld\n", (long)a1, (long)a2, (long)a3); }
 	Tload = rs_now() - T0;
 	fprintf(stderr, "[M::regsnp] %d haplotypes, %d regions, %d chromosomes; load %.2f s\n", c.n_hap, c.n_reg, c.n_chr, Tload);
 	// run
@@ -601,31 +713,29 @@ int main_regsnp(int argc, char *argv[])
 		c.out_calls = (char**)calloc(n, sizeof(char*)); c.out_ivl = (char**)calloc(n, sizeof(char*)); c.out_cell = (char**)calloc(n, sizeof(char*));
 		c.t_loc = (double*)calloc(n_threads, sizeof(double)); c.t_fetch = (double*)calloc(n_threads, sizeof(double));
 		c.t_aln = (double*)calloc(n_threads, sizeof(double)); c.t_call = (double*)calloc(n_threads, sizeof(double));
+		{
+			char fn[4096];
+			snprintf(fn, sizeof(fn), "%s.calls.tsv", prefix); c.fc = fopen(fn, "w");
+			snprintf(fn, sizeof(fn), "%s.intervals.tsv", prefix); c.fi = fopen(fn, "w");
+			snprintf(fn, sizeof(fn), "%s.cells.tsv", prefix); c.fs = fopen(fn, "w");
+			fprintf(c.fc, "region\tassembly\tchrom\tpos\tref\talt\ttype\tlength\thash\tinserted\n");
+			fprintf(c.fi, "region\tassembly\tchrom\tstart\tend\n");
+			fprintf(c.fs, "region\tassembly\tstatus\torientation\tcontig\tinterval_start\tinterval_end\tleft_run\tright_run\tanchors\tsegments\treplaced\ttoo_big\tcalls_before_clip\tblocks\n");
+			c.done = (uint8_t*)calloc(n, 1); c.n_task = n; c.next_out = 0; pthread_mutex_init(&c.out_lock, 0);
+		}
 		T0 = rs_now();
 		kt_for(n_threads, rs_task, &c, n);
 		Trun = rs_now() - T0;
+		fclose(c.fc); fclose(c.fi); fclose(c.fs);
 		{
-			char fn[4096]; FILE *fc, *fi, *fs; long x; double tl = 0, tf = 0, ta = 0, tc = 0; int64_t bp = 0;
-			snprintf(fn, sizeof(fn), "%s.calls.tsv", prefix); fc = fopen(fn, "w");
-			snprintf(fn, sizeof(fn), "%s.intervals.tsv", prefix); fi = fopen(fn, "w");
-			snprintf(fn, sizeof(fn), "%s.cells.tsv", prefix); fs = fopen(fn, "w");
-			fprintf(fc, "region\tassembly\tchrom\tpos\tref\talt\ttype\tlength\thash\tinserted\n");
-			fprintf(fi, "region\tassembly\tchrom\tstart\tend\n");
-			fprintf(fs, "region\tassembly\tstatus\torientation\tcontig\tinterval_start\tinterval_end\tleft_run\tright_run\tanchors\tsegments\treplaced\ttoo_big\tcalls_before_clip\tblocks\n");
-			for (x = 0; x < n; ++x) {
-				if (c.out_calls[x]) fputs(c.out_calls[x], fc);
-				if (c.out_ivl[x]) fputs(c.out_ivl[x], fi);
-				if (c.out_cell[x]) fputs(c.out_cell[x], fs);
-				free(c.out_calls[x]); free(c.out_ivl[x]); free(c.out_cell[x]);
-			}
-			fclose(fc); fclose(fi); fclose(fs);
+			char fn[4096]; FILE *fs; double tl = 0, tf = 0, ta = 0, tc = 0; int64_t bp = 0;
 			for (i = 0; i < n_threads; ++i) tl += c.t_loc[i], tf += c.t_fetch[i], ta += c.t_aln[i], tc += c.t_call[i];
 			for (i = 0; i < c.n_reg; ++i) bp += c.reg[i].e - c.reg[i].s;
 			snprintf(fn, sizeof(fn), "%s.timing.tsv", prefix); fs = fopen(fn, "w");
 			fprintf(fs, "threads\tregions\thaplotypes\tref_bp\tload_wall_s\trun_wall_s\tlocate_thread_s\tfetch_thread_s\talign_thread_s\tcall_thread_s\n");
 			fprintf(fs, "%d\t%d\t%d\t%ld\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n", n_threads, c.n_reg, c.n_hap, (long)bp, Tload, Trun, tl, tf, ta, tc);
 			fclose(fs);
-			fprintf(stderr, "[M::regsnp] run %.2f s wall; thread-seconds locate %.2f fetch %.2f align %.2f call %.2f\n", Trun, tl, tf, ta, tc);
+			fprintf(stderr, "[M::regsnp] run %.2f s wall; thread-seconds locate %.2f fetch %.2f align %.2f call %.2f; diverged-block mask %ld bp\n", Trun, tl, tf, ta, tc, (long)c.n_masked_bp);
 		}
 	}
 	rb3_lift_destroy(lf);

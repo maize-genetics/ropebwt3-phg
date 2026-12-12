@@ -23,6 +23,7 @@ from common import read_assemblies, read_gff, repeat_mask, revcomp, span, joint_
 ap = argparse.ArgumentParser()
 for x in ("in", "genes", "assemblies", "gff", "out"): ap.add_argument("--" + x, required=True)
 ap.add_argument("--ins-len-tol", type=float, default=0.10)
+ap.add_argument("--dedupe", action="store_true", help="write a site once when overlapping gene regions both hold it (first gene in list order)")
 a = ap.parse_args()
 names = [n for n, f in read_assemblies(a.assemblies)]; nH = len(names)
 genes = [l.split("\t")[0].strip() for l in open(a.genes) if l.strip() and l.split("\t")[0].strip() != "gene"]
@@ -67,7 +68,9 @@ def cds_effect(p, alt, d, R0, R, cpos, cidx):
     if CODE[r] == "*" and CODE[n] != "*": return "stop_lost"
     return "synonymous" if CODE[r] == CODE[n] else "nonsynonymous"
 
-rows = []; G = []; outdir = a.out
+G = []; outdir = a.out; n_rows = 0; seen = set(); n_dup = 0
+so = open(os.path.join(outdir, "sites.tsv"), "w")   # streamed
+so.write("site\tchrom\tpos\tref\talt\ttype\tlength\tins_hashes\tgene\tregion_class\tcds_effect\tin_simple_repeat\tn_alt\tn_ref\tn_missing\tn_other\n")
 iv_out = open(os.path.join(outdir, "aligned_intervals.tsv"), "w"); iv_out.write("gene\tassembly\tstatus\tchrom\tstart\tend\n")
 ha_out = open(os.path.join(outdir, "hap_alleles.tsv"), "w"); ha_out.write("gene\tn_sites\t" + "\t".join(names) + "\n")
 hs_out = gzip.open(os.path.join(outdir, "hap_strings.tsv.gz"), "wt"); hs_out.write("gene\tassembly\tallele_id\tstring\n")
@@ -88,6 +91,7 @@ for g in genes:
         if not h["intervals"]: iv_out.write(f"{g}\t{n}\t{h['status']}\t{chrom}\t.\t.\n")
     keys, alle, hap_rows, keyed = joint_table([h["variants"] for h in H], [h["intervals"] for h in H], a.ins_len_tol)
     ivs = [[(s - R0, e - R0) for s, e in h["intervals"]] for h in H]
+    keep = np.ones(len(keys), bool)
     for ri, k in enumerate(keys):
         carriers = alle[k]; v0 = carriers[0][1]; vx = (v0[0] - R0,) + tuple(v0[1:])
         # annotation
@@ -110,9 +114,13 @@ for g in genes:
         alt = "<INS>" if v0[3] == "INS" else v0[2]
         reps = in_rep(s, e if kd != "I" else s)
         col = hap_rows[ri]
-        rows.append((len(rows), chrom, v0[0] + 1, v0[1], alt, v0[3], length, hashes, g, c, eff, int(reps),
-                     int((col == 1).sum()), int((col == 0).sum()), int((col == -1).sum()), int((col == 2).sum())))
-    G.append(hap_rows)
+        if a.dedupe:
+            sk = (chrom, v0[0], v0[1], alt, v0[3], length)
+            if sk in seen: keep[ri] = False; n_dup += 1; continue
+            seen.add(sk)
+        so.write("\t".join(map(str, (n_rows, chrom, v0[0] + 1, v0[1], alt, v0[3], length, hashes, g, c, eff, int(reps),
+                     int((col == 1).sum()), int((col == 0).sum()), int((col == -1).sum()), int((col == 2).sum())))) + "\n"); n_rows += 1
+    G.append(hap_rows[keep])
     # haplotype allele strings
     ids = {}; out = []
     for j, n in enumerate(names):
@@ -123,7 +131,5 @@ for g in genes:
 iv_out.close(); ha_out.close(); hs_out.close()
 geno = np.concatenate(G) if G else np.zeros((0, nH), np.int8)
 np.savez_compressed(os.path.join(outdir, "geno.npz"), geno=geno, names=np.array(names))
-with open(os.path.join(outdir, "sites.tsv"), "w") as o:
-    o.write("site\tchrom\tpos\tref\talt\ttype\tlength\tins_hashes\tgene\tregion_class\tcds_effect\tin_simple_repeat\tn_alt\tn_ref\tn_missing\tn_other\n")
-    for r in rows: o.write("\t".join(map(str, r)) + "\n")
-print(f"{len(rows)} allele rows, {len(genes)} genes, geno {geno.shape}", file=sys.stderr)
+so.close()
+print(f"{n_rows} allele rows, {len(genes)} genes, geno {geno.shape}; duplicate rows skipped (overlapping regions) {n_dup}", file=sys.stderr)

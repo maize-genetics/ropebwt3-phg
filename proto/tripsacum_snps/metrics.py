@@ -83,8 +83,11 @@ def compare(hA, hB, R0, rep_iv):
     return dict(L=L, n=len(disc), c=c, repbp=repbp, same_seq=same_seq)
 
 # ---------------------------------------------------------------- load
-D = {}
-for g in genes: D[g] = pickle.load(gzip.open(os.path.join(a.__dict__["in"], "genes", g + ".pkl.gz")))
+class _Lazy(dict):   # loads a gene's pickle on access, keeps only the most recent ones (memory bounded at genome scale)
+    def __missing__(self, g):
+        if len(self) > 64: self.clear()
+        v = pickle.load(gzip.open(os.path.join(a.__dict__["in"], "genes", g + ".pkl.gz"))); self[g] = v; return v
+D = _Lazy()
 
 # ---------------------------------------------------------------- a. self check
 P("== a. self check: Florida a against itself ==")
@@ -306,12 +309,15 @@ if a.models:
     section_e(nc, "non-clean models (orf_status repaired; all 1,001 CDS pass the clean definition)")
 
 # ---------------------------------------------------------------- simple-repeat representations, pairwise route, all genes
-ev = mu = 0
+ev = mu = ev2 = mu2 = 0
 for g in genes:
     d = D[g]; R0 = d["R0"]
     haps = [(d["haps"][n].get("hapseq") or "", d["haps"][n]["blocks"], [(v[0] - R0,) + tuple(v[1:]) for v in d["haps"][n]["variants"]]) for n in names]
     e, m, _ = repeat_representations(d["ref"], haps); ev += e; mu += m
+    ivr = [[(x - R0, y - R0) for x, y in d["haps"][n]["intervals"]] for n in names]
+    e, m, _ = repeat_representations(d["ref"], haps, ivs=ivr); ev2 += e; mu2 += m
 P(f"\nsimple-repeat indel events over all pilot genes (pairwise route, 27 haplotypes): {ev}; with > 1 representation: {mu} = {mu / max(1, ev):.4f}")
+P(f"  counting only haplotypes whose window lies inside one aligned interval: {ev2} events; with > 1 representation: {mu2} = {mu2 / max(1, ev2):.4f}")
 
 # ---------------------------------------------------------------- g. chr17_gene_781
 g = "chr17_gene_781"
