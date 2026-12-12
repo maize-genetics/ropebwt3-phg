@@ -164,3 +164,31 @@ one row per distinct non-reference sequence (1 this allele, 2 another); -1 when 
 the region's ordinary rows; alt <DIV>, type DIV, length = reference span, ins_hashes = hash:allele length;
 OUT.div_alleles.tsv holds region, span, hash, allele length, carriers, sequence. In <DIV>-aware checks a block cluster is
 one event and ordinary rows inside its span are not counted.
+
+## How to score another method or species
+
+`run_all.sh` takes every input as an argument (see its header) and writes sites + matrix + a scorecard row. To score a
+different variant caller, convert its output to the per-gene pickles of `align_call.py` (fields per haplotype:
+status, variants `(pos0, ref, alt, type, length, hash, inserted)`, aligned `intervals` (0-based half-open), alignment
+`blocks` `(ref start, hap start, cigar)` and `hapseq`; `asmqc2pickle.py` and `c2pickle.py` are two examples) and run
+merge.py, metrics.py, discordance.py, cds_indels.py and scorecard.py on that directory.
+
+| check | script | input it needs | what it tells |
+|---|---|---|---|
+| self check | metrics.py (a) | the reference as one of the haplotypes | false calls and unaligned bases on identical sequence |
+| rebuild | metrics.py (a2), rebuild.py, div_checks.py | pickles with blocks + hapseq; <DIV> side file | calls + reference spell each haplotype exactly |
+| parent vs gametes | metrics.py (b), discordance.py | a parent assembled as two copies plus gametes of it (here T007) | discordance per kb, by class, clustered genes |
+| sister gametes | metrics.py (c), discordance.py | >= 3 gametes of one diploid plant (here T020) | two of three identical, closest pair per kb |
+| presence / aligned share | metrics.py (d) | haplotype list; which are full assemblies (here all but T066p) | aligned and present share per haplotype |
+| coding classes, pi, piN/piS | metrics.py (e), gene_models.py | GFF gene models; optional zea_shared table | annotation counts, pi by class, start/splice changes |
+| CDS indels in frame | cds_indels.py, cds_indel_diff.py | gene models; plant grouping of haplotypes | in-frame share, private vs shared across plants |
+| repeat representations | metrics.py | — | identical local sequence called the same way |
+| large-insertion consistency | ins_consistency.py | — | same insertion called at different positions |
+| masked blocks real? | masked_blocks.py | sister gametes | identity of masked sequence in sisters |
+| TE marks, slippage, spectrum | biochecks.py | merged run; plant grouping | TSD/TIR/LTR at large events, repeat-unit changes, CpG C>T |
+| UMR vs gene classes | class_stats.py | UMR (or any regulatory) BED, GFF | aligned share, pi, gamete discordance per class |
+| orthology of fallback copies | fb_orthology.py | regsnp cells/calls/intervals, regions in genome order | location consistent with neighbouring copies |
+
+Species-specific names (reference, full assemblies, truth-set parents and gametes, one-haplotype-per-plant set, plant
+grouping) are in `common.py` (REF, T066, ONE_PER_PLANT), `discordance.py`, `metrics.py`, `cds_indels.py` and
+`biochecks.py`; change them for another panel. Every cut-off is a first choice listed in the scripts' headers.

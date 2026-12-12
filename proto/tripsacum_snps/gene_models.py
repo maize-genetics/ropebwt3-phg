@@ -8,15 +8,17 @@ import argparse, gzip, os, pickle, sys, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import read_gff, cds_seq, model_check
 ap = argparse.ArgumentParser()
-for x in ("in", "genes", "gff", "sharing", "out"): ap.add_argument("--" + x, required=True)
+for x in ("in", "genes", "gff", "out"): ap.add_argument("--" + x, required=True)
+ap.add_argument("--sharing", default="", help="table with gene and zea_shared columns (optional; NA without it)")
 ap.add_argument("--show", default="chr17_gene_781"); ap.add_argument("--n-random", type=int, default=8)
 a = ap.parse_args()
 genes = [l.split("\t")[0].strip() for l in open(a.genes) if l.strip() and l.split("\t")[0].strip() != "gene"]
 GFF = read_gff(a.gff, set(genes))
 zea = {}
-f = open(a.sharing); h = f.readline().rstrip("\n").split("\t")
-for l in f:
-    x = l.rstrip("\n").split("\t"); zea[x[0]] = x[h.index("zea_shared")]
+if a.sharing:
+    f = open(a.sharing); h = f.readline().rstrip("\n").split("\t")
+    for l in f:
+        x = l.rstrip("\n").split("\t"); zea[x[0]] = x[h.index("zea_shared")]
 mrna_status = {}
 for l in open(a.gff):
     f_ = l.split("\t")

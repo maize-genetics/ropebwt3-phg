@@ -121,7 +121,7 @@ typedef struct {
 	int64_t *loc_I0, *loc_I1; const rs_faie_t **loc_e; char **preH; int64_t *preL;
 	char **rseq; int64_t *rlen; // reference chromosomes in memory (index = chromosome of c->chr)
 	int skip_ident, direct_snp, verify_snp, reuse, memo, fallback; int64_t n_fb; int64_t n_ident, n_direct, n_verify, n_verify_same, n_reuse, n_cells_aligned;
-	FILE *fv, *fj, *fg, *fd; char **out_div; int div; int64_t n_site; char **out_sites; int8_t **out_geno; int64_t *out_nrow; double *t_joint;
+	FILE *fv, *fj, *fg, *fd; char **out_div; int div; double div_frac; int64_t div_split, n_div_cut; int64_t n_site; char **out_sites; int8_t **out_geno; int64_t *out_nrow; double *t_joint;
 } rs_ctx_t;
 
 static int rs_cmp_pt(const void *a, const void *b)
@@ -160,7 +160,7 @@ static void rs_op_push(rs_ops_t *o, char op, int64_t len)
 static inline uint8_t rs_nt4(char c) { return c == 'A'? 0 : c == 'C'? 1 : c == 'G'? 2 : c == 'T'? 3 : 4; }
 static inline int64_t rs_gapcost(int64_t l) { int64_t c1 = RS_GO1 + RS_GE1 * l, c2 = RS_GO2 + RS_GE2 * l; return l <= 0? 0 : c1 < c2? c1 : c2; }
 
-static int rs_g_skip_ident = 0, rs_g_direct = 0, rs_g_verify = 0, rs_g_narrow = 0; static int64_t rs_g_n_narrow = 0, rs_g_n_wide = 0, rs_g_n_swap = 0; static int rs_g_swap = 0;
+static int rs_g_seed_depth = 1; static int rs_g_skip_ident = 0, rs_g_direct = 0, rs_g_verify = 0, rs_g_narrow = 0; static int64_t rs_g_n_narrow = 0, rs_g_n_wide = 0, rs_g_n_swap = 0; static int rs_g_swap = 0;
 static int64_t rs_g_n_ident = 0, rs_g_n_direct = 0, rs_g_n_ver = 0, rs_g_n_ver_same = 0;
 static FILE *rs_g_vfp = 0; static pthread_mutex_t rs_g_vlock = PTHREAD_MUTEX_INITIALIZER;
 // equal-length segments with at most 3 substitutions, no two within 10 bp (first choice, uncalibrated): 1 and the
@@ -310,7 +310,7 @@ static void rs_gap(const char *R, int64_t lr, const char *A, int64_t la, int64_t
 	rs_pt_t *pr;
 	if (ret == 2) { ++*n_rep; return; }
 	if (ret == 1) return;
-	if (depth == 0) {
+	if (depth < rs_g_seed_depth) {
 		nr_ = rs_kmers(R, lr, &kr); na_ = rs_kmers(A, la, &ka);
 		pr = (rs_pt_t*)malloc((nr_ < na_? nr_ : na_) * sizeof(rs_pt_t) + 16);
 		for (i = j = 0; i < nr_ && j < na_;) {
@@ -331,10 +331,10 @@ static void rs_gap(const char *R, int64_t lr, const char *A, int64_t la, int64_t
 			for (k = 0; k < m; ++k) {
 				int64_t ar = pr[ch[k]].r, ah = pr[ch[k]].c;
 				if (ar < pr_r || ah < pr_h) continue; // overlapping seed
-				rs_gap(R + pr_r, ar - pr_r, A + pr_h, ah - pr_h, cells, o, 1, n_rep, n_big, big_lr, big_la);
+				rs_gap(R + pr_r, ar - pr_r, A + pr_h, ah - pr_h, cells, o, depth + 1, n_rep, n_big, big_lr, big_la);
 				rs_op_push(o, '=', RS_SK); pr_r = ar + RS_SK, pr_h = ah + RS_SK;
 			}
-			rs_gap(R + pr_r, lr - pr_r, A + pr_h, la - pr_h, cells, o, 1, n_rep, n_big, big_lr, big_la);
+			rs_gap(R + pr_r, lr - pr_r, A + pr_h, la - pr_h, cells, o, depth + 1, n_rep, n_big, big_lr, big_la);
 			free(ch); free(tails); free(pr);
 			return;
 		}
@@ -1006,10 +1006,79 @@ static int64_t rs_hpos(const rs_res_t *r, int64_t pos) // haplotype index of the
 	return -1;
 }
 static int rs_cmp_span(const void *a, const void *b) { const int64_t *x = (const int64_t*)a, *y = (const int64_t*)b; return x[0] < y[0]? -1 : x[0] > y[0]; }
+static int rs_edit_le(const char *a, int64_t la, const char *b, int64_t lb, int64_t k) // banded Levenshtein: distance <= k ?
+{
+	int64_t i, j, *prev, *cur, INF = k + 1; int ok;
+	if ((la > lb? la - lb : lb - la) > k) return 0;
+	prev = (int64_t*)malloc((lb + 1) * 8); cur = (int64_t*)malloc((lb + 1) * 8);
+	for (j = 0; j <= lb; ++j) prev[j] = j <= k? j : INF;
+	for (i = 1; i <= la; ++i) {
+		int64_t lo = i - k > 1? i - k : 1, hi = i + k < lb? i + k : lb, mn = INF;
+		cur[0] = i <= k? i : INF;
+		for (j = 1; j < lo; ++j) cur[j] = INF;
+		for (j = lo; j <= hi; ++j) {
+			int64_t v = prev[j - 1] + (a[i - 1] != b[j - 1]);
+			if (prev[j] + 1 < v) v = prev[j] + 1;
+			if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
+			cur[j] = v > INF? INF : v; if (v < mn) mn = v;
+		}
+		for (j = hi + 1; j <= lb; ++j) cur[j] = INF;
+		if (mn > k) { free(prev); free(cur); return 0; }
+		{ int64_t *t = prev; prev = cur; cur = t; }
+	}
+	ok = prev[lb] <= k; free(prev); free(cur);
+	return ok;
+}
+static int64_t rs_div_one(const rs_ctx_t *c, int ri, rs_res_t *res, int64_t s0, int64_t e0, rs_str_t *ss, rs_str_t *sd, int8_t **G_, int64_t nrow)
+{
+	const rs_reg_t *g = &c->reg[ri]; int64_t i, j; int h, na = 0, code[64], ac[64], grp[64], ng = 0, gid[64], rep[64];
+	char *aseq[64]; int64_t alen[64]; const char *ref = 0; int8_t *G = *G_;
+	for (h = 0; h < c->n_hap; ++h) { // allele per haplotype: -1 edges not aligned, 0 reference, >= 1 allele index + 1
+		const rs_res_t *r = &res[h]; int64_t qa, qb, L; const char *hs;
+		code[h] = -1;
+		if (h == c->ref_idx) { code[h] = 0; continue; }   // the reference carries the reference sequence by definition
+		if (!r->H || s0 - 1 < r->rL || e0 >= r->rL + r->lR) continue;
+		if (!ref) ref = r->R + (s0 - r->rL);
+		qa = rs_hpos(r, s0 - 1); qb = rs_hpos(r, e0);
+		if (qa < 0 || qb < 0 || qb <= qa) continue;
+		hs = r->H + qa + 1; L = qb - qa - 1;
+		if (L == e0 - s0 && memcmp(hs, r->R + (s0 - r->rL), L) == 0) { code[h] = 0; continue; }
+		for (i = 0; i < na; ++i) if (alen[i] == L && memcmp(aseq[i], hs, L) == 0) break;
+		if (i == na && na < 64) aseq[na] = (char*)hs, alen[na] = L, ac[na] = 0, ++na;
+		if (i < 64) code[h] = (int)i + 1, ac[i]++;
+	}
+	// groups: single linkage at edit distance <= max(2, frac x longer length) (-E); off: one group per sequence
+	for (i = 0; i < na; ++i) grp[i] = (int)i;
+	if (c->div_frac > 0)
+		for (i = 0; i < na; ++i) for (j = i + 1; j < na; ++j) {
+			int64_t mx = alen[i] > alen[j]? alen[i] : alen[j], k = (int64_t)(c->div_frac * mx); if (k < 2) k = 2;
+			if (grp[i] != grp[j] && rs_edit_le(aseq[i], alen[i], aseq[j], alen[j], k)) { int gi = grp[i], gj = grp[j], z; for (z = 0; z < na; ++z) if (grp[z] == gj) grp[z] = gi; }
+		}
+	for (i = 0; i < na; ++i) { int z; for (z = 0; z < ng; ++z) if (gid[z] == grp[i]) break; if (z == ng) gid[ng] = grp[i], rep[ng] = (int)i, ++ng; else if (ac[i] > ac[rep[z]]) rep[z] = (int)i; }
+	for (j = 0; j < ng; ++j) { // one row per group, represented by its most frequent member
+		int64_t nalt = 0, nref = 0, nmis = 0, noth = 0; int r_ = rep[j], nm = 0; uint64_t hv = rs_fnv(aseq[r_], alen[r_]) & 0xffffffffffffULL;
+		for (i = 0; i < na; ++i) if (grp[i] == gid[j]) ++nm;
+		G = (int8_t*)realloc(G, (nrow + 1) * c->n_hap);
+		for (h = 0; h < c->n_hap; ++h) {
+			int8_t gt = code[h] < 0? -1 : code[h] == 0? 0 : grp[code[h] - 1] == gid[j]? 1 : 2;
+			G[nrow * c->n_hap + h] = gt;
+			if (gt == 1) ++nalt; else if (gt == 0) ++nref; else if (gt == -1) ++nmis; else ++noth;
+		}
+		rs_printf(ss, "%s\t%ld\t%c\t<DIV>\tDIV\t%ld\t%012llx:%ld:%d\t%s\t%ld\t%ld\t%ld\t%ld\n", g->chrom, (long)s0 + 1, ref? ref[0] : 'N', (long)(e0 - s0),
+				  (unsigned long long)hv, (long)alen[r_], nm, g->name, (long)nalt, (long)nref, (long)nmis, (long)noth);
+		for (i = 0; i < na; ++i) if (grp[i] == gid[j]) {
+			rs_printf(sd, "%s\t%s\t%ld\t%ld\t%012llx\t%ld\t%d\t%012llx\t", g->name, g->chrom, (long)s0 + 1, (long)e0, (unsigned long long)(rs_fnv(aseq[i], alen[i]) & 0xffffffffffffULL), (long)alen[i], ac[i], (unsigned long long)hv);
+			rs_puts(sd, aseq[i], alen[i]); rs_puts(sd, "\n", 1);
+		}
+		++nrow;
+	}
+	*G_ = G;
+	return nrow;
+}
 static int64_t rs_div(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, rs_str_t *sd, int8_t **G_, int64_t nrow0)
 {
-	const rs_reg_t *g = &c->reg[ri]; int64_t n = 0, i, k, ncl = 0, nrow = nrow0; int h;
-	int64_t (*sp)[2], (*cl)[2]; int8_t *G = *G_;
+	int64_t n = 0, i, k, ncl = 0, nrow = nrow0; int h;
+	int64_t (*sp)[2], (*cl)[2];
 	for (h = 0; h < c->n_hap; ++h) n += res[h].nms;
 	if (n == 0) return nrow;
 	sp = (int64_t(*)[2])malloc(n * sizeof(*sp)); cl = (int64_t(*)[2])malloc(n * sizeof(*cl));
@@ -1020,42 +1089,45 @@ static int64_t rs_div(const rs_ctx_t *c, int ri, rs_res_t *res, rs_str_t *ss, rs
 		else cl[ncl][0] = sp[i][0], cl[ncl][1] = sp[i][1], ++ncl;
 	}
 	for (k = 0; k < ncl; ++k) {
-		int64_t s0 = cl[k][0], e0 = cl[k][1], na = 0; int code[64]; char *aseq[64]; int64_t alen[64]; int ac[64];
-		const char *ref = 0;
-		for (h = 0; h < c->n_hap; ++h) { // allele per haplotype: -1 edges not aligned, 0 reference, >= 1 allele index + 1
-			const rs_res_t *r = &res[h]; int64_t qa, qb, L; const char *hs;
-			code[h] = -1;
-			if (h == c->ref_idx) { code[h] = 0; continue; }   // the reference carries the reference sequence by definition
-			if (!r->H || s0 - 1 < r->rL || e0 >= r->rL + r->lR) continue;
-			if (!ref) ref = r->R + (s0 - r->rL);
-			qa = rs_hpos(r, s0 - 1); qb = rs_hpos(r, e0);
-			if (qa < 0 || qb < 0 || qb <= qa) continue;
-			hs = r->H + qa + 1; L = qb - qa - 1;
-			if (L == e0 - s0 && memcmp(hs, r->R + (s0 - r->rL), L) == 0) { code[h] = 0; continue; }
-			for (i = 0; i < na; ++i) if (alen[i] == L && memcmp(aseq[i], hs, L) == 0) break;
-			if (i == na && na < 64) aseq[na] = (char*)hs, alen[na] = L, ac[na] = 0, ++na;
-			if (i < 64) code[h] = (int)i + 1, ac[i]++;
-		}
-		for (i = 0; i < na; ++i) { // one row per distinct non-reference sequence
-			int64_t nalt = 0, nref = 0, nmis = 0, noth = 0; uint64_t hv = rs_fnv(aseq[i], alen[i]) & 0xffffffffffffULL;
-			G = (int8_t*)realloc(G, (nrow + 1) * c->n_hap);
+		int64_t s0 = cl[k][0], e0 = cl[k][1], L = e0 - s0, x, cur;
+		if (c->div_split > 0 && L > 2 * c->div_split) {
+			// cut where every haplotype with an alignment here has =/X columns for >= div_split bp (run midpoints)
+			uint8_t *all = (uint8_t*)malloc(L), *msk = (uint8_t*)calloc(L, 1); int nal = 0;
+			memset(all, 1, L);
 			for (h = 0; h < c->n_hap; ++h) {
-				int8_t gt = code[h] < 0? -1 : code[h] == 0? 0 : code[h] == i + 1? 1 : 2;
-				G[nrow * c->n_hap + h] = gt;
-				if (gt == 1) ++nalt; else if (gt == 0) ++nref; else if (gt == -1) ++nmis; else ++noth;
+				const rs_res_t *r = &res[h]; int64_t rr, q;
+				if (!r->H || h == c->ref_idx) continue;
+				{ uint8_t *on = (uint8_t*)calloc(L, 1); int64_t kk;
+				  for (kk = 0, rr = r->rL, q = 0; kk < r->ops.n; ++kk) {
+					char op = r->ops.a[kk].op; int64_t len = r->ops.a[kk].len, z;
+					if (op == '=' || op == 'X') { for (z = 0; z < len; ++z) if (rr + z >= s0 && rr + z < e0) on[rr + z - s0] = 1; rr += len; }
+					else if (op == 'D' || op == 'U') rr += len;
+					if (rr >= e0) break;
+				  }
+				  for (x = 0; x < L; ++x) all[x] &= on[x];
+				  free(on); ++nal; }
+				for (i = 0; i < r->nms; ++i) for (x = r->ms[i][0] > s0? r->ms[i][0] : s0; x < (r->ms[i][1] < e0? r->ms[i][1] : e0); ++x) msk[x - s0] = 1;
 			}
-			rs_printf(ss, "%s\t%ld\t%c\t<DIV>\tDIV\t%ld\t%012llx:%ld\t%s\t%ld\t%ld\t%ld\t%ld\n", g->chrom, (long)s0 + 1, ref? ref[0] : 'N', (long)(e0 - s0),
-					  (unsigned long long)hv, (long)alen[i], g->name, (long)nalt, (long)nref, (long)nmis, (long)noth);
-			rs_printf(sd, "%s\t%s\t%ld\t%ld\t%012llx\t%ld\t%d\t", g->name, g->chrom, (long)s0 + 1, (long)e0, (unsigned long long)hv, (long)alen[i], ac[i]);
-			rs_puts(sd, aseq[i], alen[i]); rs_puts(sd, "\n", 1);
-			++nrow;
-		}
+			cur = s0;
+			for (x = 0; x < L;) {
+				int64_t y = x;
+				if (!all[x]) { ++x; continue; }
+				while (y < L && all[y]) ++y;
+				if (y - x >= c->div_split && x > 0 && y < L) { // cut at the middle of the shared aligned run
+					int64_t cut = s0 + (x + y) / 2, z, any = 0;
+					for (z = cur - s0; z < cut - s0; ++z) if (msk[z]) { any = 1; break; }
+					if (any) nrow = rs_div_one(c, ri, res, cur, cut, ss, sd, G_, nrow);
+					cur = cut; __atomic_add_fetch((int64_t*)&c->n_div_cut, 1, __ATOMIC_RELAXED);
+				}
+				x = y;
+			}
+			{ int64_t z, any = 0; for (z = cur - s0; z < L; ++z) if (msk[z]) { any = 1; break; } if (any) nrow = rs_div_one(c, ri, res, cur, e0, ss, sd, G_, nrow); }
+			free(all); free(msk); (void)nal;
+		} else nrow = rs_div_one(c, ri, res, s0, e0, ss, sd, G_, nrow);
 	}
 	free(sp); free(cl);
-	*G_ = G;
 	return nrow;
 }
-
 static void rs_res_free(rs_res_t *r)
 {
 	int64_t i;
@@ -1195,13 +1267,13 @@ int main_regsnp(int argc, char *argv[])
 	rs_ctx_t c; rb3_lift_t *lf; rs_load_t L; double T0, Tload, Trun; char line[8192];
 	FILE *fp;
 	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80;
-	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MWfD", 0)) >= 0) {
+	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MWfDE:Z:G:", 0)) >= 0) {
 		if (ch == 'a') asm_tsv = o.arg; else if (ch == 'L') lift_fn = o.arg; else if (ch == 'l') lens_fn = o.arg;
 		else if (ch == 'b') bed_fn = o.arg; else if (ch == 'o') prefix = o.arg; else if (ch == 't') n_threads = atoi(o.arg);
 		else if (ch == 'F') fai_dir = o.arg; else if (ch == 'w') c.flank = atol(o.arg); else if (ch == 'c') c.cells = atoll(o.arg);
 		else if (ch == 'r') c.min_run = atoi(o.arg); else if (ch == 'm') c.max_ivl = atol(o.arg); else if (ch == 'U') c.uniq = 0; else if (ch == 'S') c.one_sided = atoi(o.arg); else if (ch == 'X') c.wide = atol(o.arg); else if (ch == 'i') c.win_id = atof(o.arg); else if (ch == 'g') c.gap_id = atof(o.arg);
 		else if (ch == 'p') prefetch = 1; else if (ch == 'K') c.skip_ident = 1; else if (ch == 'Q') c.direct_snp = 1; else if (ch == 'Y') c.verify_snp = 1;
-		else if (ch == 'R') c.reuse = 1; else if (ch == 'J') joint_out = 1; else if (ch == 'N') no_hap_out = 1; else if (ch == 'B') rs_g_narrow = atoi(o.arg); else if (ch == 'M') c.memo = 1; else if (ch == 'W') rs_g_swap = 1; else if (ch == 'f') c.fallback = 1; else if (ch == 'D') c.div = 1; else if (ch == 'H') only = o.arg;
+		else if (ch == 'R') c.reuse = 1; else if (ch == 'J') joint_out = 1; else if (ch == 'N') no_hap_out = 1; else if (ch == 'B') rs_g_narrow = atoi(o.arg); else if (ch == 'M') c.memo = 1; else if (ch == 'W') rs_g_swap = 1; else if (ch == 'f') c.fallback = 1; else if (ch == 'D') c.div = 1; else if (ch == 'E') c.div_frac = atof(o.arg); else if (ch == 'Z') c.div_split = atol(o.arg); else if (ch == 'G') rs_g_seed_depth = atoi(o.arg); else if (ch == 'H') only = o.arg;
 	}
 	if (!asm_tsv || !lift_fn || !lens_fn || !bed_fn) {
 		fprintf(stderr, "Usage: ropebwt3 regsnp [options] -a asm.tsv -L panel.lift -l panel.len.txt -b regions.bed\n");
@@ -1220,6 +1292,9 @@ int main_regsnp(int argc, char *argv[])
 		fprintf(stderr, "  -K       skip ksw2 for byte-identical segments   -Q emit equal-length segments with <= 3 isolated substitutions directly\n");
 		fprintf(stderr, "  -Y       verify -Q against ksw2 (ksw2 result used; PREFIX.snp_verify.tsv)   -R reuse alignments of identical haplotypes in a region\n");
 		fprintf(stderr, "  -J       write the joint table PREFIX.sites.tsv and PREFIX.geno.npy (int8 rows x haplotypes)   -N no per-haplotype outputs\n");
+		fprintf(stderr, "  -E FLOAT with -D: group <DIV> alleles by single linkage at edit distance <= max(2, FLOAT x length) [0 = off]\n");
+		fprintf(stderr, "  -G INT   levels of unique 21-mer seeding inside gaps too big for one alignment [1]\n");
+		fprintf(stderr, "  -Z INT   with -D: cut block clusters at runs of >= INT bp aligned (=/X) in every haplotype [0 = off]\n");
 		fprintf(stderr, "  -D with -J: masked diverged blocks as <DIV> allele rows (one per distinct sequence per block cluster; PREFIX.div_alleles.tsv)\n");
 		fprintf(stderr, "  -f fallback for cells without a lift run: pairwise-unique 31-mers in a window from the nearest lift anchors\n");
 		fprintf(stderr, "  -M reuse between-anchor gap alignments of identical segments within a region\n");
@@ -1305,7 +1380,7 @@ int main_regsnp(int argc, char *argv[])
 				fprintf(c.fj, "site\tchrom\tpos\tref\talt\ttype\tlength\tins_hashes\tregion\tn_alt\tn_ref\tn_missing\tn_other\n");
 				snprintf(fn, sizeof(fn), "%s.geno.npy", prefix); c.fg = fopen(fn, "wb");
 				memset(hdr, ' ', 128); fwrite(hdr, 1, 128, c.fg);   // header written at the end, when the row count is known
-				if (c.div) { snprintf(fn, sizeof(fn), "%s.div_alleles.tsv", prefix); c.fd = fopen(fn, "w"); fprintf(c.fd, "region\tchrom\tstart\tend\thash\tallele_len\tcarriers\tsequence\n"); }
+				if (c.div) { snprintf(fn, sizeof(fn), "%s.div_alleles.tsv", prefix); c.fd = fopen(fn, "w"); fprintf(c.fd, "region\tchrom\tstart\tend\thash\tallele_len\tcarriers\tgroup\tsequence\n"); }
 				snprintf(fn, sizeof(fn), "%s.geno.names", prefix); fn2 = fopen(fn, "w");
 				for (i = 0; i < c.n_hap; ++i) fprintf(fn2, "%s\n", c.hap[i]);
 				fclose(fn2);
@@ -1347,8 +1422,8 @@ int main_regsnp(int argc, char *argv[])
 			fprintf(stderr, "[M::regsnp] run %.2f s wall (reference load %.2f, locate %.2f, prefetch %.2f); thread-seconds locate %.2f fetch %.2f align %.2f call %.2f joint %.2f; diverged-block mask %ld bp\n",
 					Trun, Tref, Tloc, Tpre, tl, tf, ta, tc, tj, (long)c.n_masked_bp);
 			{ int b; fprintf(stderr, "[M::regsnp] ksw2 calls/thread-s by lr+la: "); for (b = 0; b < 8; ++b) fprintf(stderr, "%s:%ld/%.1f ", (const char*[]){"<200","<500","<1k","<2k","<5k","<10k","<50k",">=50k"}[b], (long)rs_g_ksw_n[b], rs_g_ksw_t[b]); fprintf(stderr, "\n"); }
-			fprintf(stderr, "[M::regsnp] identical segments skipped %ld; direct-SNP segments %ld; verified %ld (same as ksw2 %ld); alignments reused %ld; joint sites %ld; narrow band kept %ld, redone in the full band %ld; gaps reused from the region memo %ld; swapped %ld; fallback-located cells %ld\n",
-					(long)rs_g_n_ident, (long)rs_g_n_direct, (long)rs_g_n_ver, (long)rs_g_n_ver_same, (long)c.n_reuse, (long)c.n_site, (long)rs_g_n_narrow, (long)rs_g_n_wide, (long)rs_g_n_memo, (long)rs_g_n_swap, (long)c.n_fb);
+			fprintf(stderr, "[M::regsnp] identical segments skipped %ld; direct-SNP segments %ld; verified %ld (same as ksw2 %ld); alignments reused %ld; joint sites %ld; narrow band kept %ld, redone in the full band %ld; gaps reused from the region memo %ld; swapped %ld; fallback-located cells %ld; <DIV> cluster cuts %ld\n",
+					(long)rs_g_n_ident, (long)rs_g_n_direct, (long)rs_g_n_ver, (long)rs_g_n_ver_same, (long)c.n_reuse, (long)c.n_site, (long)rs_g_n_narrow, (long)rs_g_n_wide, (long)rs_g_n_memo, (long)rs_g_n_swap, (long)c.n_fb, (long)c.n_div_cut);
 		}
 	}
 	rb3_lift_destroy(lf);
