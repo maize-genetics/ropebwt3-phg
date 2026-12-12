@@ -120,7 +120,7 @@ typedef struct {
 	int phase;                 // 0: single pass; 1: locate only; 3: align+call with prefetched sequence
 	int64_t *loc_I0, *loc_I1; const rs_faie_t **loc_e; char **preH; int64_t *preL;
 	char **rseq; int64_t *rlen; // reference chromosomes in memory (index = chromosome of c->chr)
-	int skip_ident, direct_snp, verify_snp, reuse, memo, fallback; int64_t n_fb; int64_t n_ident, n_direct, n_verify, n_verify_same, n_reuse, n_cells_aligned;
+	int skip_ident, direct_snp, verify_snp, reuse, memo, fallback, mask_mode; double mask_rate, mask_gap_rate; int64_t n_fb; int64_t n_ident, n_direct, n_verify, n_verify_same, n_reuse, n_cells_aligned;
 	FILE *fv, *fj, *fg, *fd; char **out_div; int div; double div_frac; int64_t div_split, n_div_cut; int64_t n_site; char **out_sites; int8_t **out_geno; int64_t *out_nrow; double *t_joint;
 } rs_ctx_t;
 
@@ -698,6 +698,27 @@ static void rs_hap(rs_ctx_t *c, int ri, int h, int tid, rs_cache_t *cache, rs_re
 			}
 			pe = (int64_t*)calloc(LR + 1, 8); pd = (int64_t*)calloc(LR + 1, 8);
 			for (x = 0; x < LR; ++x) pe[x + 1] = pe[x] + eq[x], pd[x + 1] = pd[x] + den[x];
+			if (c->mask_mode == 2) { // -y 2: events per aligned column; an event = a mismatch or one gap opening (any length)
+				int32_t *al = (int32_t*)calloc(LR + 1, 4), *evn = (int32_t*)calloc(LR + 1, 4); int64_t *pa = (int64_t*)calloc(LR + 1, 8), *pv = (int64_t*)calloc(LR + 1, 8), r2 = 0;
+				for (k = 0; k < ops.n; ++k) {
+					char op = ops.a[k].op; int64_t len = ops.a[k].len;
+					if (op == '=') { for (x = 0; x < len; ++x) al[r2 + x] = 1; r2 += len; }
+					else if (op == 'X') { for (x = 0; x < len; ++x) al[r2 + x] = 1, evn[r2 + x] = 1; r2 += len; }
+					else if (op == 'D') { evn[r2] += 1; r2 += len; }
+					else if (op == 'U') r2 += len;
+					else if (op == 'I') evn[r2 > 0? r2 - 1 : 0] += 1;
+				}
+				for (x = 0; x < LR; ++x) pa[x + 1] = pa[x] + al[x], pv[x + 1] = pv[x] + evn[x];
+				for (x = 0; x + 100 <= LR; ++x) {
+					int64_t A_ = pa[x + 100] - pa[x], V_ = pv[x + 100] - pv[x];
+					if (A_ >= 50 && V_ >= c->mask_rate * A_) { for (y = x; y < x + 100; ++y) mk[y] = 1; }
+				}
+				for (k = 0; k < nsg; ++k) {
+					int64_t A_ = pa[sg[k][1]] - pa[sg[k][0]], V_ = pv[sg[k][1]] - pv[sg[k][0]];
+					if (A_ >= 20 && V_ >= c->mask_gap_rate * A_) for (y = sg[k][0]; y < sg[k][1]; ++y) mk[y] = 1;
+				}
+				free(al); free(evn); free(pa); free(pv);
+			} else {
 			for (x = 0; x + 100 <= LR; ++x) {
 				int64_t E = pe[x + 100] - pe[x], Dn = pd[x + 100] - pd[x];
 				if (Dn >= 50 && E < c->win_id * Dn) { for (y = x; y < x + 100; ++y) mk[y] = 1; }
@@ -705,6 +726,7 @@ static void rs_hap(rs_ctx_t *c, int ri, int h, int tid, rs_cache_t *cache, rs_re
 			for (k = 0; k < nsg; ++k) {
 				int64_t E = pe[sg[k][1]] - pe[sg[k][0]], Dn = pd[sg[k][1]] - pd[sg[k][0]];
 				if (Dn >= 20 && E < c->gap_id * Dn) for (y = sg[k][0]; y < sg[k][1]; ++y) mk[y] = 1;
+			}
 			}
 			for (x = 0; x < LR; ++x) if (mk[x]) {
 				if (nm == mm) { mm = mm? mm * 2 : 1024; mask = (int64_t*)realloc(mask, mm * 8); }
@@ -1266,14 +1288,14 @@ int main_regsnp(int argc, char *argv[])
 	const char *asm_tsv = 0, *lift_fn = 0, *lens_fn = 0, *bed_fn = 0, *prefix = "regsnp", *fai_dir = 0, *only = 0;
 	rs_ctx_t c; rb3_lift_t *lf; rs_load_t L; double T0, Tload, Trun; char line[8192];
 	FILE *fp;
-	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80;
-	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MWfDE:Z:G:", 0)) >= 0) {
+	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80, c.mask_mode = 1, c.mask_rate = 0.15, c.mask_gap_rate = 0.20;
+	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MWfDE:Z:G:y:T:", 0)) >= 0) {
 		if (ch == 'a') asm_tsv = o.arg; else if (ch == 'L') lift_fn = o.arg; else if (ch == 'l') lens_fn = o.arg;
 		else if (ch == 'b') bed_fn = o.arg; else if (ch == 'o') prefix = o.arg; else if (ch == 't') n_threads = atoi(o.arg);
 		else if (ch == 'F') fai_dir = o.arg; else if (ch == 'w') c.flank = atol(o.arg); else if (ch == 'c') c.cells = atoll(o.arg);
 		else if (ch == 'r') c.min_run = atoi(o.arg); else if (ch == 'm') c.max_ivl = atol(o.arg); else if (ch == 'U') c.uniq = 0; else if (ch == 'S') c.one_sided = atoi(o.arg); else if (ch == 'X') c.wide = atol(o.arg); else if (ch == 'i') c.win_id = atof(o.arg); else if (ch == 'g') c.gap_id = atof(o.arg);
 		else if (ch == 'p') prefetch = 1; else if (ch == 'K') c.skip_ident = 1; else if (ch == 'Q') c.direct_snp = 1; else if (ch == 'Y') c.verify_snp = 1;
-		else if (ch == 'R') c.reuse = 1; else if (ch == 'J') joint_out = 1; else if (ch == 'N') no_hap_out = 1; else if (ch == 'B') rs_g_narrow = atoi(o.arg); else if (ch == 'M') c.memo = 1; else if (ch == 'W') rs_g_swap = 1; else if (ch == 'f') c.fallback = 1; else if (ch == 'D') c.div = 1; else if (ch == 'E') c.div_frac = atof(o.arg); else if (ch == 'Z') c.div_split = atol(o.arg); else if (ch == 'G') rs_g_seed_depth = atoi(o.arg); else if (ch == 'H') only = o.arg;
+		else if (ch == 'R') c.reuse = 1; else if (ch == 'J') joint_out = 1; else if (ch == 'N') no_hap_out = 1; else if (ch == 'B') rs_g_narrow = atoi(o.arg); else if (ch == 'M') c.memo = 1; else if (ch == 'W') rs_g_swap = 1; else if (ch == 'f') c.fallback = 1; else if (ch == 'D') c.div = 1; else if (ch == 'E') c.div_frac = atof(o.arg); else if (ch == 'Z') c.div_split = atol(o.arg); else if (ch == 'G') rs_g_seed_depth = atoi(o.arg); else if (ch == 'y') c.mask_mode = atoi(o.arg); else if (ch == 'T') c.mask_rate = atof(o.arg); else if (ch == 'H') only = o.arg;
 	}
 	if (!asm_tsv || !lift_fn || !lens_fn || !bed_fn) {
 		fprintf(stderr, "Usage: ropebwt3 regsnp [options] -a asm.tsv -L panel.lift -l panel.len.txt -b regions.bed\n");
@@ -1293,6 +1315,8 @@ int main_regsnp(int argc, char *argv[])
 		fprintf(stderr, "  -Y       verify -Q against ksw2 (ksw2 result used; PREFIX.snp_verify.tsv)   -R reuse alignments of identical haplotypes in a region\n");
 		fprintf(stderr, "  -J       write the joint table PREFIX.sites.tsv and PREFIX.geno.npy (int8 rows x haplotypes)   -N no per-haplotype outputs\n");
 		fprintf(stderr, "  -E FLOAT with -D: group <DIV> alleles by single linkage at edit distance <= max(2, FLOAT x length) [0 = off]\n");
+		fprintf(stderr, "  -y INT   diverged-block mask rule: 1 identity of all columns (indel bases counted) [1]; 2 events per aligned column,\n           an event = a mismatch or one gap opening of any length\n");
+		fprintf(stderr, "  -T FLOAT with -y 2: mask 100-bp windows with >= FLOAT events per aligned column [0.15]; between-anchor gaps at >= 0.20\n");
 		fprintf(stderr, "  -G INT   levels of unique 21-mer seeding inside gaps too big for one alignment [1]\n");
 		fprintf(stderr, "  -Z INT   with -D: cut block clusters at runs of >= INT bp aligned (=/X) in every haplotype [0 = off]\n");
 		fprintf(stderr, "  -D with -J: masked diverged blocks as <DIV> allele rows (one per distinct sequence per block cluster; PREFIX.div_alleles.tsv)\n");

@@ -8,7 +8,7 @@ IMP=/local/workdir/esb33/tripsacum_grits/impute27; O=$IMP/proto_snps; PAN=/local
 GFF=/local/workdir/esb33/tripsacum_grits/phase2/genecad_gff/Td-FL_9056069_6-REFERENCE-PanAnd-2.0a_GeneCAD_final.gff
 W=/home/esb33/ropebwt3-phg-proto; P=$W/proto/tripsacum_snps; D=$O/pilot_c_$LABEL
 mkdir -p $O/c_steps/$LABEL $D
-$W/ropebwt3-dev regsnp -t 16 -a $IMP/snp27v2/assemblies_fasta.tsv -L $PAN/panel.k50_s200.lift -l $PAN/panel.len.txt \
+${BIN:-$W/ropebwt3-dev} regsnp -t 16 -a $IMP/snp27v2/assemblies_fasta.tsv -L $PAN/panel.k50_s200.lift -l $PAN/panel.len.txt \
     -b $O/c_regsnp/pilot.bed -F $O/fai -o $O/c_steps/$LABEL/r "$@" 2> $O/c_steps/$LABEL/regsnp.log
 python3 $P/c2pickle.py --prefix $O/c_steps/$LABEL/r --bed $O/c_regsnp/pilot.bed --gff $GFF --assemblies $IMP/snp27v2/assemblies_fasta.tsv \
     --fai-dir $O/fai --out $D > /dev/null
