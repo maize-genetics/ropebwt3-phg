@@ -113,3 +113,18 @@ Clustered-gene classes: switch <= max(1, 10%) informative positions off with >= 
 calls in 300 bp with >= 25% simple repeat or dinucleotide entropy < 3 bits; alternative clusters coverage >= 0.3 (3 per
 haplotype), match < 5 calls or <= 1/kb. CDS indels: compensating partner within 30 bp in the same CDS segment; segment
 end within 6 bp; plants as in cds_indels.py.
+
+### Round 5: regsnp (C) pilot steps and all functional genes
+
+```bash
+make -C /home/esb33/ropebwt3-phg-proto ropebwt3-dev      # never overwrite ./ropebwt3 while another job uses it
+./run_c_pilot.sh LABEL [regsnp options]                   # pilot: regsnp -> c2pickle -> merge -> metrics -> discordance -> cds_indels -> scorecard row
+./run_c_pilot.sh CD_wide200k -X 200000                    # final configuration (carrier-unique anchors and the diverged-block mask are defaults)
+python3 snpchar.py --a RUN_A --b RUN_B --genes $O/pilot_genes.tsv --gff $GFF
+python3 biochecks.py --in RUN --genes GENES --gff $GFF --out RUN/biochecks.txt
+./run_genes_all.sh                                        # all 33,776 functional genes, merged units ($O/genes_all/units.bed), stage times in stage_times.tsv
+```
+regsnp cut-offs added: lift anchors dropped when their reference position recurs in the carrier; retry with a 200 kb flank
+when a side has no 3-anchor run (-X); diverged-block mask: 100-bp windows < 85% identity (>= 50 counted columns, large
+events excluded) and between-anchor gaps < 80% identity (>= 20 columns) are not aligned; calls touching masked/N positions
+or straddling a region end are dropped with their original and left-shifted span.
