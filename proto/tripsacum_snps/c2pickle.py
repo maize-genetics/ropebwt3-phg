@@ -68,9 +68,9 @@ for ur in regs:
         out = dict(gene=g, chrom=chrom, R0=R0, R1=R1, ref=R, strand=GFF[g]["strand"] if g in GFF else ".", haps={})
         for n in names:
             c = cells.get((u, n), {}); st = c.get("status", "absent")
-            status = "aligned" if st in ("aligned", "ref") else st
+            status = "aligned" if st in ("aligned", "ref", "aligned_fb") else "partial" if st == "partial_fb" else st
             rec = dict(status=status, variants=[], intervals=[], blocks=[], hapseq="", mode=st, n_masked=0)
-            if st in ("aligned", "ref", "partial"):
+            if st in ("aligned", "ref", "partial", "aligned_fb", "partial_fb"):
                 I0, I1 = int(c["interval_start"]), int(c["interval_end"])
                 H = fa(n).fetch(c["contig"], I0, I1)
                 if c["orientation"] == "-": H = revcomp(H)

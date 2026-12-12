@@ -120,7 +120,7 @@ typedef struct {
 	int phase;                 // 0: single pass; 1: locate only; 3: align+call with prefetched sequence
 	int64_t *loc_I0, *loc_I1; const rs_faie_t **loc_e; char **preH; int64_t *preL;
 	char **rseq; int64_t *rlen; // reference chromosomes in memory (index = chromosome of c->chr)
-	int skip_ident, direct_snp, verify_snp, reuse, memo; int64_t n_ident, n_direct, n_verify, n_verify_same, n_reuse, n_cells_aligned;
+	int skip_ident, direct_snp, verify_snp, reuse, memo, fallback; int64_t n_fb; int64_t n_ident, n_direct, n_verify, n_verify_same, n_reuse, n_cells_aligned;
 	FILE *fv, *fj, *fg; int64_t n_site; char **out_sites; int8_t **out_geno; int64_t *out_nrow; double *t_joint;
 } rs_ctx_t;
 
@@ -283,14 +283,16 @@ typedef struct { int n, m; rs_cent_t *e; int64_t sn, sm, hcap; rs_sment_t *se; i
 #define RS_SK 21
 typedef struct { uint64_t x; int64_t p; } rs_km_t;
 static int rs_cmp_km(const void *a, const void *b) { const rs_km_t *u = (const rs_km_t*)a, *v = (const rs_km_t*)b; return u->x < v->x? -1 : u->x > v->x? 1 : u->p < v->p? -1 : u->p > v->p; }
-static int64_t rs_kmers(const char *s, int64_t l, rs_km_t **out)
+static int64_t rs_kmers_k(const char *s, int64_t l, rs_km_t **out, int K_);
+static int64_t rs_kmers(const char *s, int64_t l, rs_km_t **out) { return rs_kmers_k(s, l, out, RS_SK); }
+static int64_t rs_kmers_k(const char *s, int64_t l, rs_km_t **out, int K_)
 {
-	int64_t i, n = 0, k = 0; uint64_t x = 0, mask = (1ULL << (2 * RS_SK)) - 1; rs_km_t *a = (rs_km_t*)malloc((l + 1) * sizeof(rs_km_t));
+	int64_t i, n = 0, k = 0; uint64_t x = 0, mask = (1ULL << (2 * K_)) - 1; rs_km_t *a = (rs_km_t*)malloc((l + 1) * sizeof(rs_km_t));
 	for (i = 0; i < l; ++i) {
 		uint8_t c = rs_nt4(s[i]);
 		if (c > 3) { k = 0; x = 0; continue; }
 		x = (x << 2 | c) & mask;
-		if (++k >= RS_SK) a[n].x = x, a[n].p = i - RS_SK + 1, ++n;
+		if (++k >= K_) a[n].x = x, a[n].p = i - K_ + 1, ++n;
 	}
 	qsort(a, n, sizeof(rs_km_t), rs_cmp_km);
 	{ // keep unique
@@ -387,6 +389,86 @@ static int rs_cmp_pt2(const void *a, const void *b)
 	return x->r < y->r? -1 : x->r > y->r? 1 : x->c < y->c? -1 : x->c > y->c;
 }
 
+
+/* ---------------- fallback locating for cells without a lift run (-f) ----------------
+ * window: from the nearest chain anchor left of the region to the nearest right of it; a side without one is
+ * extrapolated from the outermost in-region chain anchor + RS_FB_PAD (first choice 20 kb); window <= RS_FB_MAX (500 kb).
+ * Anchors: exact RS_FK-mers (31) unique in both the reference span (region +- RS_FB_FL, 1 kb) and the window, longest
+ * chain increasing in both; end anchors need >= 2 chain anchors within 300 bp on a diagonal within 20 bp; >= 3 anchors. */
+#define RS_FK 31
+#define RS_FB_PAD 20000
+#define RS_FB_MAX 500000
+#define RS_FB_FL 1000
+static int rs_fb_window(const rs_pt_t *w, const int64_t *idx, int64_t m, char ori, int64_t R0, int64_t R1, int64_t *I0, int64_t *I1)
+{
+	int64_t k, L = -1, Rr = -1, f_in = -1, l_in = -1, a, b;
+	if (m < 1 || ori == '.') return 0;
+	for (k = 0; k < m; ++k) {
+		int64_t r = w[idx[k]].r;
+		if (r < R0) L = k; else if (r >= R1) { if (Rr < 0) Rr = k; } else { if (f_in < 0) f_in = k; l_in = k; }
+	}
+	if (ori == '+') {
+		a = L >= 0? w[idx[L]].c : f_in >= 0? w[idx[f_in]].c - (w[idx[f_in]].r - R0) - RS_FB_PAD : -1;
+		b = Rr >= 0? w[idx[Rr]].c + RS_K : l_in >= 0? w[idx[l_in]].c + (R1 - w[idx[l_in]].r) + RS_FB_PAD : -1;
+	} else {
+		a = Rr >= 0? w[idx[Rr]].c : l_in >= 0? w[idx[l_in]].c - (R1 - w[idx[l_in]].r) - RS_FB_PAD : -1;
+		b = L >= 0? w[idx[L]].c + RS_K : f_in >= 0? w[idx[f_in]].c + (w[idx[f_in]].r - R0) + RS_FB_PAD : -1;
+	}
+	if ((L < 0 && f_in < 0 && Rr >= 0 && l_in < 0) || (Rr < 0 && l_in < 0)) { // no anchor in the region and none on one side
+		if (L < 0 && f_in < 0) return 0;
+		if (Rr < 0 && l_in < 0) return 0;
+	}
+	if (a < 0) a = 0;
+	if (b <= a || b - a > RS_FB_MAX) return 0;
+	*I0 = a, *I1 = b;
+	return 1;
+}
+static int rs_fb_anchors(const char *R, int64_t lr, const char *H, int64_t lh, int64_t (**an_)[2])
+{
+	rs_km_t *kr, *ka; int64_t nr_, na_, i, j, n = 0, m = 0, *tid, *prv, best, k;
+	rs_pt_t *pr; int64_t (*an)[2]; int nan = 0;
+	nr_ = rs_kmers_k(R, lr, &kr, RS_FK); na_ = rs_kmers_k(H, lh, &ka, RS_FK);
+	pr = (rs_pt_t*)malloc(((nr_ < na_? nr_ : na_) + 1) * sizeof(rs_pt_t));
+	for (i = j = 0; i < nr_ && j < na_;) {
+		if (kr[i].x < ka[j].x) ++i; else if (kr[i].x > ka[j].x) ++j;
+		else { pr[n].r = kr[i].p, pr[n].c = ka[j].p, ++n; ++i, ++j; }
+	}
+	free(kr); free(ka);
+	qsort(pr, n, sizeof(rs_pt_t), rs_cmp_pt2);
+	tid = (int64_t*)malloc((n + 1) * 8 * 2), prv = tid + n + 1;
+	for (i = 0; i < n; ++i) {
+		int64_t lo = 0, hi = m;
+		while (lo < hi) { int64_t md = (lo + hi) / 2; if (pr[tid[md]].c < pr[i].c) lo = md + 1; else hi = md; }
+		tid[lo] = i; prv[i] = lo > 0? tid[lo - 1] : -1; if (lo == m) ++m;
+	}
+	an = (int64_t(*)[2])malloc((m + 1) * sizeof(*an));
+	if (m >= 3) {
+		int64_t *ch = (int64_t*)malloc(m * 8), i0 = -1, i1 = -1, pr_r = -1, pr_h = -1;
+		for (k = m - 1, best = tid[m - 1]; best >= 0; best = prv[best]) ch[k--] = best;
+		for (k = 0; k < m && i0 < 0; ++k) { // supported end anchors
+			int64_t z, sup = 0;
+			for (z = k + 1; z < m && pr[ch[z]].r - pr[ch[k]].r <= 300; ++z) if (llabs((pr[ch[z]].c - pr[ch[z]].r) - (pr[ch[k]].c - pr[ch[k]].r)) <= 20) ++sup;
+			if (sup >= 2) i0 = k;
+		}
+		for (k = m - 1; k >= 0 && i1 < 0; --k) {
+			int64_t z, sup = 0;
+			for (z = k - 1; z >= 0 && pr[ch[k]].r - pr[ch[z]].r <= 300; --z) if (llabs((pr[ch[z]].c - pr[ch[z]].r) - (pr[ch[k]].c - pr[ch[k]].r)) <= 20) ++sup;
+			if (sup >= 2) i1 = k;
+		}
+		if (i0 >= 0 && i1 > i0)
+			for (k = i0; k <= i1; ++k) { // non-overlapping fixed points
+				int64_t ar = pr[ch[k]].r, ah = pr[ch[k]].c;
+				if (pr_r >= 0 && (ar < pr_r + RS_FK || ah < pr_h + RS_FK) && k != i1) continue;
+				if (pr_r >= 0 && (ar < pr_r + RS_FK || ah < pr_h + RS_FK)) { --nan; } // keep the end anchor instead of the last one
+				an[nan][0] = ar, an[nan][1] = ah, ++nan; pr_r = ar, pr_h = ah;
+			}
+		free(ch);
+	}
+	free(tid); free(pr);
+	if (nan < 3) { free(an); return 0; }
+	*an_ = an; return nan;
+}
+
 /* ---------------- chain ---------------- */
 static int64_t rs_chain(const rs_pt_t *p, int64_t n, int o, int64_t *idx, double *f, int64_t *pr)
 {
@@ -428,6 +510,7 @@ static void rs_hap(rs_ctx_t *c, int ri, int h, int tid, rs_cache_t *cache, rs_re
 	rs_ops_t ops = {0,0,0};
 	int64_t (*sg)[2] = 0; int nsg = 0, msg = 0; // between-anchor gaps (reference, relative to the alignment start)
 	int64_t rL = 0, hL = 0; // alignment start in reference (chrom) and in H
+	int fb_try = 0;
 	snprintf(ctg, sizeof(ctg), "%s_%s", c->hap[h], g->chrom);
 	if (h == c->ref_idx) {  // the reference against itself: identity
 		const rs_faie_t *e = rs_fai_get(c->fa[h], ctg);
@@ -463,7 +546,7 @@ static void rs_hap(rs_ctx_t *c, int ri, int h, int tid, rs_cache_t *cache, rs_re
 			}
 		} }
 		t1 = rs_now(); c->t_loc[tid] += t1 - t0; t0 = t1;
-		if (!((nl >= c->min_run && nr >= c->min_run) || (c->one_sided && ((nl >= c->one_sided && nr >= 1) || (nr >= c->one_sided && nl >= 1))))) status = "no_run";
+		if (!((nl >= c->min_run && nr >= c->min_run) || (c->one_sided && ((nl >= c->one_sided && nr >= 1) || (nr >= c->one_sided && nl >= 1))))) { status = "no_run"; fb_try = 1; }
 		else {
 			int64_t cL = w[idx[L]].c, cR = w[idx[Rr]].c;
 			const rs_faie_t *e = rs_fai_get(c->fa[h], ctg), *er;
@@ -537,8 +620,52 @@ static void rs_hap(rs_ctx_t *c, int ri, int h, int tid, rs_cache_t *cache, rs_re
 					}
 					free(an);
 				}
-				if (n_anchor < 2 || pr_r + RS_K != rE - rS) { status = "bad_anchor"; ops.n = 0; }
+				if (n_anchor < 2 || pr_r + RS_K != rE - rS) { status = "bad_anchor"; ops.n = 0; fb_try = 1; }
 				t1 = rs_now(); c->t_aln[tid] += t1 - t0; t0 = t1;
+			}
+		}
+		if (fb_try && c->fallback && ori != '.') { // fallback: pairwise-unique exact anchors in a window from the nearest lift anchors
+			int64_t fI0, fI1;
+			const rs_faie_t *e = rs_fai_get(c->fa[h], ctg);
+			if (e == 0) e = rs_fai_get(c->fa[h], g->chrom);
+			if (e && rs_fb_window(w, idx, m1, ori, R0, R1, &fI0, &fI1)) {
+				if (fI1 > e->len) fI1 = e->len;
+				if (c->phase == 1) { if (strcmp(status, "no_run") == 0) c->loc_I0[jid] = fI0, c->loc_I1[jid] = fI1, c->loc_e[jid] = e; }
+				else {
+					int64_t lh, rS = R0 - RS_FB_FL > 0? R0 - RS_FB_FL : 0, rE = R1 + RS_FB_FL, nan, k2, a0r, a0h, aer, aeh;
+					int64_t (*an)[2] = 0;
+					free(R); free(H); R = H = 0; ops.n = 0; nsg = 0; n_anchor = n_seg = n_rep = n_big = big_lr = big_la = 0;
+					if (c->phase == 3 && c->preH[jid]) { H = c->preH[jid], lh = c->preL[jid], c->preH[jid] = 0; }
+					else lh = rs_fai_fetch(c->fa[h], e, fI0, fI1, &H);
+					if (ori == '-') rs_revcomp(H, lh);
+					if (c->rseq) { if (rE > c->rlen[ci]) rE = c->rlen[ci]; R = (char*)malloc(rE - rS + 1); memcpy(R, c->rseq[ci] + rS, rE - rS); R[rE - rS] = 0; }
+					else { const rs_faie_t *er = rs_fai_get(c->fa[c->ref_idx], g->chrom); char t2[1024];
+						if (er == 0) { snprintf(t2, sizeof(t2), "%s_%s", c->hap[c->ref_idx], g->chrom); er = rs_fai_get(c->fa[c->ref_idx], t2); }
+						rE = rs_fai_fetch(c->fa[c->ref_idx], er, rS, rE, &R) + rS; }
+					nan = rs_fb_anchors(R, rE - rS, H, lh, &an);
+					if (nan >= 3) {
+						a0r = an[0][0], a0h = an[0][1], aer = an[nan - 1][0] + RS_FK, aeh = an[nan - 1][1] + RS_FK;
+						memmove(R, R + a0r, aer - a0r); R[aer - a0r] = 0; memmove(H, H + a0h, aeh - a0h); H[aeh - a0h] = 0;
+						rL = rS + a0r;
+						if (ori == '+') I0 = fI0 + a0h, I1 = fI0 + aeh; else I0 = fI1 - aeh, I1 = fI1 - a0h;
+						for (k2 = 0; k2 < nan; ++k2) {
+							int64_t ar = an[k2][0] - a0r, ah = an[k2][1] - a0h;
+							if (k2 > 0) {
+								int64_t qr = an[k2 - 1][0] - a0r, qh = an[k2 - 1][1] - a0h, lr = ar - (qr + RS_FK), la = ah - (qh + RS_FK);
+								++n_seg;
+								rs_gap_memo(c->memo? cache : 0, R + qr + RS_FK, lr, H + qh + RS_FK, la, c->cells, &ops, &n_rep, &n_big, &big_lr, &big_la);
+								if (nsg == msg) { msg = msg? msg * 2 : 64; sg = (int64_t(*)[2])realloc(sg, msg * sizeof(*sg)); }
+								sg[nsg][0] = qr + RS_FK, sg[nsg][1] = ar, ++nsg;
+							}
+							rs_op_push(&ops, '=', RS_FK); ++n_anchor;
+						}
+						status = "aligned_fb";
+						{ int64_t z; for (z = 0; z < ops.n; ++z) if (ops.a[z].op == 'U') { status = "partial_fb"; break; } }
+						snprintf(ctg, sizeof(ctg), "%s", e->name);
+						__atomic_add_fetch(&c->n_fb, 1, __ATOMIC_RELAXED);
+					}
+					free(an);
+				}
 			}
 		}
 		free(ix1); free(f);
@@ -985,13 +1112,13 @@ int main_regsnp(int argc, char *argv[])
 	rs_ctx_t c; rb3_lift_t *lf; rs_load_t L; double T0, Tload, Trun; char line[8192];
 	FILE *fp;
 	memset(&c, 0, sizeof(c)); c.flank = 50000, c.cells = 400000000LL, c.min_run = 3, c.max_ivl = 1000000, c.uniq = 1, c.win_id = 0.85, c.gap_id = 0.80;
-	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MW", 0)) >= 0) {
+	while ((ch = ketopt(&o, argc, argv, 1, "a:L:l:b:o:t:F:w:c:r:H:m:US:X:i:g:pKQYRJNB:MWf", 0)) >= 0) {
 		if (ch == 'a') asm_tsv = o.arg; else if (ch == 'L') lift_fn = o.arg; else if (ch == 'l') lens_fn = o.arg;
 		else if (ch == 'b') bed_fn = o.arg; else if (ch == 'o') prefix = o.arg; else if (ch == 't') n_threads = atoi(o.arg);
 		else if (ch == 'F') fai_dir = o.arg; else if (ch == 'w') c.flank = atol(o.arg); else if (ch == 'c') c.cells = atoll(o.arg);
 		else if (ch == 'r') c.min_run = atoi(o.arg); else if (ch == 'm') c.max_ivl = atol(o.arg); else if (ch == 'U') c.uniq = 0; else if (ch == 'S') c.one_sided = atoi(o.arg); else if (ch == 'X') c.wide = atol(o.arg); else if (ch == 'i') c.win_id = atof(o.arg); else if (ch == 'g') c.gap_id = atof(o.arg);
 		else if (ch == 'p') prefetch = 1; else if (ch == 'K') c.skip_ident = 1; else if (ch == 'Q') c.direct_snp = 1; else if (ch == 'Y') c.verify_snp = 1;
-		else if (ch == 'R') c.reuse = 1; else if (ch == 'J') joint_out = 1; else if (ch == 'N') no_hap_out = 1; else if (ch == 'B') rs_g_narrow = atoi(o.arg); else if (ch == 'M') c.memo = 1; else if (ch == 'W') rs_g_swap = 1; else if (ch == 'H') only = o.arg;
+		else if (ch == 'R') c.reuse = 1; else if (ch == 'J') joint_out = 1; else if (ch == 'N') no_hap_out = 1; else if (ch == 'B') rs_g_narrow = atoi(o.arg); else if (ch == 'M') c.memo = 1; else if (ch == 'W') rs_g_swap = 1; else if (ch == 'f') c.fallback = 1; else if (ch == 'H') only = o.arg;
 	}
 	if (!asm_tsv || !lift_fn || !lens_fn || !bed_fn) {
 		fprintf(stderr, "Usage: ropebwt3 regsnp [options] -a asm.tsv -L panel.lift -l panel.len.txt -b regions.bed\n");
@@ -1010,6 +1137,7 @@ int main_regsnp(int argc, char *argv[])
 		fprintf(stderr, "  -K       skip ksw2 for byte-identical segments   -Q emit equal-length segments with <= 3 isolated substitutions directly\n");
 		fprintf(stderr, "  -Y       verify -Q against ksw2 (ksw2 result used; PREFIX.snp_verify.tsv)   -R reuse alignments of identical haplotypes in a region\n");
 		fprintf(stderr, "  -J       write the joint table PREFIX.sites.tsv and PREFIX.geno.npy (int8 rows x haplotypes)   -N no per-haplotype outputs\n");
+		fprintf(stderr, "  -f fallback for cells without a lift run: pairwise-unique 31-mers in a window from the nearest lift anchors\n");
 		fprintf(stderr, "  -M reuse between-anchor gap alignments of identical segments within a region\n");
 		fprintf(stderr, "  -B INT   first ksw2 pass with band |lr-la| + INT, redone with the full band (+200) when the path comes within 8 bp of its edge [0 = off]\n");
 		fprintf(stderr, "  -X INT   retry cells without a run on a side with this flank window [0 = off]\n");
@@ -1132,8 +1260,8 @@ int main_regsnp(int argc, char *argv[])
 			fprintf(stderr, "[M::regsnp] run %.2f s wall (reference load %.2f, locate %.2f, prefetch %.2f); thread-seconds locate %.2f fetch %.2f align %.2f call %.2f joint %.2f; diverged-block mask %ld bp\n",
 					Trun, Tref, Tloc, Tpre, tl, tf, ta, tc, tj, (long)c.n_masked_bp);
 			{ int b; fprintf(stderr, "[M::regsnp] ksw2 calls/thread-s by lr+la: "); for (b = 0; b < 8; ++b) fprintf(stderr, "%s:%ld/%.1f ", (const char*[]){"<200","<500","<1k","<2k","<5k","<10k","<50k",">=50k"}[b], (long)rs_g_ksw_n[b], rs_g_ksw_t[b]); fprintf(stderr, "\n"); }
-			fprintf(stderr, "[M::regsnp] identical segments skipped %ld; direct-SNP segments %ld; verified %ld (same as ksw2 %ld); alignments reused %ld; joint sites %ld; narrow band kept %ld, redone in the full band %ld; gaps reused from the region memo %ld; swapped %ld\n",
-					(long)rs_g_n_ident, (long)rs_g_n_direct, (long)rs_g_n_ver, (long)rs_g_n_ver_same, (long)c.n_reuse, (long)c.n_site, (long)rs_g_n_narrow, (long)rs_g_n_wide, (long)rs_g_n_memo, (long)rs_g_n_swap);
+			fprintf(stderr, "[M::regsnp] identical segments skipped %ld; direct-SNP segments %ld; verified %ld (same as ksw2 %ld); alignments reused %ld; joint sites %ld; narrow band kept %ld, redone in the full band %ld; gaps reused from the region memo %ld; swapped %ld; fallback-located cells %ld\n",
+					(long)rs_g_n_ident, (long)rs_g_n_direct, (long)rs_g_n_ver, (long)rs_g_n_ver_same, (long)c.n_reuse, (long)c.n_site, (long)rs_g_n_narrow, (long)rs_g_n_wide, (long)rs_g_n_memo, (long)rs_g_n_swap, (long)c.n_fb);
 		}
 	}
 	rb3_lift_destroy(lf);
