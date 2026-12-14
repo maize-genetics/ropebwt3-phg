@@ -98,6 +98,8 @@ check "$GVCF_REBUILD" "gvcf: REF + records rebuild CAND chr1 exactly (SNPs, 3 bp
 check "$GVCF_INV" "gvcf: the inverted 100 kb is covered and flagged INV"
 check "$GVCF_TRANSLOC_MISSING" "gvcf: the translocated 100 kb of chr2 is left uncovered (missing)"
 check "$GVCF_LTR_DEL" "gvcf: the deleted part of the chr3 LTR element is a deletion record"
+check "$GVCF_ASMPOS_HDR" "gvcf: ASM_Start / ASM_End declared in the header"
+check "$GVCF_ASMPOS" "gvcf: ASM_Start..ASM_End of every record (both strands; blocks, SNPs, indels, replacements) is the record's assembly allele in CAND"
 if command -v bcftools >/dev/null 2>&1; then
 	check "$(bcftools view -H "$TMP/gvcf/CAND.g.vcf" 2>/dev/null | wc -l | awk '{print ($1 > 1000)}')" "gvcf: bcftools parses it"
 fi
