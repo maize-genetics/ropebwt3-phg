@@ -9,7 +9,7 @@ in-frame share of CDS indels (all | shared by >= 2 plants), <INS> >= 10 kb rows,
 import argparse, gzip, os, pickle, re
 ap = argparse.ArgumentParser()
 ap.add_argument("--label", required=True); ap.add_argument("--dir", required=True); ap.add_argument("--timing", default="")
-ap.add_argument("--header", action="store_true"); ap.add_argument("--genes", default="", help="gene list (default: the Tripsacum pilot list)")
+ap.add_argument("--header", action="store_true"); ap.add_argument("--genes", required=True, help="gene list with a header line")
 ap.add_argument("--contig", default="", help="contig_metrics.py output file: adds the contiguity columns")
 a = ap.parse_args(); D = a.dir
 m = open(os.path.join(D, "metrics.txt")).read(); dc = open(os.path.join(D, "discordance.txt")).read()
@@ -25,7 +25,7 @@ z = m.split("clean models, zea_shared 1")[1] if "clean models, zea_shared 1" in 
 pnps = re.search(r"full24\t[\d.]+\t[\d.]+\t([\d.]+)", z).group(1) if z else "na"
 inf = re.search(r"in-frame share: as called ([\d.]+)", ci); sh = re.search(r"only indels shared by >= 2 plants \(\d+ rows\): in frame ([\d.]+)", ci)
 nins = sum(1 for l in open(os.path.join(D, "sites.tsv")) if "\tINS\t" in l and int(l.split("\t")[6]) >= 10000)
-genes = [l.strip() for l in open(a.genes or "/local/workdir/esb33/tripsacum_grits/impute27/proto_snps/pilot_genes.tsv")][1:]
+genes = [l.strip() for l in open(a.genes)][1:]
 hp = 0
 for g in genes:
     d = pickle.load(gzip.open(os.path.join(D, "genes", g + ".pkl.gz"))); hp += sum(1 for h in d["haps"].values() if h["intervals"])

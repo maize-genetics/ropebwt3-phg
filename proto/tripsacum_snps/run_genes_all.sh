@@ -2,9 +2,11 @@
 # All functional genes (gene span +/- 1 kb, overlapping regions merged into units) x 27 haplotypes with `ropebwt3 regsnp`,
 # then per-gene pickles (per chromosome, 16 in parallel), merge.py --dedupe, metrics. Stage times in $G/stage_times.tsv.
 set -euo pipefail
-IMP=/local/workdir/esb33/tripsacum_grits/impute27; O=$IMP/proto_snps; PAN=/local/workdir/esb33/tripsacum_grits/panel
-GFF=/local/workdir/esb33/tripsacum_grits/phase2/genecad_gff/Td-FL_9056069_6-REFERENCE-PanAnd-2.0a_GeneCAD_final.gff
-W=/home/esb33/ropebwt3-phg-proto; P=$W/proto/tripsacum_snps; G=$O/genes_all; T=$G/stage_times.tsv
+: "${RUN_ROOT:?set RUN_ROOT to the run directory (holds impute27/, panel/, phase2/)}"
+IMP=$RUN_ROOT/impute27; O=$IMP/proto_snps; PAN=$RUN_ROOT/panel
+: "${SHARING:?set SHARING to the gene sharing table (sharing_genes.tsv)}"
+GFF=$RUN_ROOT/phase2/genecad_gff/Td-FL_9056069_6-REFERENCE-PanAnd-2.0a_GeneCAD_final.gff
+W="$(cd "$(dirname "$0")/../.." && pwd)"; P=$W/proto/tripsacum_snps; G=$O/genes_all; T=$G/stage_times.tsv
 mkdir -p $G/split $G/logs
 st() { echo -e "$1\t$(date +%s.%N)" >> $T; }
 : > $T; st start
@@ -26,7 +28,7 @@ cat $G/split/chroms.txt | xargs -P 16 -I{} sh -c "python3 $P/c2pickle.py --prefi
 st c2pickle_done
 /usr/bin/time -v python3 $P/merge.py --dedupe --in $G --genes $G/genes_list.tsv --assemblies $IMP/snp27v2/assemblies_fasta.tsv --gff $GFF --out $G 2> $G/logs/merge.log
 st merge_done
-python3 $P/gene_models.py --in $G --genes $G/genes_list.tsv --gff $GFF --sharing /home/esb33/tripsacum-freezing-expression/results/impute27/pangenome/sharing_genes.tsv \
+python3 $P/gene_models.py --in $G --genes $G/genes_list.tsv --gff $GFF --sharing $SHARING \
     --out $G/gene_models.tsv --n-random 0 > $G/logs/gene_models.log 2>&1
 st models_done
 /usr/bin/time -v python3 $P/metrics.py --in $G --genes $G/genes_list.tsv --assemblies $IMP/snp27v2/assemblies_fasta.tsv --gff $GFF --models $G/gene_models.tsv --out $G > $G/logs/metrics.log 2>&1

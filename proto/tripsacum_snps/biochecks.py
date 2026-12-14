@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import read_gff, revcomp, T066, ONE_PER_PLANT, REF, cds_positions, CODON
 ap = argparse.ArgumentParser()
 for x in ("in", "genes", "gff", "out"): ap.add_argument("--" + x, required=True)
-ap.add_argument("--meth", default="/local/workdir/esb33/tripsacum_grits/impute27/cns/umr")
+ap.add_argument("--meth", default="", help="directory of unmethylated region .npz files; the methylation section is skipped without it")
 ap.add_argument("--seed", type=int, default=1)
 a = ap.parse_args(); IN = a.__dict__["in"]; random.seed(a.seed)
 genes = [l.split("\t")[0].strip() for l in open(a.genes) if l.strip() and l.split("\t")[0].strip() != "gene"]

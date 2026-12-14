@@ -10,8 +10,11 @@ Needs Python 3.9 with numpy and `pywfa` 0.6.0 (`pip install --user pywfa`, WFA2-
 ## Commands
 
 ```bash
-IMP=/local/workdir/esb33/tripsacum_grits/impute27; O=$IMP/proto_snps; P=$(pwd)   # P = this directory
-GFF=/local/workdir/esb33/tripsacum_grits/phase2/genecad_gff/Td-FL_9056069_6-REFERENCE-PanAnd-2.0a_GeneCAD_final.gff
+RUN_ROOT=/path/to/run_root                        # holds impute27/, panel/, phase2/; the run scripts read it from the environment
+SHARING=/path/to/sharing_genes.tsv                # gene sharing table (zea_shared column)
+export RUN_ROOT SHARING
+IMP=$RUN_ROOT/impute27; O=$IMP/proto_snps; P=$(pwd)   # P = this directory
+GFF=$RUN_ROOT/phase2/genecad_gff/Td-FL_9056069_6-REFERENCE-PanAnd-2.0a_GeneCAD_final.gff
 mkdir -p $O/fai
 # .fai for FASTAs that have none, written to our own directory (the FASTA directories are read only)
 while read n f; do [ -e $f.fai ] || samtools faidx --fai-idx $O/fai/$n.fai $f; done < $IMP/snp27v2/assemblies_fasta.tsv
@@ -38,10 +41,10 @@ python3 $P/msa_compare.py --in $O/pilot --genes $O/msa_genes.tsv --assemblies $I
 ### Follow-up steps (gene models, copy location, discordance)
 
 ```bash
-F=$IMP/pangenome_rb/full; PAN=/local/workdir/esb33/tripsacum_grits/panel
+F=$IMP/pangenome_rb/full; PAN=$RUN_ROOT/panel
 # translate the reference CDS of each pilot gene, flag clean models, add zea_shared
 python3 $P/gene_models.py --in $O/pilot --genes $O/pilot_genes.tsv --gff $GFF \
-    --sharing /home/esb33/tripsacum-freezing-expression/results/impute27/pangenome/sharing_genes.tsv --out $O/pilot/gene_models.tsv
+    --sharing $SHARING --out $O/pilot/gene_models.tsv
 # ropebwt3 mem hits of the pilot genes (8 chunks in parallel), then the collinearity tie rule
 for c in 0 1 2 3 4 5 6 7; do zcat $F/q_$c.mem.gz | awk -F'\t' 'NR==FNR{S[$1]=1;next} {i=index($1,"_"); if(substr($1,1,i-1) in S) print}' \
     $O/relocate/pilot_idx.txt - | gzip -1 > $O/relocate/hits_$c.mem.gz & done; wait
@@ -117,7 +120,7 @@ end within 6 bp; plants as in cds_indels.py.
 ### Round 5: regsnp (C) pilot steps and all functional genes
 
 ```bash
-make -C /home/esb33/ropebwt3-phg-proto ropebwt3-dev      # never overwrite ./ropebwt3 while another job uses it
+make -C ../.. ropebwt3-dev                              # never overwrite ./ropebwt3 while another job uses it
 ./run_c_pilot.sh LABEL [regsnp options]                   # pilot: regsnp -> c2pickle -> merge -> metrics -> discordance -> cds_indels -> scorecard row
 ./run_c_pilot.sh CD_wide200k -X 200000                    # final configuration (carrier-unique anchors and the diverged-block mask are defaults)
 python3 snpchar.py --a RUN_A --b RUN_B --genes $O/pilot_genes.tsv --gff $GFF
