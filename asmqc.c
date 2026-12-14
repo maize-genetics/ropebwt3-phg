@@ -1154,13 +1154,16 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 	int64_t ni = b->n_gi, x, j, ns = 0;
 	uint8_t *tmp = 0; int64_t m_tmp = 0;
 	qsort(gi, ni, sizeof(qa_gins_t), qa_cmp_gins);
-	// 1) left-align deletions: shift a run left while the base before it equals its last base
+	// 1) left-align deletions: shift a run left while the base before it equals its last base. The base that would
+	// become the run's anchor (p - 2) must itself be aligned, or already deleted (the run then joins that run);
+	// otherwise the shift stops one base short, so a deletion is never moved onto the sequence start or next to an
+	// uncalled base, where step 4 would have no anchor for it and drop the record
 	for (x = 0; x < len; ) {
 		int64_t p, e, e0;
 		if (QA_GV(x) != QA_G_DEL) { ++x; continue; }
 		for (e = x; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
 		p = x, e0 = e;
-		while (p > 0 && QA_GV(p - 1) == QA_G_MATCH && R[p - 1] == R[e - 1] && qa_acgt(R[p - 1]) && !qa_has_ins(gi, ni, p - 1, e)) {
+		while (p > 1 && QA_GV(p - 2) >= 1 && QA_GV(p - 2) <= QA_G_DEL && QA_GV(p - 1) == QA_G_MATCH && R[p - 1] == R[e - 1] && qa_acgt(R[p - 1]) && !qa_has_ins(gi, ni, p - 1, e)) {
 			g[p - 1] = QA_G_DEL | (g[p - 1] & 0xc0);
 			g[e - 1] = QA_G_MATCH | (g[e - 1] & 0xc0);
 			--p, --e, ++ns;
@@ -1300,12 +1303,13 @@ static void qc_gvcf_write_part(qc_ctx_t *q, int32_t rsid, int32_t csid, qa_buf_t
 static int qc_gvcf_finish(qc_ctx_t *q)
 {
 	int32_t t, i, r;
-	char fn[4096], *buf = (char*)malloc(1 << 22);
+	char fn[4096], out[4096], *buf = (char*)malloc(1 << 22); // out: the taxon's gVCF; fn: each part file in turn
 	int ret = 0;
 	for (t = 0; t < q->n_taxa; ++t) {
 		FILE *fp;
-		snprintf(fn, sizeof(fn), "%s/%s.g.vcf", qc_gvcf_dir, q->taxa[t]);
-		if ((fp = fopen(fn, "w")) == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", fn); free(buf); return 1; }
+		int werr;
+		snprintf(out, sizeof(out), "%s/%s.g.vcf", qc_gvcf_dir, q->taxa[t]);
+		if ((fp = fopen(out, "w")) == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", out); free(buf); return 1; }
 		fprintf(fp, "##fileformat=VCFv4.2\n");
 		fprintf(fp, "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for the ref and alt alleles in the order listed (constant: assembly call)\">\n");
 		fprintf(fp, "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth (constant: assembly call)\">\n");
@@ -1342,7 +1346,8 @@ static int qc_gvcf_finish(qc_ctx_t *q)
 				unlink(fn);
 			}
 		}
-		if (fclose(fp) != 0) { fprintf(stderr, "ERROR: failed writing '%s'\n", fn); ret = 1; }
+		werr = ferror(fp); // a failed fwrite/fprintf (e.g. disk full) is not always reported again by fclose
+		if (fclose(fp) != 0 || werr) { fprintf(stderr, "ERROR: failed writing '%s'\n", out); ret = 1; }
 	}
 	free(buf);
 	return ret;
@@ -2354,7 +2359,7 @@ static int qi_load(const rb3_fmi_t *f, const rb3_isa_t *isa, const rb3_sid_t *si
 			ss->len = (int64_t*)realloc(ss->len, ss->m * sizeof(int64_t));
 			ss->seq = (uint8_t**)realloc(ss->seq, ss->m * sizeof(uint8_t*));
 		}
-		full = (char*)malloc(strlen(nm) + 2);
+		full = (char*)malloc(tl + strlen(nm) + 2); // room for "<taxon>_<name>" when the name lacks the prefix
 		if (strncmp(nm, taxon, tl) == 0 && nm[tl] == '_') strcpy(full, nm);
 		else sprintf(full, "%s_%s", taxon, nm);
 		ss->name[ss->n] = full, ss->len[ss->n] = len;

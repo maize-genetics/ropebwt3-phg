@@ -396,6 +396,54 @@ static void test_homology(void)
 	free(R); free(A); free(H); qa_buf_free(&b);
 }
 
+/* run qc_gvcf_emit on a reference string with per-base states; returns the number of deletion records and
+ * their first POS / REF length, plus the count of deleted bases dropped for want of an anchor (cnt[5]) */
+static int gvcf_dels(const char *ref, const char *state, long *pos1, int *reflen, int64_t *dropped)
+{
+	int64_t len = strlen(ref), i, cnt[8];
+	uint8_t *R = (uint8_t*)malloc(len), *g = (uint8_t*)malloc(len);
+	qa_buf_t b;
+	FILE *fp = tmpfile();
+	char line[1024];
+	int n = 0;
+	memset(&b, 0, sizeof(b)); memset(cnt, 0, sizeof(cnt));
+	for (i = 0; i < len; ++i) {
+		R[i] = ref[i] == 'A'? 1 : ref[i] == 'C'? 2 : ref[i] == 'G'? 3 : 4;
+		g[i] = state[i] == 'M'? QA_G_MATCH : state[i] == 'D'? QA_G_DEL : state[i] == 'U'? QA_G_UNK : QA_G_NONE;
+	}
+	qc_gvcf_emit(fp, "chr", "asm", R, len, g, &b, cnt);
+	rewind(fp);
+	*pos1 = -1, *reflen = 0;
+	while (fgets(line, sizeof(line), fp)) {
+		char rf[256], al[256]; long ps;
+		if (sscanf(line, "%*s %ld %*s %255s %255[^,\t]", &ps, rf, al) == 3 && strlen(rf) > 1 && strlen(al) == 1) {
+			if (n++ == 0) *pos1 = ps, *reflen = (int)strlen(rf);
+		}
+	}
+	*dropped = cnt[5];
+	fclose(fp); free(R); free(g); qa_buf_free(&b);
+	return n;
+}
+
+static void test_gvcf_del_anchor(void)
+{
+	long pos; int rl, n; int64_t dr;
+	// a deletion inside a homopolymer away from any edge is left-aligned all the way: anchor = the T before the run
+	n = gvcf_dels("CGTAAAAACGTACG", "MMMMMMMDMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 3 && rl == 2 && dr == 0, "gvcf: deletion in a homopolymer is left-aligned onto the base before the run");
+	// homopolymer at the start of the sequence: the shift must stop one base short so the deletion keeps an anchor
+	n = gvcf_dels("AAAAACGTACGTAC", "MMMDMMMMMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 1 && rl == 2 && dr == 0, "gvcf: left-aligning to the sequence start keeps the deletion record (anchor = base 1)");
+	// homopolymer that starts right after an unaligned base, and after a no-call (N) base
+	n = gvcf_dels("CAAAAACGTACGTA", "-MMMDMMMMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 2 && rl == 2 && dr == 0, "gvcf: left-aligning up to an unaligned base keeps the deletion record");
+	n = gvcf_dels("CAAAAACGTACGTA", "UMMMDMMMMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 2 && rl == 2 && dr == 0, "gvcf: left-aligning up to a no-call base keeps the deletion record");
+	// two deletions in one homopolymer still join into one left-aligned record (the second run meets the first)
+	n = gvcf_dels("CGTAAAAAAACGTA", "MMMMDMMMDMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 3 && rl == 3 && dr == 0, "gvcf: two deletions in one homopolymer join into one left-aligned record");
+}
+
 int main(void)
 {
 	test_gapcost();
@@ -407,6 +455,7 @@ int main(void)
 	test_names_and_intervals();
 	test_chain_kmers();
 	test_homology();
+	test_gvcf_del_anchor();
 	printf("test_asmqc: %d passed, %d failed\n", n_pass, n_fail);
 	return n_fail? 1 : 0;
 }
