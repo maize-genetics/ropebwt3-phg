@@ -7,7 +7,7 @@
 # (mask rule -y 2 is the default of ropebwt3-dev10).
 set -euo pipefail
 PD=$1; OUT=$2; T=${3:-12}
-W=/home/esb33/ropebwt3-phg-proto; P=$W/proto/tripsacum_snps; BIN=${BIN:-$W/ropebwt3-dev10}
+W="$(cd "$(dirname "$0")/../.." && pwd)"; P=$W/proto/tripsacum_snps; BIN=${BIN:-$W/ropebwt3-dev10}
 mkdir -p "$OUT"
 export REGSNP_REF=$(head -1 "$PD/assemblies.tsv" | cut -f1)
 ( echo gene; cut -f4 "$PD/regions.bed" ) > "$OUT/genes.tsv"
