@@ -90,7 +90,7 @@ test/test_asmqc.o:test/test_asmqc.c asmqc.c ksw2.h lift.h io.h
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 # test_asmqc includes asmqc.c itself (its helpers are static), so it links asmqc.o's dependencies, not asmqc.o
-test/test_asmqc:test/test_asmqc.o ksw2_extd2_sse.o dawg.o libsais.o lift.o ps4g.o fm-index.o ssa.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o
+test/test_asmqc:test/test_asmqc.o ksw2_extd2_sse.o isa.o dawg.o libsais.o lift.o ps4g.o fm-index.o ssa.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o
 		$(CC) $(CFLAGS) $^ -o $@ -lpthread -lz -lm
 
 test/test_edstats.o:test/test_edstats.c

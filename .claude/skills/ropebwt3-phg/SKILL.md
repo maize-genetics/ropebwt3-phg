@@ -1,6 +1,6 @@
 ---
 name: ropebwt3-phg
-description: Use ropebwt3-phg (the maize-genetics fork of Heng Li's ropebwt3) to build or extend a pangenome FM-index from genome assemblies, build the liftover map (lift), screen assemblies with asmqc-fa / asmqc before indexing, align reads with refmap for GRITS (PS4G / npy output), pull sequence back out of an index with extract, and troubleshoot any of these. Use it whenever someone wants to index assemblies, add a genome to an index, check an assembly against a reference, place reads on a reference through a pangenome, or asks what refmap / asmqc output means or why a build or run failed, in maize or any other species, even if they don't name the tool. Not for developing or changing the C code.
+description: Use ropebwt3-phg (the maize-genetics fork of Heng Li's ropebwt3) to build or extend a pangenome FM-index from genome assemblies, build the liftover map (lift), screen assemblies with asmqc-fa / asmqc before indexing, call SNPs and indels for assemblies (asmqc-fa --gvcf, or asmqc-idx from an existing index) and flag regions where forced alignments give runs of false SNPs, align reads with refmap for GRITS (PS4G / npy output), pull sequence back out of an index with extract, and troubleshoot any of these. Use it whenever someone wants to index assemblies, add a genome to an index, check an assembly against a reference, call variants from assemblies without a whole-genome aligner, place reads on a reference through a pangenome, or asks what refmap / asmqc output means or why a build or run failed, in maize or any other species, even if they don't name the tool. Not for developing or changing the C code.
 ---
 
 # ropebwt3-phg: pangenome index, assembly QC, read placement
@@ -8,7 +8,8 @@ description: Use ropebwt3-phg (the maize-genetics fork of Heng Li's ropebwt3) to
 ropebwt3-phg is a fork of [ropebwt3](https://github.com/lh3/ropebwt3) by Heng Li (MIT licence). It stores many
 genome assemblies in one compressed FM-index and adds, on top of the original search commands:
 `lift` (a map from every assembly to one reference), `refmap` (place reads on the reference, even reads
-that only exist in other assemblies), `asmqc-fa` / `asmqc` (fast assembly-vs-reference QC), and
+that only exist in other assemblies), `asmqc-fa` / `asmqc` (fast assembly-vs-reference QC), `asmqc-fa --gvcf` / `asmqc-idx` (variant calls per
+assembly, from FASTA or from an index), and
 `isa` / `extract` (read sequence back out of the index by coordinate).
 
 ```
@@ -33,6 +34,8 @@ assembly FASTAs ──asmqc-fa──▶ pass list ──build_index.sh──▶ 
 | Task | Do this | Details |
 |---|---|---|
 | Screen assemblies before indexing | `ropebwt3 asmqc-fa -t T --chains b.chains.tsv REF.fa A.fa B.fa > b.qc.tsv`, then `python3 scripts/asmqc_summary.py` (repo root) | `references/assembly-qc.md` |
+| Call SNPs and indels for assemblies | `ropebwt3 asmqc-fa -t T --gvcf gvcf/ REF.fa A.fa B.fa > qc.tsv`, or from an index `ropebwt3 asmqc-idx --ref-prefix=REF -t T --gvcf gvcf/ INDEX.fmd [NAME ...] > qc.tsv` | `references/variant-calls.md` |
+| Flag regions where aligners give runs of false SNPs | `scripts/genic-prescreen/prescreen_from_fasta.sh` or `prescreen_from_index.sh` (repo root) | `references/variant-calls.md` |
 | Build an index from assemblies | `scripts/build_index.sh KEYFILE REF_NAME OUT_PREFIX THREADS` | `references/building.md` |
 | Add assemblies to an index | `scripts/add_assembly.sh OLD_PREFIX NEW_PREFIX REF_NAME KEYFILE THREADS` | `references/building.md` |
 | Check an index | `scripts/check_index.sh INDEX.fmd REF_NAME [LIFT]` | `references/building.md` |
@@ -41,7 +44,7 @@ assembly FASTAs ──asmqc-fa──▶ pass list ──build_index.sh──▶ 
 | Something failed or looks wrong | | `references/troubleshooting.md` |
 
 Script paths above are relative to this skill's directory (`.claude/skills/ropebwt3-phg/`);
-`scripts/asmqc_summary.py` is in the repository's own `scripts/` directory.
+`scripts/asmqc_summary.py` and `scripts/genic-prescreen/` are in the repository's own `scripts/` directory.
 
 ## Rules that are easy to get wrong
 
@@ -73,6 +76,8 @@ times and memory from the logs, and when something fails, quote the error line a
   measured run times, memory and disk.
 - `references/assembly-qc.md`: `asmqc-fa` and `asmqc`, what the columns and flags mean, what to look for.
   Summarises the repository's `docs/asmqc-guide.md`, which is the full guide.
+- `references/variant-calls.md`: SNP and indel calls per assembly (`asmqc-fa --gvcf`, `asmqc-idx`), the SNP-run
+  screen, naming rules, cost, and how far to trust the results.
 - `references/alignment.md`: `refmap` outputs and statuses, PS4G and npy files, GRITS, `chain`, `mem`/`sw`,
   and `isa`/`extract`/`get`.
 - `references/troubleshooting.md`: failures seen in practice and how to fix them.

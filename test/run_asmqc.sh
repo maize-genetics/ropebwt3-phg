@@ -9,7 +9,7 @@ set -u
 cd "$(dirname "$0")"
 RB=../ropebwt3
 TMP=tmp_asmqc
-PY=python3
+PY=${PY:-python3}
 rm -rf "$TMP"; mkdir -p "$TMP"
 n_pass=0; n_fail=0
 check() { if [ "$1" = 1 ]; then echo "ok   - $2"; n_pass=$((n_pass+1)); else echo "FAIL - $2"; n_fail=$((n_fail+1)); fi; }
@@ -84,6 +84,42 @@ sed 's/^>CAND_chr/>CAND_ctg/' "$TMP/CAND.fa" > "$TMP/CTG.fa"
 check "$( grep -q "CTG: 0 bp in same-chromosome chains" "$TMP/ctg.log" && ! grep -q "same-chromosome chains" "$TMP/fa.log" && echo 1 || echo 0 )" \
 	"asmqc-fa: warns when an assembly has no same-chromosome chains but many elsewhere (and not otherwise)"
 
+# ---- FASTA mode, --gvcf ----
+mkdir -p "$TMP/gvcf"
+"$RB" asmqc-fa -t 2 --gvcf "$TMP/gvcf" "$TMP/REF.fa" "$TMP/CAND.fa" > "$TMP/fa2.tsv" 2> "$TMP/gvcf.log" \
+	|| { echo "FAIL: asmqc-fa --gvcf exited non-zero"; cat "$TMP/gvcf.log" >&2; exit 1; }
+check "$(cmp -s "$TMP/fa.tsv" "$TMP/fa2.tsv" && echo 1 || echo 0)" "asmqc-fa --gvcf: QC table unchanged by --gvcf"
+eval "$($PY check_asmqc_gvcf.py "$TMP")"
+check "$GVCF_SAMPLE" "gvcf: sample column named after the assembly taxon"
+check "$GVCF_SORTED" "gvcf: records sorted and non-overlapping"
+check "$GVCF_REFEQ" "gvcf: every REF matches the reference"
+check "$GVCF_CONTIG" "gvcf: chr1 covered without holes from the first anchor to the inversion"
+check "$GVCF_REBUILD" "gvcf: REF + records rebuild CAND chr1 exactly (SNPs, 3 bp indels, replacement, 5 kb ins, 20 kb del)"
+check "$GVCF_INV" "gvcf: the inverted 100 kb is covered and flagged INV"
+check "$GVCF_TRANSLOC_MISSING" "gvcf: the translocated 100 kb of chr2 is left uncovered (missing)"
+check "$GVCF_LTR_DEL" "gvcf: the deleted part of the chr3 LTR element is a deletion record"
+if command -v bcftools >/dev/null 2>&1; then
+	check "$(bcftools view -H "$TMP/gvcf/CAND.g.vcf" 2>/dev/null | wc -l | awk '{print ($1 > 1000)}')" "gvcf: bcftools parses it"
+fi
+
+# ---- SNP-run screen batch driver: a failed line must not look complete ----
+PS=../scripts/genic-prescreen
+mkdir -p "$TMP/rl"
+echo CAND > "$TMP/rl/lines.txt"
+ASMQC_DIR="$TMP/gvcf" PYTHON=false "$PS/run_lines.sh" "$TMP/rl/lines.txt" "$TMP/rl/out" > "$TMP/rl/fail.log" 2>&1; rc=$?
+check "$( [ $rc != 0 ] && [ ! -e "$TMP/rl/out/CAND.done" ] && grep -qx CAND "$TMP/rl/out/failed.txt" && echo 1 || echo 0 )" \
+	"run_lines.sh: a failed line exits non-zero, writes no .done file and is listed in failed.txt"
+check "$( (. "$PS/portable.sh"; GNU_TIME=""; [ "$(timev -o /dev/null echo x)" = x ] && [ "$(printf 'a b\nc\n' | xargs_lines -n 1 echo | wc -l)" = 2 ]) && echo 1 || echo 0 )" \
+	"portable.sh: timev runs the command without GNU time; xargs_lines splits on newlines only"
+if command -v bcftools >/dev/null 2>&1 && $PY -c 'import numpy' 2>/dev/null; then
+	bcftools view -Oz -o "$TMP/rl/CAND.g.vcf.gz" "$TMP/gvcf/CAND.g.vcf" 2>/dev/null && bcftools index -f "$TMP/rl/CAND.g.vcf.gz"
+	ASMQC_DIR="$TMP/rl" PYTHON=$PY "$PS/run_lines.sh" "$TMP/rl/lines.txt" "$TMP/rl/out" > "$TMP/rl/ok.log" 2>&1; rc=$?
+	check "$( [ $rc = 0 ] && [ -s "$TMP/rl/out/CAND.done" ] && [ ! -e "$TMP/rl/out/failed.txt" ] && echo 1 || echo 0 )" \
+		"run_lines.sh: rerunning after a failure processes the line and exits 0"
+	check "$(awk -F'\t' '$1 ~ /chr1$/ && $2 >= 699990 && $2 <= 700010 && $3 >= 702990 && $3 <= 703010 {print $4}' "$TMP/rl/out/CAND.intervals.tsv" | grep -c '^replacement_similar_length$' | awk '{print ($1 == 1)}')" \
+		"genic_prescreen.py: the 3 kb replacement (written as insertion then deletion) is one replacement, not a deletion"
+fi
+
 # ---- lift mode: build a two-genome index, lift, asmqc ----
 sed 's/^>/>REF_/' "$TMP/REF.fa" > "$TMP/REFp.fa"
 cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"
@@ -92,6 +128,68 @@ cat "$TMP/REFp.fa" "$TMP/CAND.fa" > "$TMP/pair.fa"
 awk '/^>/{if(n)print n"\t"l; n=substr($1,2); l=0; next}{l+=length($0)} END{if(n)print n"\t"l}' "$TMP/pair.fa" | gzip > "$TMP/pair.fmd.len.gz"
 "$RB" lift --ref-prefix=REF -k 100 -s 200 -t 2 -o "$TMP/pair.lift" "$TMP/pair.fmd" "$TMP/REFp.fa" >/dev/null 2>"$TMP/lift.log" || { echo "FAIL: lift"; cat "$TMP/lift.log" >&2; exit 1; }
 "$RB" asmqc --ref-prefix=REF -k 100 -s 200 -t 2 "$TMP/pair.lift" "$TMP/pair.fmd.len.gz" > "$TMP/lift.tsv" 2>"$TMP/asmqc.log" || { echo "FAIL: asmqc"; cat "$TMP/asmqc.log" >&2; exit 1; }
+
+# ---- asmqc-idx: the same calls with the sequences pulled from the index (entry points derived from the .ssa) ----
+mkdir -p "$TMP/gvcf_idx"
+"$RB" asmqc-idx --ref-prefix=REF -t 2 --gvcf "$TMP/gvcf_idx" "$TMP/pair.fmd" > "$TMP/idx.tsv" 2> "$TMP/idx.log" \
+	|| { echo "FAIL: asmqc-idx exited non-zero"; cat "$TMP/idx.log" >&2; exit 1; }
+check "$(cmp -s "$TMP/gvcf/CAND.g.vcf" "$TMP/gvcf_idx/CAND.g.vcf" && echo 1 || echo 0)" "asmqc-idx: gVCF byte-identical to asmqc-fa on the FASTAs"
+check "$(cmp -s "$TMP/fa.tsv" "$TMP/idx.tsv" && echo 1 || echo 0)" "asmqc-idx: QC table identical to asmqc-fa"
+"$RB" asmqc-idx --ref-prefix=REF -t 2 "$TMP/pair.fmd" NOSUCH > /dev/null 2>&1
+check "$( [ $? != 0 ] && echo 1 || echo 0)" "asmqc-idx: an unknown taxon is an error"
+"$RB" asmqc-idx --ref-prefix=REF_v5 -t 2 "$TMP/pair.fmd" > /dev/null 2> "$TMP/idx_us.log"
+r1=$?
+"$RB" asmqc-idx --ref-prefix=REF -t 2 "$TMP/pair.fmd" CAND_chr1 > /dev/null 2>> "$TMP/idx_us.log"
+r2=$?
+check "$( [ $r1 != 0 ] && [ $r2 != 0 ] && [ "$(grep -c "contains '_'" "$TMP/idx_us.log")" = 2 ] && echo 1 || echo 0)" \
+	"asmqc-idx: a --ref-prefix or taxon containing '_' is an error (taxon = name up to the first '_')"
+
+# ---- --homology: off by default; through asmqc-fa and asmqc-idx alike; unrelated replacements untouched ----
+mkdir -p "$TMP/gvcf_h" "$TMP/gvcf_hidx"
+"$RB" asmqc-fa -t 2 --homology --gvcf "$TMP/gvcf_h" "$TMP/REF.fa" "$TMP/CAND.fa" > /dev/null 2> "$TMP/h.log" || { echo "FAIL: --homology"; exit 1; }
+"$RB" asmqc-idx --ref-prefix=REF -t 2 --homology --gvcf "$TMP/gvcf_hidx" "$TMP/pair.fmd" > /dev/null 2>> "$TMP/h.log" || { echo "FAIL: asmqc-idx --homology"; exit 1; }
+check "$(cmp -s "$TMP/gvcf_h/CAND.g.vcf" "$TMP/gvcf_hidx/CAND.g.vcf" && echo 1 || echo 0)" "--homology: asmqc-idx and asmqc-fa identical"
+check "$($PY - "$TMP" <<'EOF2'
+import sys
+d = sys.argv[1]
+def dels(fn):
+    n = 0
+    for l in open(fn):
+        if l[0] == '#': continue
+        f = l.split('\t'); a = f[4].split(',')[0]
+        if f[0] == 'chr1' and len(f[3]) > len(a) and 699000 <= int(f[1]) <= 703100: n += len(f[3]) - 1
+    return n
+print(1 if dels(f'{d}/gvcf_h/CAND.g.vcf') >= 2900 and dels(f'{d}/gvcf_h/CAND.g.vcf') == dels(f'{d}/gvcf/CAND.g.vcf') else 0)
+EOF2
+)" "--homology: the unrelated 3 kb replacement stays deleted (same as default)"
+$PY make_homology_fixture.py "$TMP/hfx" && mkdir -p "$TMP/hfx/g0" "$TMP/hfx/g1"
+"$RB" asmqc-fa -t 2 --gvcf "$TMP/hfx/g0" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2>&1
+"$RB" asmqc-fa -t 2 --homology --gvcf "$TMP/hfx/g1" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2>&1
+check "$($PY - "$TMP/hfx" <<'EOF2'
+import sys
+d = sys.argv[1]
+def cnt(fn, a, b):
+    st = {'ref': 0, 'snp': 0, 'del': 0}
+    for l in open(fn):
+        if l[0] == '#': continue
+        f = l.split('\t'); p = int(f[1]); al = f[4].split(',')[0]
+        if al == '<NON_REF>':
+            e = int(f[7].split('END=')[1].split(';')[0]); st['ref'] += max(0, min(e, b) - max(p, a) + 1)
+        elif len(f[3]) == 1 and len(al) == 1 and a <= p <= b: st['snp'] += 1
+        elif len(f[3]) > len(al): st['del'] += max(0, min(p + len(f[3]) - 1, b) - max(p + 1, a) + 1)
+    return st
+t = {int(l) for l in open(f'{d}/htruth.tsv')}
+h, u = cnt(f'{d}/g1/HCAND.g.vcf', 102001, 106000), cnt(f'{d}/g1/HCAND.g.vcf', 200001, 203000)
+print(1 if h['ref'] + h['snp'] >= 3800 and abs(h['snp'] - len(t)) <= 0.1 * len(t) and u['del'] == 3000 and u['ref'] == 0 else 0)
+EOF2
+)" "--homology fixture: repeat-rich diverged block between unrelated flanks aligned, unrelated 3 kb block not aligned"
+# experimental env switches are read once with atoi: QA_HOMO=1 == --homology, QA_HOMO=0 / QA_REALN=0 == unset
+mkdir -p "$TMP/hfx/e1" "$TMP/hfx/e0"
+QA_HOMO=1 "$RB" asmqc-fa -t 2 --gvcf "$TMP/hfx/e1" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2> "$TMP/hfx/e1.log"
+QA_HOMO=0 QA_REALN=0 QA_NOSPLITREP=0 QA_GAPGLOBAL=0 "$RB" asmqc-fa -t 2 --gvcf "$TMP/hfx/e0" "$TMP/hfx/HREF.fa" "$TMP/hfx/HCAND.fa" > /dev/null 2> "$TMP/hfx/e0.log"
+check "$(grep -q 'homology rescue:' "$TMP/hfx/e1.log" && ! grep -q 'homology rescue:' "$TMP/hfx/e0.log" \
+	&& cmp -s "$TMP/hfx/e1/HCAND.g.vcf" "$TMP/hfx/g1/HCAND.g.vcf" && cmp -s "$TMP/hfx/e0/HCAND.g.vcf" "$TMP/hfx/g0/HCAND.g.vcf" \
+	&& echo 1 || echo 0)" "env: QA_HOMO=1 turns homology on (same gVCF as --homology); QA_HOMO=0, QA_REALN=0 etc. equal unset"
 eval "$($PY - "$TMP" <<'EOF'
 import csv, sys
 r = {x['chrom']: x for x in csv.DictReader(open(f'{sys.argv[1]}/lift.tsv'), delimiter='\t')}

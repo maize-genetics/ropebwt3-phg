@@ -78,7 +78,9 @@ inversions and unusually high divergence are notes. The flag text always says "o
 
 ## Limits (from the guide)
 
-- It is a screen, not an alignment: when you need the alignment itself (gVCF / MAF), use AnchorWave.
+- The QC table is a screen, not an alignment. For SNP and indel calls as a gVCF, see `references/variant-calls.md`
+  (`asmqc-fa --gvcf`, `asmqc-idx`); for a full alignment (MAF), or calls validated against a whole-genome aligner,
+  use AnchorWave.
 - Mapped, identical, inserted and deleted bp agree with AnchorWave within a few percent (24 NAM founders);
   indel event counts are ~0.77x AnchorWave's, and **SNP counts are lower** at a near-constant ratio (sequence
   AnchorWave aligns to a nearby repeat copy is counted here as deleted + inserted). Lines rank the same.

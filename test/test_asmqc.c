@@ -12,6 +12,9 @@
  *  - qf_build_table / qf_scan: rolling-hash anchor table -- uniqueness counted on both strands, windows
  *    with N skipped, assembly hits found on the reverse strand at the right forward position
  *  - qc_same_chrom / qc_is_chr, qc_union, qc_acc_merge, qf_taxon_from_path
+ *  - qa_homo_replace (--homology): inside a replaced segment, a ~10%-diverged homologous 1.5 kb block between
+ *    unrelated flanks is aligned (base states MATCH/SNP over it, the flanks stay deleted); an unrelated pair stays a
+ *    replacement; below the identity floor it stays a replacement
  */
 #include "../asmqc.c"
 
@@ -305,7 +308,7 @@ static void test_names_and_intervals(void)
 	CHECK(qc_union(&x, 1u << QC_SYN_FWD, buf) == 20, "qc_union: overlapping spans counted once");
 	CHECK(qc_union(&x, 1u << QC_SYN_FWD | 1u << QC_SYN_INV, buf) == 30, "qc_union: class mask");
 	y.n_pts = 7; y.ins_max = 50; y.del_max = 3; y.b.snp = 4; y.b.pen = 16; y.b.del_max = 9;
-	qa_event(&y.b, 9, 1, 0, 0);
+	qa_event(&y.b, 9, 1, 0, 0, 0);
 	qc_add_ivl(&y, 100, 200, QC_OTHER);
 	x.ins_max = 10; x.b.snp = 1;
 	qc_acc_merge(&x, &y);
@@ -344,6 +347,103 @@ static void test_chain_kmers(void)
 	qa_buf_free(&b);
 }
 
+static void test_homology(void)
+{
+	qa_buf_t b; memset(&b, 0, sizeof(b));
+	uint8_t *R = (uint8_t*)malloc(8000), *A = (uint8_t*)malloc(8000), *H = (uint8_t*)malloc(2000);
+	int64_t i, n_al, n_snp, n_del, lr, la, h_snp = 0;
+	qa_stat_t st;
+	qa_homo_on = 1, qa_homo_len = 300, qa_homo_id = 0.85, qa_homo_k = 13;
+	// R = 2 kb unrelated + H (1.5 kb) + 1 kb unrelated; A = 2.5 kb unrelated + H' (~8% substitutions, two 2-bp indels) + 0.7 kb unrelated
+	rand_seq(H, 1500);
+	rand_seq(R, 2000); memcpy(R + 2000, H, 1500); rand_seq(R + 3500, 1000); lr = 4500;
+	rand_seq(A, 2500); la = 2500;
+	for (i = 0; i < 1500; ++i) {
+		if (i == 500 || i == 1000) { A[la++] = 1 + rnd() % 4; A[la++] = 1 + rnd() % 4; } // 2 bp insertions
+		if (rnd() % 100 < 8) A[la++] = 1 + (H[i] % 4), ++h_snp; else A[la++] = H[i];
+	}
+	rand_seq(A + la, 700); la += 700;
+	b.gst_len = 10000; b.gst = (uint8_t*)calloc(b.gst_len, 1);
+	memset(&st, 0, sizeof(st));
+	qa_homo_replace(R, lr, A, la, &b, &st, 0, 1, 0);
+	for (i = 2000, n_al = n_snp = n_del = 0; i < 3500; ++i) {
+		int v = b.gst[i] & 7;
+		n_al += (v >= QA_G_MATCH && v <= QA_G_SNP + 3), n_snp += (v >= QA_G_SNP && v <= QA_G_SNP + 3), n_del += (v == QA_G_DEL);
+	}
+	CHECK(n_al >= 1400 && n_snp >= h_snp * 8 / 10 && n_snp <= h_snp * 12 / 10, "homology: the diverged homologous block inside a replacement is aligned (SNPs ~ planted)");
+	for (i = 0, n_del = 0; i < 1900; ++i) n_del += ((b.gst[i] & 7) == QA_G_DEL);
+	CHECK(n_del >= 1800, "homology: the unrelated left flank stays deleted");
+	free(st.hist);
+	// unrelated pair: stays a replacement
+	memset(b.gst, 0, b.gst_len); b.n_gi = b.n_gp = 0;
+	rand_seq(R, 3000); rand_seq(A, 3000);
+	memset(&st, 0, sizeof(st));
+	qa_homo_replace(R, 3000, A, 3000, &b, &st, 0, 1, 0);
+	for (i = 0, n_del = 0; i < 3000; ++i) n_del += ((b.gst[i] & 7) == QA_G_DEL);
+	CHECK(n_del == 3000 && st.snp == 0, "homology: an unrelated 3 kb pair stays deleted + inserted");
+	free(st.hist);
+	// the same homologous block with a 0.95 identity floor: not aligned
+	memset(b.gst, 0, b.gst_len); b.n_gi = b.n_gp = 0;
+	rand_seq(R, 2000); memcpy(R + 2000, H, 1500); rand_seq(R + 3500, 1000);
+	qa_homo_id = 0.95;
+	memset(&st, 0, sizeof(st));
+	qa_homo_replace(R, lr, A, la, &b, &st, 0, 1, 0);
+	for (i = 2000, n_del = 0; i < 3500; ++i) n_del += ((b.gst[i] & 7) == QA_G_DEL);
+	CHECK(n_del == 1500, "homology: below the identity floor the block stays a replacement");
+	free(st.hist);
+	qa_homo_on = 0, qa_homo_id = 0.85;
+	free(b.gst); b.gst = 0;
+	free(R); free(A); free(H); qa_buf_free(&b);
+}
+
+/* run qc_gvcf_emit on a reference string with per-base states; returns the number of deletion records and
+ * their first POS / REF length, plus the count of deleted bases dropped for want of an anchor (cnt[5]) */
+static int gvcf_dels(const char *ref, const char *state, long *pos1, int *reflen, int64_t *dropped)
+{
+	int64_t len = strlen(ref), i, cnt[8];
+	uint8_t *R = (uint8_t*)malloc(len), *g = (uint8_t*)malloc(len);
+	qa_buf_t b;
+	FILE *fp = tmpfile();
+	char line[1024];
+	int n = 0;
+	memset(&b, 0, sizeof(b)); memset(cnt, 0, sizeof(cnt));
+	for (i = 0; i < len; ++i) {
+		R[i] = ref[i] == 'A'? 1 : ref[i] == 'C'? 2 : ref[i] == 'G'? 3 : 4;
+		g[i] = state[i] == 'M'? QA_G_MATCH : state[i] == 'D'? QA_G_DEL : state[i] == 'U'? QA_G_UNK : QA_G_NONE;
+	}
+	qc_gvcf_emit(fp, "chr", "asm", R, len, g, &b, cnt);
+	rewind(fp);
+	*pos1 = -1, *reflen = 0;
+	while (fgets(line, sizeof(line), fp)) {
+		char rf[256], al[256]; long ps;
+		if (sscanf(line, "%*s %ld %*s %255s %255[^,\t]", &ps, rf, al) == 3 && strlen(rf) > 1 && strlen(al) == 1) {
+			if (n++ == 0) *pos1 = ps, *reflen = (int)strlen(rf);
+		}
+	}
+	*dropped = cnt[5];
+	fclose(fp); free(R); free(g); qa_buf_free(&b);
+	return n;
+}
+
+static void test_gvcf_del_anchor(void)
+{
+	long pos; int rl, n; int64_t dr;
+	// a deletion inside a homopolymer away from any edge is left-aligned all the way: anchor = the T before the run
+	n = gvcf_dels("CGTAAAAACGTACG", "MMMMMMMDMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 3 && rl == 2 && dr == 0, "gvcf: deletion in a homopolymer is left-aligned onto the base before the run");
+	// homopolymer at the start of the sequence: the shift must stop one base short so the deletion keeps an anchor
+	n = gvcf_dels("AAAAACGTACGTAC", "MMMDMMMMMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 1 && rl == 2 && dr == 0, "gvcf: left-aligning to the sequence start keeps the deletion record (anchor = base 1)");
+	// homopolymer that starts right after an unaligned base, and after a no-call (N) base
+	n = gvcf_dels("CAAAAACGTACGTA", "-MMMDMMMMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 2 && rl == 2 && dr == 0, "gvcf: left-aligning up to an unaligned base keeps the deletion record");
+	n = gvcf_dels("CAAAAACGTACGTA", "UMMMDMMMMMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 2 && rl == 2 && dr == 0, "gvcf: left-aligning up to a no-call base keeps the deletion record");
+	// two deletions in one homopolymer still join into one left-aligned record (the second run meets the first)
+	n = gvcf_dels("CGTAAAAAAACGTA", "MMMMDMMMDMMMMM", &pos, &rl, &dr);
+	CHECK(n == 1 && pos == 3 && rl == 3 && dr == 0, "gvcf: two deletions in one homopolymer join into one left-aligned record");
+}
+
 int main(void)
 {
 	test_gapcost();
@@ -354,6 +454,8 @@ int main(void)
 	test_hash_table();
 	test_names_and_intervals();
 	test_chain_kmers();
+	test_homology();
+	test_gvcf_del_anchor();
 	printf("test_asmqc: %d passed, %d failed\n", n_pass, n_fail);
 	return n_fail? 1 : 0;
 }

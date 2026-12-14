@@ -733,10 +733,23 @@ B97     clean
 * `asmqc-fa ref.fa asm.fa...` — from FASTA: anchors, chains, and base-level alignment between anchors with
   AnchorWave's 2-piece affine gap model (ksw2). `--chains` / `--variants` write where each reference
   region went and every SNP/INS/DEL with its position.
+* `asmqc-fa --gvcf DIR ...` — per-assembly gVCF (SNP/indel records + reference blocks; unaligned = missing).
+* `asmqc-idx --ref-prefix=B73 [--lines FILE] --gvcf DIR idx.fmd [taxon ...]` — the same calls for assemblies
+  inside an index, sequence pulled from the FMD (no FASTA); output identical to `asmqc-fa` on the source FASTAs.
 * `asmqc --ref-prefix=B73 -k K -s S idx.lift idx.fmd.len.gz` — the structural part only, in seconds, from
   an existing index's `.lift` (no SNPs).
 * `scripts/asmqc_summary.py`, `scripts/asmqc_vs_anchorwave.py` — review flags; agreement with
   `phg calc-vcf-metrics` output.
+
+Variant calls for two assemblies from FASTA, or for every assembly in an index (then `bgzip` and
+`bcftools index` each `gvcf/*.g.vcf`):
+```sh
+ropebwt3 asmqc-fa  -t 16 --gvcf gvcf/ B73.fa lineA.fa lineB.fa > qc.tsv
+ropebwt3 asmqc-idx -t 16 --gvcf gvcf/ --ref-prefix=B73 idx.fmd > qc.tsv
+```
+Assembly and reference names must not contain `_`, and chromosome names must agree between them (`chr01`,
+`Chr1` and `1` match; `Chromosome01` does not). [scripts/genic-prescreen/](scripts/genic-prescreen/README.md)
+turns these calls into a BED of regions where a forced whole-genome alignment gives runs of false SNPs.
 
 Start with the user guide, [docs/asmqc-guide.md](docs/asmqc-guide.md) (what it does, quick start, reading
 the output and flags, review workflow, FAQ). The method, all output columns, the validation against
