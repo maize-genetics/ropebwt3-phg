@@ -414,7 +414,9 @@ static int gvcf_dels(const char *ref, const char *state, long *pos1, int *reflen
 	char line[1024];
 	int n = 0;
 	memset(&b, 0, sizeof(b)); memset(cnt, 0, sizeof(cnt));
+	b.gas32 = (uint32_t*)calloc(len, sizeof(uint32_t)); // assembly position of each reference base (identity here)
 	for (i = 0; i < len; ++i) {
+		b.gas32[i] = (uint32_t)i;
 		R[i] = ref[i] == 'A'? 1 : ref[i] == 'C'? 2 : ref[i] == 'G'? 3 : 4;
 		g[i] = state[i] == 'M'? QA_G_MATCH : state[i] == 'D'? QA_G_DEL : state[i] == 'U'? QA_G_UNK : QA_G_NONE;
 	}
@@ -428,7 +430,7 @@ static int gvcf_dels(const char *ref, const char *state, long *pos1, int *reflen
 		}
 	}
 	*dropped = cnt[5];
-	fclose(fp); free(R); free(g); qa_buf_free(&b);
+	fclose(fp); free(R); free(g); free(b.gas32); qa_buf_free(&b);
 	return n;
 }
 
