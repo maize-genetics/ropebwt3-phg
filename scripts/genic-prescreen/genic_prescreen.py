@@ -235,14 +235,17 @@ def read_asmqc(bcftools, gvcf, chrom, sp, regions, pad):
     inv = np.zeros(sp.n, bool)
     snps, reps, dels, ins = [], [], [], []      # snps (pos, ref, alt); reps (s, e, delseq, insseq); dels (s, e); ins (pos, len)
     pend = None                                  # pending deletion: [s, e, seq, inv]
+    pins = None                                  # pending insertion: [pos, inserted seq, inv]
     fmt = r"%POS\t%REF\t%ALT{0}\t%INFO/END\t%INFO/INV\n"
 
     def flush():
-        nonlocal pend
+        nonlocal pend, pins
         if pend:
             dels.append((pend[0], pend[1])); sp.paint(st, pend[0], pend[1], DEL)
             if pend[3]: sp.paint(inv, pend[0], pend[1], True)
-        pend = None
+        if pins:
+            ins.append((pins[0], len(pins[1])))
+        pend = None; pins = None
 
     for p, r, a, e, iv in query(bcftools, gvcf, chrom, regions, fmt, pad):
         p = int(p); isinv = iv not in (".", "0", "")
@@ -266,6 +269,15 @@ def read_asmqc(bcftools, gvcf, chrom, sp, regions, pad):
             if isinv or pend[3]: sp.paint(inv, s, eend, True)
             pend = None
             continue
+        if pins and p == pins[0] + 1 and lr > 1 and la == 1 and r[0] == a:
+            # insertion followed by a deletion starting at the next base = one replacement (asmqc writes the two
+            # halves of a replacement in either order)
+            s, eend = p + 1, p + lr - 1
+            sp.paint(st, p, p, REF)
+            reps.append((s, eend, r[1:], pins[1])); sp.paint(st, s, eend, REP)
+            if isinv or pins[2]: sp.paint(inv, s, eend, True)
+            pins = None
+            continue
         flush()
         if lr == 1 and la == 1:
             snps.append(p); sp.paint(st, p, p, SNP)
@@ -273,7 +285,7 @@ def read_asmqc(bcftools, gvcf, chrom, sp, regions, pad):
             sp.paint(st, p, p, REF)
             pend = [p + 1, p + lr - 1, r[1:], isinv]
         elif lr == 1 and la > 1 and a[0] == r:
-            sp.paint(st, p, p, REF); ins.append((p, la - 1))
+            sp.paint(st, p, p, REF); pins = [p, a[1:], isinv]
         elif lr == 1 and la > 1:                # one replaced base carrying the inserted sequence
             reps.append((p, p, r, a)); sp.paint(st, p, p, REP)
         else:                                   # complex (not produced by asmqc; keep as replacement)

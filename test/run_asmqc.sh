@@ -9,7 +9,7 @@ set -u
 cd "$(dirname "$0")"
 RB=../ropebwt3
 TMP=tmp_asmqc
-PY=python3
+PY=${PY:-python3}
 rm -rf "$TMP"; mkdir -p "$TMP"
 n_pass=0; n_fail=0
 check() { if [ "$1" = 1 ]; then echo "ok   - $2"; n_pass=$((n_pass+1)); else echo "FAIL - $2"; n_fail=$((n_fail+1)); fi; }
@@ -102,6 +102,24 @@ check "$GVCF_ASMPOS_HDR" "gvcf: ASM_Start / ASM_End declared in the header"
 check "$GVCF_ASMPOS" "gvcf: ASM_Start..ASM_End of every record (both strands; blocks, SNPs, indels, replacements) is the record's assembly allele in CAND"
 if command -v bcftools >/dev/null 2>&1; then
 	check "$(bcftools view -H "$TMP/gvcf/CAND.g.vcf" 2>/dev/null | wc -l | awk '{print ($1 > 1000)}')" "gvcf: bcftools parses it"
+fi
+
+# ---- SNP-run screen batch driver: a failed line must not look complete ----
+PS=../scripts/genic-prescreen
+mkdir -p "$TMP/rl"
+echo CAND > "$TMP/rl/lines.txt"
+ASMQC_DIR="$TMP/gvcf" PYTHON=false "$PS/run_lines.sh" "$TMP/rl/lines.txt" "$TMP/rl/out" > "$TMP/rl/fail.log" 2>&1; rc=$?
+check "$( [ $rc != 0 ] && [ ! -e "$TMP/rl/out/CAND.done" ] && grep -qx CAND "$TMP/rl/out/failed.txt" && echo 1 || echo 0 )" \
+	"run_lines.sh: a failed line exits non-zero, writes no .done file and is listed in failed.txt"
+check "$( (. "$PS/portable.sh"; GNU_TIME=""; [ "$(timev -o /dev/null echo x)" = x ] && [ "$(printf 'a b\nc\n' | xargs_lines -n 1 echo | wc -l)" = 2 ]) && echo 1 || echo 0 )" \
+	"portable.sh: timev runs the command without GNU time; xargs_lines splits on newlines only"
+if command -v bcftools >/dev/null 2>&1 && $PY -c 'import numpy' 2>/dev/null; then
+	bcftools view -Oz -o "$TMP/rl/CAND.g.vcf.gz" "$TMP/gvcf/CAND.g.vcf" 2>/dev/null && bcftools index -f "$TMP/rl/CAND.g.vcf.gz"
+	ASMQC_DIR="$TMP/rl" PYTHON=$PY "$PS/run_lines.sh" "$TMP/rl/lines.txt" "$TMP/rl/out" > "$TMP/rl/ok.log" 2>&1; rc=$?
+	check "$( [ $rc = 0 ] && [ -s "$TMP/rl/out/CAND.done" ] && [ ! -e "$TMP/rl/out/failed.txt" ] && echo 1 || echo 0 )" \
+		"run_lines.sh: rerunning after a failure processes the line and exits 0"
+	check "$(awk -F'\t' '$1 ~ /chr1$/ && $2 >= 699990 && $2 <= 700010 && $3 >= 702990 && $3 <= 703010 {print $4}' "$TMP/rl/out/CAND.intervals.tsv" | grep -c '^replacement_similar_length$' | awk '{print ($1 == 1)}')" \
+		"genic_prescreen.py: the 3 kb replacement (written as insertion then deletion) is one replacement, not a deletion"
 fi
 
 # ---- lift mode: build a two-genome index, lift, asmqc ----

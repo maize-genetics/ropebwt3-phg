@@ -29,6 +29,7 @@ done
 shift $((OPTIND - 1))
 : "${IDX:?-x IDX.fmd}" "${REF:?-r REF_TAXON}" "${OUT:?-o OUT_DIR}"; GFF=${GFF:-}
 mkdir -p "$OUT/gvcf" "$OUT/chains" "$OUT/logs"
+. "$HERE/portable.sh"
 [ -z "$ISA" ] && [ -s "$IDX.isa" ] && ISA="$IDX.isa"
 sel=()
 if [ -n "$LIST" ]; then sel=(--lines "$LIST");
@@ -36,9 +37,9 @@ elif [ "${1:-all}" != "all" ]; then sel=("$@"); fi
 args=(--ref-prefix="$REF" -t "$T" --gvcf "$OUT/gvcf" --chains "$OUT/chains/all.chains.tsv")
 [ -n "$ISA" ] && args+=(--isa "$ISA")
 if [ ${#sel[@]} -gt 0 ] && [ "${sel[0]}" = "--lines" ]; then
-  /usr/bin/time -v "$RB" asmqc-idx "${args[@]}" --lines "$LIST" "$IDX" > "$OUT/qc.tsv" 2> "$OUT/logs/asmqc-idx.log"
+  timev "$RB" asmqc-idx "${args[@]}" --lines "$LIST" "$IDX" > "$OUT/qc.tsv" 2> "$OUT/logs/asmqc-idx.log"
 else
-  /usr/bin/time -v "$RB" asmqc-idx "${args[@]}" "$IDX" "${sel[@]}" > "$OUT/qc.tsv" 2> "$OUT/logs/asmqc-idx.log"
+  timev "$RB" asmqc-idx "${args[@]}" "$IDX" "${sel[@]}" > "$OUT/qc.tsv" 2> "$OUT/logs/asmqc-idx.log"
 fi
 # split chains per taxon (asm_seq = <taxon>_<contig>)
 awk -F'\t' -v d="$OUT/chains" 'NR==1{h=$0; next} {t=$4; sub(/_.*/, "", t); f=d "/" t ".chains.tsv";
