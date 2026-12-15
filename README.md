@@ -58,6 +58,8 @@ echo CCAGGACCCCTGTCCAGTGTTAGACAGGAGCATGCAG | ./ropebwt3 sw -eN200 -Lm10 human579
   - [RNAseq: chaining and PAV placement](#chain)
   - [Extracting sequence by coordinate](#extract)
   - [GRITS pipeline](#grits)
+  - [Assembly QC against a reference](#asmqc)
+  - [SNP and indel matrices for regions (prototype)](#regsnp)
   - [Deprecated](#deprecated)
   - [Indexing](#build)
   - [Binary BWT formats](#format)
@@ -754,6 +756,66 @@ turns these calls into a BED of regions where a forced whole-genome alignment gi
 Start with the user guide, [docs/asmqc-guide.md](docs/asmqc-guide.md) (what it does, quick start, reading
 the output and flags, review workflow, FAQ). The method, all output columns, the validation against
 AnchorWave on 24 NAM founders and the experimental switches are in [docs/asmqc.md](docs/asmqc.md).
+
+### <a name="regsnp"></a>SNP and indel matrices for regions of a pangenome (`regsnp`, prototype)
+
+`regsnp` calls SNPs and indels for every assembly of a panel in a set of reference regions (for example genes
+plus 1 kb each side) and writes one joint table: variant rows by haplotypes. It is meant for association
+mapping from a pangenome without whole-genome alignment and without VCFs. It reads the assemblies from FASTA
+and uses the panel's `lift` file only to find where each region sits in each assembly. **This is a prototype
+on the `proto-tripsacum-snps` branch: every cut-off is a first choice and none is calibrated.**
+
+```sh
+# asm.tsv: name<TAB>fasta per line; the first line is the reference (the name given to lift --ref-prefix)
+# regions.bed: chrom  start(0-based)  end  name
+# panel.len.txt: sequence names in lift order (first column of the .len.gz)
+ropebwt3 regsnp -t 16 -a asm.tsv -L panel.lift -l panel.len.txt -b regions.bed -o out \
+    -J -N -X 200000 -p -K -R -Q -M -f
+```
+
+For each haplotype and region it does three things:
+
+1. **Locate.** Lift anchors of the haplotype near the region are chained in both orientations. Anchors are
+   needed on both sides of the region (`-r`); a cell without them is retried with a wider flank (`-X`) and
+   then with pairwise-unique 31-mers (`-f`). A cell that still has no interval is missing, not reference.
+2. **Align.** Chain anchors are fixed points. The sequence between them is aligned with ksw2 (two-piece
+   affine, AnchorWave scoring, as in `asmqc-fa`). Blocks too diverged to align base by base are masked
+   (`-y`, `-T`) and count as missing, or become `<DIV>` allele rows with `-D`.
+3. **Call.** SNPs, indels below 50 bp with their sequence, and larger ones as `<DEL>` / `<INS>` with length
+   and a hash of the inserted sequence. A large indel is one row, so it counts as one event.
+
+Outputs for prefix `out`:
+
+| File | Content |
+|---|---|
+| `out.sites.tsv`, `out.geno.npy`, `out.geno.names` | With `-J`. One row per alternative allele; int8 matrix rows x haplotypes: 0 reference, 1 alternative, -1 missing (not aligned), 2 another allele of that haplotype overlaps the row |
+| `out.cells.tsv` | Per haplotype and region: status, orientation, interval, alignment blocks |
+| `out.calls.tsv`, `out.intervals.tsv` | Per haplotype calls and aligned reference intervals (dropped with `-N`) |
+| `out.div_alleles.tsv` | With `-D`. Sequence, carriers and group of each `<DIV>` allele |
+| `out.timing.tsv` | Time per stage |
+
+`ropebwt3 regsnp` without arguments lists all options. `-p -K -R -Q -M` change speed only, not calls.
+
+The Python tools around it are in [proto/tripsacum_snps/](proto/tripsacum_snps/README.md):
+
+* `run_all.sh` goes from the inputs above plus a GFF to the matrix, gene-annotated sites, the checks and one
+  scorecard row, with every path an argument.
+* `c2pickle.py`, `merge.py`: per-gene tables with region class (CDS, UTR, intron, splice site) and coding effect.
+* `metrics.py`, `discordance.py`, `cds_indels.py`, `biochecks.py`, `scorecard.py`: checks that can fail, such
+  as gametes against their parent, the share of coding indels that keep the frame, and the mutation spectrum.
+  The sample names of the truth sets are in `common.py` and must be edited for another panel.
+* `contig_scan.py`, `contig_metrics.py`: contiguity, that is the share of genes and of whole coding sequences
+  aligned end to end in every carrier.
+* `target2_panel.py`, `target2_compare.py`, `run_target2.sh`: a trial with another haplotype as the alignment
+  target, to measure how much the calls depend on the reference.
+* `run_asmqc_baseline.sh`: the same panel through `asmqc-fa --gvcf`, as a baseline.
+* `run_tests.sh`: the test suite (unit fixtures with exact expected rows, invariants, a simulated panel with
+  planted variants, mutation tests). `--fast` takes about a second, `--all` a few minutes. Another caller can
+  be run through the same suite; see "Another caller through the suite" in that README.
+
+Known limits: all calls are against one reference, so sequence absent from it appears only as an insertion
+row; multi-copy genes are located by synteny and other copies are not called; masked blocks are missing data
+unless `-D` is used.
 
 ### <a name="deprecated"></a>Deprecated
 
