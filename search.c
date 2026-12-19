@@ -132,6 +132,7 @@ typedef struct {
 	int32_t exact_min_asm_proj;  // EXACT: apply exact_min_asm_agree only if >= this many assembly hits project
 	int64_t exact_agree_dist;    // EXACT: distance (bp) for an assembly projection to count as agreeing
 	int32_t min_core_len;        // EXACT/PLACED: min exact-match length (read length, or SMEM core on fallback)
+	int32_t filter_early;        // --filter-early: apply --min-core-len / --err-max-events before locating (single-end)
 	int8_t filter_stats;         // append per-read filter features as extra TSV columns
 	// refmap --ed-stats / --ed-hist: per-read best edit distance to each assembly (off by default)
 	char *ed_stats_fn;     // --ed-stats: per-read (and per-pair) table; '.npy' suffix = uint8 matrix (NULL = off)
@@ -1386,6 +1387,13 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 		return;
 	}
 
+	// --filter-early: both tests below only need the exact core, which is known by now. A read failing one would be
+	// located, projected and then dropped (FILTERED, or UNPLACED if no projection held), adding nothing to PS4G/npy.
+	if (p->opt->filter_early && !p->opt->paired) {
+		if (p->opt->min_core_len > 0 && r->core_len < p->opt->min_core_len) { r->status = RB3_RM_FILTERED, r->filt = 'l'; return; }
+		if (p->err_cut >= 0 && (r->n_ev < 0 || r->n_ev > p->err_cut)) { r->status = RB3_RM_FILTERED, r->filt = 'e'; return; }
+	}
+
 	// locate a sample of occurrences; separate reference hits (exact) from assemblies
 	pos = Kmalloc(km, rb3_pos_t, L);
 	{ // RB3_SSA_WALK=old: rb3_ssa_multi() and its sampling-dependent hit order; =oldsort: that walk, hits sorted
@@ -1864,6 +1872,7 @@ static void refmap_filter_pre(pipeline_t *p, step_t *t)
 	if (!p->opt->paired) {
 		for (j = 0; j < t->n_seq; ++j) {
 			refmap_rst_t *r = &t->refmap[j];
+			if (p->opt->filter_early && r->status == RB3_RM_FILTERED && r->filt == 'e') ++p->err_nfilt[0]; // rejected before locating
 			if (!refmap_is_placed(r)) continue;
 			if (p->err_cut >= 0 && (r->n_ev < 0 || r->n_ev > p->err_cut)) refmap_filter1(p, r, 'e', 0);
 			else if (refmap_mf_fail(r->n_eq > 0? r->n_eq : 0, r->qlen, mmf)) refmap_filter1(p, r, 'm', 3);
@@ -3320,6 +3329,7 @@ static ko_longopt_t long_options[] = {
 	{ "exact-min-asm-proj",  ko_required_argument, 395 },
 	{ "exact-agree-dist",    ko_required_argument, 396 },
 	{ "min-core-len",        ko_required_argument, 397 },
+	{ "filter-early",        ko_no_argument,       497 },
 	{ "filter-stats",        ko_no_argument,       398 },
 	{ "ed-stats",            ko_required_argument, 400 },
 	{ "ed-hist",             ko_required_argument, 401 },
@@ -3493,6 +3503,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 395) opt.exact_min_asm_proj = atoi(o.arg);
 		else if (c == 396) opt.exact_agree_dist = rb3_parse_num(o.arg);
 		else if (c == 397) opt.min_core_len = atoi(o.arg);
+		else if (c == 497) opt.filter_early = 1;
 		else if (c == 398) opt.filter_stats = 1;
 		else if (c == 501) opt.flag |= RB3_MF_NO_KALLOC;
 		else if (c == 502) rb3_dbg_flag |= RB3_DBG_DAWG;
@@ -3628,6 +3639,10 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			fprintf(stderr, "  --exact-min-asm-proj=INT  apply --exact-min-asm-agree only with >= INT projections [%d]\n", opt.exact_min_asm_proj);
 			fprintf(stderr, "  --exact-agree-dist=NUM  see --exact-min-asm-agree [%ld]\n", (long)opt.exact_agree_dist);
 			fprintf(stderr, "  --min-core-len=INT  EXACT/PLACED: min exact-match length (SMEM core on fallback) (0 = off)\n");
+			fprintf(stderr, "  --filter-early    single-end: reject reads failing --min-core-len or a fixed/calibrated\n"
+			                "                    --err-max-events BEFORE they are located and projected (faster). --ps4g/--npy\n"
+			                "                    are unchanged; such rows are FILTERED with no hit list, including reads that\n"
+			                "                    would otherwise have ended UNPLACED\n");
 			fprintf(stderr, "  --filter-stats    append core_len,n_proj,n_chr_agree,spread,n_ref_hits,a_proj,a_agree,\n");
 			fprintf(stderr, "                    filter-reason columns to each output row\n");
 			fprintf(stderr, "  Edit-distance statistics (off by default; placement output is unchanged):\n");
