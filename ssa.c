@@ -214,8 +214,21 @@ end_ssa_multi:
 typedef struct {
 	int64_t lo, hi, off;
 	int32_t n_left;
+	int8_t stg; // 0: frame entry prefetched; 1: block prefetched, ready for the rank
 	uint8_t done[SSA_SET_MAX];
 } ssa_grp_t;
+
+static inline void ssa_grp_pf_frame(const rld_t *e, const ssa_grp_t *g)
+{
+	rld_prefetch_frame(e, g->hi - g->lo == 1? g->lo : g->lo - 1);
+	if (g->hi - g->lo > 1) rld_prefetch_frame(e, g->hi);
+}
+
+static inline void ssa_grp_pf_blk(const rld_t *e, const ssa_grp_t *g)
+{
+	rld_prefetch_blk(e, g->hi - g->lo == 1? g->lo : g->lo - 1);
+	if (g->hi - g->lo > 1) rld_prefetch_blk(e, g->hi);
+}
 
 #define pos_lt(a, b) ((a).sid < (b).sid || ((a).sid == (b).sid && (a).pos < (b).pos))
 static void ssa_pos_sort(int64_t n, rb3_pos_t *a) // insertion sort: n is at most SSA_SET_MAX and usually a few tens
@@ -253,7 +266,8 @@ int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, in
 {
 	int64_t n_sa = 0, m = f->acc[1], ok[RB3_ASIZE], ol[RB3_ASIZE], tmp[RB3_ASIZE];
 	ssa_grp_t *st;
-	int32_t n_st = 0, m_st = 8;
+	int32_t n_st = 0, m_st = 16, i;
+	const rld_t *e = f->is_fmd? f->e : 0;
 	if (max_sa == 0 || lo >= hi) return 0;
 	if (hi - lo > max_sa || hi - lo > SSA_SET_MAX || lo < m) { // capped, too wide, or sentinel rows: the sampling walk
 		n_sa = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa);
@@ -261,79 +275,82 @@ int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, in
 		return n_sa;
 	}
 	st = Kmalloc(km, ssa_grp_t, m_st);
-	st[0].lo = lo, st[0].hi = hi, st[0].off = 0, st[0].n_left = (int32_t)(hi - lo);
+	st[0].lo = lo, st[0].hi = hi, st[0].off = 0, st[0].n_left = (int32_t)(hi - lo), st[0].stg = 0;
 	memset(st[0].done, 0, hi - lo);
 	ssa_grp_sample(ssa, m, &st[0], sa, &n_sa);
 	n_st = st[0].n_left > 0? 1 : 0;
+	if (n_st && e) ssa_grp_pf_frame(e, &st[0]);
+	// The groups are independent, and a rank is two cache misses (frame entry, then block). So the
+	// groups advance in turn, one base per round, and each visit prepares the next: after a step the
+	// frame entry of the next rank is prefetched; on the next visit, the block it points to; on the
+	// visit after that, the rank itself.
 	while (n_st > 0) {
-		ssa_grp_t *g = &st[n_st - 1]; // the group on top is advanced in place until it splits or is finished
-		int32_t c, nc = 0, c1 = -1, n = (int32_t)(g->hi - g->lo), j;
-		if (n == 1) { // one row left (the usual end of a walk): a single rank gives its character and the next row
-			int64_t k = g->lo;
-			while (1) {
-				c = rb3_fmi_rank1a(f, k, ok);
-				if (c == 0) { sa[n_sa].sid = ssa->r2i[ok[0]], sa[n_sa++].pos = g->off; break; }
-				k = f->acc[c] + ok[c], ++g->off;
-				if (((k - m) & ((1LL << ssa->ss) - 1)) == 0) {
-					int64_t l = (k - m) >> ssa->ss;
-					sa[n_sa].sid = ssa->ssa[l] & ((1LL << ssa->ms) - 1), sa[n_sa++].pos = g->off + (ssa->ssa[l] >> ssa->ms);
-					break;
+		for (i = 0; i < n_st; ++i) {
+			ssa_grp_t *g = &st[i];
+			int32_t c, nc = 0, c1 = -1, n = (int32_t)(g->hi - g->lo), j, fin = 0;
+			if (e && g->stg == 0) { ssa_grp_pf_blk(e, g); g->stg = 1; continue; }
+			if (n == 1) { // one row: a single rank gives its character and the next row
+				c = rb3_fmi_rank1a(f, g->lo, ok);
+				if (c == 0) sa[n_sa].sid = ssa->r2i[ok[0]], sa[n_sa++].pos = g->off, fin = 1;
+				else {
+					int64_t k = f->acc[c] + ok[c];
+					++g->off;
+					if (((k - m) & ((1LL << ssa->ss) - 1)) == 0) {
+						int64_t l = (k - m) >> ssa->ss;
+						sa[n_sa].sid = ssa->ssa[l] & ((1LL << ssa->ms) - 1), sa[n_sa++].pos = g->off + (ssa->ssa[l] >> ssa->ms);
+						fin = 1;
+					} else g->lo = k, g->hi = k + 1;
+				}
+			} else {
+				rb3_fmi_rank2a(f, g->lo, g->hi, ok, ol);
+				for (c = 0; c < 6; ++c)
+					if (ok[c] < ol[c]) ++nc, c1 = c;
+				if (nc == 1 && c1 > 0) { // all rows preceded by the same base: same rows, same order
+					g->lo = f->acc[c1] + ok[c1], g->hi = f->acc[c1] + ol[c1], ++g->off;
+					ssa_grp_sample(ssa, m, g, sa, &n_sa);
+					fin = (g->n_left == 0);
+				} else if (nc == 1) { // all rows at the start of a sequence
+					for (j = 0; j < n; ++j)
+						if (!g->done[j]) sa[n_sa].sid = ssa->r2i[ok[0] + j], sa[n_sa++].pos = g->off;
+					fin = 1;
+				} else { // the rows diverge: split by the BWT character of each row
+					ssa_grp_t g0 = *g, *h;
+					int32_t cnt[6], base[6];
+					uint8_t ch[SSA_SET_MAX];
+					for (j = 0; j < n; ++j) ch[j] = (uint8_t)rb3_fmi_rank1a(f, g0.lo + j, tmp);
+					if (n_st + 6 > m_st) {
+						m_st = n_st + 6 + (m_st>>1);
+						st = Krealloc(km, ssa_grp_t, st, m_st);
+					}
+					for (c = 0; c < 6; ++c) cnt[c] = 0, base[c] = -1;
+					for (c = 1; c < 6; ++c) { // the new groups go to the end of the list; slot i is refilled below
+						if (ok[c] >= ol[c]) continue;
+						h = &st[n_st], base[c] = n_st++;
+						h->lo = f->acc[c] + ok[c], h->hi = f->acc[c] + ol[c], h->off = g0.off + 1, h->n_left = 0, h->stg = 0;
+					}
+					for (j = 0; j < n; ++j) {
+						c = ch[j];
+						if (c == 0) {
+							if (!g0.done[j]) sa[n_sa].sid = ssa->r2i[ok[0] + cnt[0]], sa[n_sa++].pos = g0.off;
+						} else {
+							h = &st[base[c]];
+							h->done[cnt[c]] = g0.done[j];
+							if (!g0.done[j]) ++h->n_left;
+						}
+						++cnt[c];
+					}
+					for (c = 5; c >= 1; --c) { // sample the new groups, drop the finished ones (from the end of the list)
+						if (base[c] < 0) continue;
+						h = &st[base[c]];
+						if (h->n_left > 0) ssa_grp_sample(ssa, m, h, sa, &n_sa);
+						if (h->n_left == 0) { if (base[c] != n_st - 1) *h = st[n_st - 1]; --n_st; }
+						else if (e) ssa_grp_pf_frame(e, h);
+					}
+					fin = 1; // the parent itself is gone
 				}
 			}
-			--n_st;
-			continue;
-		}
-		rb3_fmi_rank2a(f, g->lo, g->hi, ok, ol);
-		for (c = 0; c < 6; ++c)
-			if (ok[c] < ol[c]) ++nc, c1 = c;
-		if (nc == 1 && c1 > 0) { // all rows preceded by the same base: same rows, same order
-			g->lo = f->acc[c1] + ok[c1], g->hi = f->acc[c1] + ol[c1], ++g->off;
-			ssa_grp_sample(ssa, m, g, sa, &n_sa);
-			if (g->n_left == 0) --n_st;
-		} else if (nc == 1) { // all rows at the start of a sequence
-			for (j = 0; j < n; ++j)
-				if (!g->done[j]) sa[n_sa].sid = ssa->r2i[ok[0] + j], sa[n_sa++].pos = g->off;
-			--n_st;
-		} else { // the rows diverge: split by the BWT character of each row
-			ssa_grp_t g0 = *g, *h;
-			int32_t cnt[6], base[6];
-			uint8_t ch[SSA_SET_MAX];
-			for (j = 0; j < n; ++j) ch[j] = (uint8_t)rb3_fmi_rank1a(f, g0.lo + j, tmp);
-			--n_st;
-			if (n_st + 6 > m_st) {
-				m_st = n_st + 6 + (m_st>>1);
-				st = Krealloc(km, ssa_grp_t, st, m_st);
-			}
-			for (c = 0; c < 6; ++c) cnt[c] = 0, base[c] = -1;
-			for (c = 1; c < 6; ++c) {
-				if (ok[c] >= ol[c]) continue;
-				h = &st[n_st], base[c] = n_st++;
-				h->lo = f->acc[c] + ok[c], h->hi = f->acc[c] + ol[c], h->off = g0.off + 1, h->n_left = 0;
-			}
-			for (j = 0; j < n; ++j) {
-				c = ch[j];
-				if (c == 0) {
-					if (!g0.done[j]) sa[n_sa].sid = ssa->r2i[ok[0] + cnt[0]], sa[n_sa++].pos = g0.off;
-				} else {
-					h = &st[base[c]];
-					h->done[cnt[c]] = g0.done[j];
-					if (!g0.done[j]) ++h->n_left;
-				}
-				++cnt[c];
-			}
-			for (c = 5, j = n_st; c >= 1; --c) { // sample the new groups; drop the finished ones
-				if (base[c] < 0) continue;
-				h = &st[base[c]];
-				if (h->n_left > 0) ssa_grp_sample(ssa, m, h, sa, &n_sa);
-			}
-			for (c = 1, j = n_st, n_st = base[1] >= 0? base[1] : -1; c < 6; ++c) // compact
-				if (n_st < 0 && base[c] >= 0) n_st = base[c];
-			{
-				int32_t first = n_st, w = n_st;
-				for (c = first; c < j; ++c)
-					if (st[c].n_left > 0) { if (w != c) st[w] = st[c]; ++w; }
-				n_st = w;
-			}
+			if (fin) { st[i] = st[--n_st]; --i; }
+			else if (e) ssa_grp_pf_frame(e, &st[i]), st[i].stg = 0;
 		}
 	}
 	kfree(km, st);
