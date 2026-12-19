@@ -35,3 +35,27 @@ A denser suffix-array sample (`ropebwt3 ssa -s 6`) gives a further 1.6 times but
 | `--filter-early` | apply `--min-core-len` and `--err-max-events` before locating (single-end). npy and PS4G unchanged; text rows of rejected reads lose their hit list. Off by default. |
 | `RB3_SSA_WALK=old\|oldsort` | environment switch for comparison, see above |
 | `RB3_NO_BATCH=1` | locate read by read instead of 32 at a time (same output) |
+
+## Hit order, and two integration checks that fail on this branch
+
+`make test`: the C unit tests and the Python tests pass; `test/run_integration.sh` gives 382 passed, 2 failed.
+With `RB3_SSA_WALK=old` all 384 pass, and with `RB3_SSA_WALK=oldsort` the same two fail, so both failures come
+from the order of the hits, not from joint copy walking. The tests are left as they are.
+
+1. `baseline: ins_query PLACED, 6 carriers`: the expected line lists the carriers in the original order
+   (Oh43, B97, CML247, Mo17, Ki3, Tx303). Here they come out as Mo17, CML247, Ki3, Oh43, Tx303, B97: the same
+   six carriers and the same position.
+2. `--paired: insert size estimate (mean 399.5)`: pair P6 has an exact mate with two reference copies. With
+   sorted hits that mate starts at the copy next to its partner, so the pair is CONC rather than MOVED/RESC
+   and enters the estimate (42 pairs, mean 400.7; expected 41 pairs, mean 399.5). Final positions are the same.
+
+Why the order matters. refmap breaks ties by hit order: the first hit on each assembly sequence, the majority
+reference sequence among the projections, the first of several reference copies. In the original walk the order
+falls out of where the sampled suffix-array rows lie, so it changes when the index is sampled differently
+(`ssa -s`) and carries no meaning. Here it is fixed: hits are sorted by sequence index (the order of the
+sequences in the index), then position.
+
+A fixed order is also one that can be chosen. Ties go to whichever assembly comes first, which is harmless when
+the assemblies are equally good but not when their quality is unequal. If the better assemblies should win
+ties, the sort key in `ssa_pos_sort` (`ssa.c`) is the one place to change, for example to a rank of the
+assemblies by quality given at run time. That is not implemented: for now the order is simply that of the index.
