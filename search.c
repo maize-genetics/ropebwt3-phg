@@ -323,8 +323,9 @@ typedef struct {
 } step_t;
 
 static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r);
-static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_);
+static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_, const int8_t *full);
 static void refmap_query_post(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, const rb3_sai_t *Iq_, rb3_pos_t *pos, int64_t np);
+static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_seq_t *const*seq, int8_t *found, rb3_sai_t *out);
 // RB3_SSA_WALK=old: rb3_ssa_multi() and its sampling-dependent hit order; =oldsort: that walk, hits sorted;
 // default: rb3_ssa_multi_set() (grouped walk, hits sorted)
 static int refmap_walk = -1;
@@ -481,14 +482,22 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 	rb3_pos_t *pos[RB3_RM_CHUNK];
 	int64_t lo[RB3_RM_CHUNK], hi[RB3_RM_CHUNK], np[RB3_RM_CHUNK];
 	long idx[RB3_RM_CHUNK];
+	const m_seq_t *sp[RB3_RM_CHUNK];
+	int8_t full[RB3_RM_CHUNK];
+	rb3_sai_t Ifull[RB3_RM_CHUNK];
 	for (i = st; i < en; ++i) {
 		m_seq_t *s = &t->seq[i];
 		if (rb3_dbg_flag & RB3_DBG_QNAME)
 			fprintf(stderr, "Q\t%s\t%d\n", s->name, tid);
 		rb3_char2nt6(s->len, s->seq);
 		if (p->opt->trim_polya > 0) m_trim_polya(s, p->opt->trim_polya);
-		if (refmap_query_pre(b->km, p, s, &t->refmap[i], &Iq[n])) {
-			lo[n] = Iq[n].x[0], hi[n] = Iq[n].x[0] + Iq[n].size, idx[n] = i;
+		sp[i - st] = s;
+	}
+	refmap_query_interval_batch(&p->fmi, (int32_t)(en - st), sp, full, Ifull); // whole-read matches of the chunk, in step
+	for (i = st; i < en; ++i) {
+		rb3_sai_t I = Ifull[i - st];
+		if (refmap_query_pre(b->km, p, &t->seq[i], &t->refmap[i], &I, &full[i - st])) {
+			Iq[n] = I, lo[n] = I.x[0], hi[n] = I.x[0] + I.size, idx[n] = i;
 			pos[n] = Kmalloc(b->km, rb3_pos_t, L);
 			++n;
 		}
@@ -1133,10 +1142,53 @@ static void refmap_err_edits(const rb3_fmi_t *f, int32_t len, const uint8_t *q, 
 
 // The exact core refmap places a read with: the whole read, else its longest SMEM (first one on
 // ties). Returns 0 if nothing of the read occurs in any genome; *st/*en = the core's read span.
-static int refmap_core(void *km, const pipeline_t *p, const m_seq_t *s, rb3_sai_t *Iq, int32_t *st, int32_t *en)
+// Whole-read backward search for n reads in step, each visit prefetching the next rank of its read
+// (same idea as rb3_ssa_multi_set_batch). found[i] and out[i] are what refmap_query_interval() gives.
+static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_seq_t *const*seq, int8_t *found, rb3_sai_t *out)
+{
+	int32_t act[RB3_RM_CHUNK], n_act = 0, i, k;
+	int64_t at[RB3_RM_CHUNK];
+	int8_t stg[RB3_RM_CHUNK];
+	const rld_t *e = f->is_fmd? f->e : 0;
+	for (i = 0; i < n; ++i) {
+		const m_seq_t *s = seq[i];
+		found[i] = 0;
+		if (s->len <= 0) continue;
+		rb3_fmd_set_intv(f, s->seq[s->len-1], &out[i]);
+		if (out[i].size == 0) continue;
+		if (s->len == 1) { found[i] = 1; continue; }
+		at[i] = s->len - 2, stg[i] = 0, act[n_act++] = i;
+		if (e) rld_prefetch_frame(e, out[i].x[0] > 0? out[i].x[0] - 1 : 0), rld_prefetch_frame(e, out[i].x[0] + out[i].size);
+	}
+	while (n_act > 0) {
+		for (k = 0; k < n_act; ++k) {
+			rb3_sai_t ok[RB3_ASIZE];
+			const uint8_t *q;
+			int c;
+			i = act[k], q = (const uint8_t*)seq[i]->seq;
+			if (e && stg[i] == 0) {
+				rld_prefetch_blk(e, out[i].x[0] > 0? out[i].x[0] - 1 : 0), rld_prefetch_blk(e, out[i].x[0] + out[i].size);
+				stg[i] = 1;
+				continue;
+			}
+			c = q[at[i]];
+			if (c == 0 || c > 4) { act[k--] = act[--n_act]; continue; } // sentinel or ambiguous base: no full match
+			rb3_fmd_extend(f, &out[i], ok, 1);
+			if (ok[c].size == 0) { act[k--] = act[--n_act]; continue; }
+			out[i] = ok[c];
+			if (--at[i] < 0) { found[i] = 1; act[k--] = act[--n_act]; continue; }
+			if (e) rld_prefetch_frame(e, out[i].x[0] > 0? out[i].x[0] - 1 : 0), rld_prefetch_frame(e, out[i].x[0] + out[i].size);
+			stg[i] = 0;
+		}
+	}
+}
+
+// full: 0 for the usual call; else the whole-read search has been done already, *full >= 0 says whether
+// it matched and *Iq holds the interval.
+static int refmap_core(void *km, const pipeline_t *p, const m_seq_t *s, rb3_sai_t *Iq, int32_t *st, int32_t *en, const int8_t *full)
 {
 	const rb3_fmi_t *f = &p->fmi;
-	if (!refmap_query_interval(f, s->len, s->seq, Iq) || Iq->size == 0) {
+	if (!(full? *full : refmap_query_interval(f, s->len, s->seq, Iq)) || Iq->size == 0) {
 		// no end-to-end match (e.g. a sequencing error): fall back to the longest exact core (SMEM)
 		rb3_sai_v mem = {0,0,0};
 		size_t bi;
@@ -1407,7 +1459,7 @@ static int refmap_ed(void *km, const pipeline_t *p, int32_t len, const uint8_t *
 
 // refmap_query() in two halves, so that the locate step between them can be done for many reads at once
 // (worker_for_refmap_chunk). refmap_query_pre() returns 1 when the interval *Iq_ has to be located.
-static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_)
+static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_, const int8_t *full)
 {
 	const rb3_fmi_t *f = &p->fmi;
 	rb3_sai_t Iq;
@@ -1420,7 +1472,8 @@ static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, ref
 	r->n_ev = -1, r->span = -1, r->n_eq = -1;
 	{
 		int32_t st = 0, en = 0;
-		if (!refmap_core(km, p, s, &Iq, &st, &en)) return 0; // nothing of the query occurs in any genome
+		if (full) Iq = *Iq_;
+		if (!refmap_core(km, p, s, &Iq, &st, &en, full)) return 0; // nothing of the query occurs in any genome
 		r->core_len = en - st;
 		if (p->err_edit) { // edit mode: per-base edits, '=' count, overhang, CIGAR
 			err_ed_t e;
@@ -1565,7 +1618,7 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 	int64_t np;
 	int32_t L = p->opt->max_locate;
 	if (p->opt->kmer_len > 0) { refmap_query_kmer(km, p, s, r); return; }
-	if (!refmap_query_pre(km, p, s, r, &Iq)) return;
+	if (!refmap_query_pre(km, p, s, r, &Iq, 0)) return;
 	// locate a sample of occurrences; separate reference hits (exact) from assemblies
 	pos = Kmalloc(km, rb3_pos_t, L);
 	refmap_walk_init();
@@ -2017,7 +2070,7 @@ static void err_cal_worker(void *data, long i, int tid)
 	int32_t st = 0, en = 0;
 	rb3_char2nt6(s->len, s->seq);
 	if (c->p->opt->trim_polya > 0) m_trim_polya(s, c->p->opt->trim_polya);
-	if (!refmap_core(c->km[tid], c->p, s, &Iq, &st, &en)) c->ev[i] = -1, c->eq[i] = -1;
+	if (!refmap_core(c->km[tid], c->p, s, &Iq, &st, &en, 0)) c->ev[i] = -1, c->eq[i] = -1;
 	else if (c->p->err_edit) {
 		err_ed_t e;
 		refmap_err_edits(&c->p->fmi, s->len, s->seq, &Iq, st, en, &e, 0);
