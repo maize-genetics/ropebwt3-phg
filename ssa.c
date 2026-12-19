@@ -213,7 +213,7 @@ end_ssa_multi:
 
 typedef struct {
 	int64_t lo, hi, off;
-	int32_t n_left;
+	int32_t n_left, own; // own: which interval of the batch the group belongs to
 	int8_t stg; // 0: frame entry prefetched; 1: block prefetched, ready for the rank
 	uint8_t done[SSA_SET_MAX];
 } ssa_grp_t;
@@ -262,24 +262,33 @@ static inline void ssa_grp_sample(const rb3_ssa_t *ssa, int64_t m, ssa_grp_t *g,
 	}
 }
 
-int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_t lo, int64_t hi, int64_t max_sa, rb3_pos_t *sa)
+// n intervals at once: the groups of all of them take turns, so there is always other work to do
+// while a prefetch is on its way (one interval alone runs out of groups towards the end of its walk).
+void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_)
 {
-	int64_t n_sa = 0, m = f->acc[1], ok[RB3_ASIZE], ol[RB3_ASIZE], tmp[RB3_ASIZE];
+	int64_t m = f->acc[1], ok[RB3_ASIZE], ol[RB3_ASIZE], tmp[RB3_ASIZE];
 	ssa_grp_t *st;
-	int32_t n_st = 0, m_st = 16, i;
+	int32_t n_st = 0, m_st = n_intv + 16, i, q;
 	const rld_t *e = f->is_fmd? f->e : 0;
-	if (max_sa == 0 || lo >= hi) return 0;
-	if (hi - lo > max_sa || hi - lo > SSA_SET_MAX || lo < m) { // capped, too wide, or sentinel rows: the sampling walk
-		n_sa = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa);
-		ssa_pos_sort(n_sa, sa);
-		return n_sa;
-	}
 	st = Kmalloc(km, ssa_grp_t, m_st);
-	st[0].lo = lo, st[0].hi = hi, st[0].off = 0, st[0].n_left = (int32_t)(hi - lo), st[0].stg = 0;
-	memset(st[0].done, 0, hi - lo);
-	ssa_grp_sample(ssa, m, &st[0], sa, &n_sa);
-	n_st = st[0].n_left > 0? 1 : 0;
-	if (n_st && e) ssa_grp_pf_frame(e, &st[0]);
+	for (q = 0; q < n_intv; ++q) {
+		int64_t lo = lo_[q], hi = hi_[q];
+		ssa_grp_t *g;
+		n_sa_[q] = 0;
+		if (max_sa == 0 || lo >= hi) continue;
+		if (hi - lo > max_sa || hi - lo > SSA_SET_MAX || lo < m) { // capped, too wide, or sentinel rows: the sampling walk
+			n_sa_[q] = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa_[q]);
+			continue;
+		}
+		g = &st[n_st];
+		g->lo = lo, g->hi = hi, g->off = 0, g->n_left = (int32_t)(hi - lo), g->stg = 0, g->own = q;
+		memset(g->done, 0, hi - lo);
+		ssa_grp_sample(ssa, m, g, sa_[q], &n_sa_[q]);
+		if (g->n_left > 0) {
+			if (e) ssa_grp_pf_frame(e, g);
+			++n_st;
+		}
+	}
 	// The groups are independent, and a rank is two cache misses (frame entry, then block). So the
 	// groups advance in turn, one base per round, and each visit prepares the next: after a step the
 	// frame entry of the next rank is prefetched; on the next visit, the block it points to; on the
@@ -287,8 +296,12 @@ int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, in
 	while (n_st > 0) {
 		for (i = 0; i < n_st; ++i) {
 			ssa_grp_t *g = &st[i];
-			int32_t c, nc = 0, c1 = -1, n = (int32_t)(g->hi - g->lo), j, fin = 0;
 			if (e && g->stg == 0) { ssa_grp_pf_blk(e, g); g->stg = 1; continue; }
+			{
+			int32_t c, nc = 0, c1 = -1, n = (int32_t)(g->hi - g->lo), j, fin = 0;
+			rb3_pos_t *sa = sa_[g->own];
+			int64_t n_sa = n_sa_[g->own];
+			const int32_t own = g->own;
 			if (n == 1) { // one row: a single rank gives its character and the next row
 				c = rb3_fmi_rank1a(f, g->lo, ok);
 				if (c == 0) sa[n_sa].sid = ssa->r2i[ok[0]], sa[n_sa++].pos = g->off, fin = 1;
@@ -326,7 +339,7 @@ int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, in
 					for (c = 1; c < 6; ++c) { // the new groups go to the end of the list; slot i is refilled below
 						if (ok[c] >= ol[c]) continue;
 						h = &st[n_st], base[c] = n_st++;
-						h->lo = f->acc[c] + ok[c], h->hi = f->acc[c] + ol[c], h->off = g0.off + 1, h->n_left = 0, h->stg = 0;
+						h->lo = f->acc[c] + ok[c], h->hi = f->acc[c] + ol[c], h->off = g0.off + 1, h->n_left = 0, h->stg = 0, h->own = own;
 					}
 					for (j = 0; j < n; ++j) {
 						c = ch[j];
@@ -349,12 +362,20 @@ int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, in
 					fin = 1; // the parent itself is gone
 				}
 			}
+			n_sa_[own] = n_sa;
 			if (fin) { st[i] = st[--n_st]; --i; }
 			else if (e) ssa_grp_pf_frame(e, &st[i]), st[i].stg = 0;
+			}
 		}
 	}
 	kfree(km, st);
-	ssa_pos_sort(n_sa, sa);
+	for (q = 0; q < n_intv; ++q) ssa_pos_sort(n_sa_[q], sa_[q]);
+}
+
+int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_t lo, int64_t hi, int64_t max_sa, rb3_pos_t *sa)
+{
+	int64_t n_sa = 0;
+	rb3_ssa_multi_set_batch(km, f, ssa, 1, &lo, &hi, max_sa, &sa, &n_sa);
 	return n_sa;
 }
 
