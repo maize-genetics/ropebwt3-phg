@@ -193,6 +193,154 @@ end_ssa_multi:
 	return aux.n_sa;
 }
 
+/*
+ * rb3_ssa_multi_set(): every occurrence of an SA interval, sorted by (sid, pos).
+ *
+ * rb3_ssa_multi() cuts the interval at each sampled row it meets, so after a few hits the rows
+ * walk the BWT one at a time: about n * 2^ss / 2 rank calls for n occurrences. Here the rows of
+ * the interval stay together. One rank2a moves the whole group one base back; rows that share
+ * the preceding base keep their order, so a per-row "done" flag follows them, and a located row
+ * simply stays in the group until all of them are located. The group is split only where the
+ * preceding bases differ (the genomes diverge); the BWT characters of its rows say which row
+ * goes where. That is about 2^ss * ln(n) rank calls, so the cost grows with log n, not n.
+ *
+ * The set of hits is the one rb3_ssa_multi() returns for an interval of at most max_sa rows. The
+ * order of rb3_ssa_multi() depends on the SA sampling rate; here it is fixed by the sort, so the
+ * result is the same for any `ssa -s`. Larger intervals fall back to rb3_ssa_multi() (which
+ * samples max_sa of the rows) and are sorted as well.
+ */
+#define SSA_SET_MAX 256
+
+typedef struct {
+	int64_t lo, hi, off;
+	int32_t n_left;
+	uint8_t done[SSA_SET_MAX];
+} ssa_grp_t;
+
+#define pos_lt(a, b) ((a).sid < (b).sid || ((a).sid == (b).sid && (a).pos < (b).pos))
+static void ssa_pos_sort(int64_t n, rb3_pos_t *a) // insertion sort: n is at most SSA_SET_MAX and usually a few tens
+{
+	int64_t i, j;
+	for (i = 1; i < n; ++i) {
+		rb3_pos_t t = a[i];
+		for (j = i; j > 0 && pos_lt(t, a[j-1]); --j) a[j] = a[j-1];
+		a[j] = t;
+	}
+}
+
+// collect the sampled rows of g that are not located yet; trim located rows off both ends
+static inline void ssa_grp_sample(const rb3_ssa_t *ssa, int64_t m, ssa_grp_t *g, rb3_pos_t *sa, int64_t *n_sa)
+{
+	int64_t k = ((g->lo - m) >> ssa->ss << ssa->ss) + m;
+	int32_t a, b, n = (int32_t)(g->hi - g->lo);
+	for (; k < g->hi; k += 1LL << ssa->ss) {
+		int64_t l = (k - m) >> ssa->ss;
+		if (k < g->lo || g->done[k - g->lo]) continue;
+		sa[*n_sa].sid = ssa->ssa[l] & ((1LL << ssa->ms) - 1);
+		sa[*n_sa].pos = g->off + (ssa->ssa[l] >> ssa->ms);
+		++*n_sa, g->done[k - g->lo] = 1, --g->n_left;
+	}
+	if (g->n_left == 0) return;
+	for (a = 0; g->done[a]; ++a) {}
+	for (b = n; g->done[b-1]; --b) {}
+	if (a > 0 || b < n) {
+		if (a > 0) memmove(g->done, g->done + a, b - a);
+		g->lo += a, g->hi = g->lo + (b - a);
+	}
+}
+
+int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_t lo, int64_t hi, int64_t max_sa, rb3_pos_t *sa)
+{
+	int64_t n_sa = 0, m = f->acc[1], ok[RB3_ASIZE], ol[RB3_ASIZE], tmp[RB3_ASIZE];
+	ssa_grp_t *st;
+	int32_t n_st = 0, m_st = 8;
+	if (max_sa == 0 || lo >= hi) return 0;
+	if (hi - lo > max_sa || hi - lo > SSA_SET_MAX || lo < m) { // capped, too wide, or sentinel rows: the sampling walk
+		n_sa = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa);
+		ssa_pos_sort(n_sa, sa);
+		return n_sa;
+	}
+	st = Kmalloc(km, ssa_grp_t, m_st);
+	st[0].lo = lo, st[0].hi = hi, st[0].off = 0, st[0].n_left = (int32_t)(hi - lo);
+	memset(st[0].done, 0, hi - lo);
+	ssa_grp_sample(ssa, m, &st[0], sa, &n_sa);
+	n_st = st[0].n_left > 0? 1 : 0;
+	while (n_st > 0) {
+		ssa_grp_t *g = &st[n_st - 1]; // the group on top is advanced in place until it splits or is finished
+		int32_t c, nc = 0, c1 = -1, n = (int32_t)(g->hi - g->lo), j;
+		if (n == 1) { // one row left (the usual end of a walk): a single rank gives its character and the next row
+			int64_t k = g->lo;
+			while (1) {
+				c = rb3_fmi_rank1a(f, k, ok);
+				if (c == 0) { sa[n_sa].sid = ssa->r2i[ok[0]], sa[n_sa++].pos = g->off; break; }
+				k = f->acc[c] + ok[c], ++g->off;
+				if (((k - m) & ((1LL << ssa->ss) - 1)) == 0) {
+					int64_t l = (k - m) >> ssa->ss;
+					sa[n_sa].sid = ssa->ssa[l] & ((1LL << ssa->ms) - 1), sa[n_sa++].pos = g->off + (ssa->ssa[l] >> ssa->ms);
+					break;
+				}
+			}
+			--n_st;
+			continue;
+		}
+		rb3_fmi_rank2a(f, g->lo, g->hi, ok, ol);
+		for (c = 0; c < 6; ++c)
+			if (ok[c] < ol[c]) ++nc, c1 = c;
+		if (nc == 1 && c1 > 0) { // all rows preceded by the same base: same rows, same order
+			g->lo = f->acc[c1] + ok[c1], g->hi = f->acc[c1] + ol[c1], ++g->off;
+			ssa_grp_sample(ssa, m, g, sa, &n_sa);
+			if (g->n_left == 0) --n_st;
+		} else if (nc == 1) { // all rows at the start of a sequence
+			for (j = 0; j < n; ++j)
+				if (!g->done[j]) sa[n_sa].sid = ssa->r2i[ok[0] + j], sa[n_sa++].pos = g->off;
+			--n_st;
+		} else { // the rows diverge: split by the BWT character of each row
+			ssa_grp_t g0 = *g, *h;
+			int32_t cnt[6], base[6];
+			uint8_t ch[SSA_SET_MAX];
+			for (j = 0; j < n; ++j) ch[j] = (uint8_t)rb3_fmi_rank1a(f, g0.lo + j, tmp);
+			--n_st;
+			if (n_st + 6 > m_st) {
+				m_st = n_st + 6 + (m_st>>1);
+				st = Krealloc(km, ssa_grp_t, st, m_st);
+			}
+			for (c = 0; c < 6; ++c) cnt[c] = 0, base[c] = -1;
+			for (c = 1; c < 6; ++c) {
+				if (ok[c] >= ol[c]) continue;
+				h = &st[n_st], base[c] = n_st++;
+				h->lo = f->acc[c] + ok[c], h->hi = f->acc[c] + ol[c], h->off = g0.off + 1, h->n_left = 0;
+			}
+			for (j = 0; j < n; ++j) {
+				c = ch[j];
+				if (c == 0) {
+					if (!g0.done[j]) sa[n_sa].sid = ssa->r2i[ok[0] + cnt[0]], sa[n_sa++].pos = g0.off;
+				} else {
+					h = &st[base[c]];
+					h->done[cnt[c]] = g0.done[j];
+					if (!g0.done[j]) ++h->n_left;
+				}
+				++cnt[c];
+			}
+			for (c = 5, j = n_st; c >= 1; --c) { // sample the new groups; drop the finished ones
+				if (base[c] < 0) continue;
+				h = &st[base[c]];
+				if (h->n_left > 0) ssa_grp_sample(ssa, m, h, sa, &n_sa);
+			}
+			for (c = 1, j = n_st, n_st = base[1] >= 0? base[1] : -1; c < 6; ++c) // compact
+				if (n_st < 0 && base[c] >= 0) n_st = base[c];
+			{
+				int32_t first = n_st, w = n_st;
+				for (c = first; c < j; ++c)
+					if (st[c].n_left > 0) { if (w != c) st[w] = st[c]; ++w; }
+				n_st = w;
+			}
+		}
+	}
+	kfree(km, st);
+	ssa_pos_sort(n_sa, sa);
+	return n_sa;
+}
+
 // Like ssa_add_intv() but only stores hits in reference sequences (aux->is_ref) and
 // charges every examined SA entry against aux->scan_left.
 static int32_t ssa_add_intv_ref(const rb3_ssa_t *ssa, ssa_aux_t *aux, int64_t lo, int64_t hi, int64_t off)

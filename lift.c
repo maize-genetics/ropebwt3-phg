@@ -211,17 +211,26 @@ int64_t rb3_lift_n_seq(const rb3_lift_t *lf) { return lf ? lf->n_seq : 0; }
 
 /* ---- project ----------------------------------------------------------- */
 
-static int64_t i64_median(int64_t *a, int64_t n)
+// k-th smallest of a[0..n) by quickselect (a[] is reordered). The windows hold hundreds of
+// anchors, and this is called for every located hit of every read: a full sort was 14% of refmap.
+static int64_t i64_kth(int64_t *a, int64_t n, int64_t k)
 {
-	// nth_element would be faster; n is small (window). Simple sort of a copy.
-	int64_t i, j; // insertion sort
-	for (i = 1; i < n; ++i) {
-		int64_t v = a[i];
-		for (j = i - 1; j >= 0 && a[j] > v; --j) a[j+1] = a[j];
-		a[j+1] = v;
+	int64_t lo = 0, hi = n - 1;
+	while (lo < hi) {
+		int64_t x = a[(lo + hi) >> 1], i = lo, j = hi, t;
+		do {
+			while (a[i] < x) ++i;
+			while (x < a[j]) --j;
+			if (i <= j) { t = a[i], a[i] = a[j], a[j] = t; ++i, --j; }
+		} while (i <= j);
+		if (k <= j) hi = j;
+		else if (k >= i) lo = i;
+		else break;
 	}
-	return a[n>>1];
+	return a[k];
 }
+
+static int64_t i64_median(int64_t *a, int64_t n) { return i64_kth(a, n, n>>1); }
 
 // Optional LOCAL projection, tried before the wide-window median below. The wide
 // median offset over +-win (500kb by default) is robust but coarse: maize has 10-100kb
@@ -340,12 +349,6 @@ void rb3_lift_set_chain(int32_t nb, int interp)
 	lift_chain_nb = nb, lift_chain_interp = interp;
 }
 
-static int i64_cmp(const void *x, const void *y)
-{
-	int64_t a = *(const int64_t*)x, b = *(const int64_t*)y;
-	return a < b? -1 : a > b;
-}
-
 static int lift_project_chain_win(const lift_view_t *v, void *km, int64_t cpos, int64_t W, int64_t D,
 								  int64_t *out_rsid, int64_t *out_rpos, int *out_sign)
 {
@@ -381,8 +384,7 @@ static int lift_project_chain_win(const lift_view_t *v, void *km, int64_t cpos, 
 		for (i = 0; i < n; ++i) // median diagonal of the dominant chain set: excludes chained TE/paralog strays
 			if (sg[i] != 0 && lv_vsid(v, a + i) * 2 + (sg[i] > 0) == best_key)
 				dg[nd++] = lv_val(v, a + i) - s * lv_key(v, a + i);
-		qsort(dg, nd, 8, i64_cmp);
-		med = dg[nd >> 1];
+		med = i64_kth(dg, nd, nd >> 1);
 		kfree(km, dg);
 		for (i = 0; i < n; ++i) {
 			int64_t x = a + i;

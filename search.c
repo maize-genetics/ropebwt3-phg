@@ -1388,7 +1388,15 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 
 	// locate a sample of occurrences; separate reference hits (exact) from assemblies
 	pos = Kmalloc(km, rb3_pos_t, L);
-	np = rb3_ssa_multi(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+	{ // RB3_SSA_WALK=old: rb3_ssa_multi() and its sampling-dependent hit order; =oldsort: that walk, hits sorted
+		static int walk = -1;
+		if (walk < 0) { const char *e = getenv("RB3_SSA_WALK"); walk = !e? 2 : strcmp(e, "old") == 0? 0 : strcmp(e, "oldsort") == 0? 1 : 2; }
+		if (walk == 2) np = rb3_ssa_multi_set(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+		else {
+			np = rb3_ssa_multi(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+			if (walk == 1) qsort(pos, np, sizeof(rb3_pos_t), pos_cmp);
+		}
+	}
 	r->capped = (np >= L);
 	{
 		int ref_found = 0;
