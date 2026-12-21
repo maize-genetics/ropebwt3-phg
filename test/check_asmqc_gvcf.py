@@ -10,7 +10,8 @@ the deleted part of the chr3 LTR element is a deletion. Assembly coordinates: fo
 assembly sequence ASM_Start..ASM_End of CAND_<ASM_Chr> (1-based, read in reference orientation, i.e.
 reverse-complemented with ASM_Start > ASM_End on the '-' strand) must equal the record's assembly
 allele -- the reference bases POS..END for a reference block, ALT otherwise (a deletion's ALT is its
-anchor base, so ASM_Start == ASM_End there). Prints KEY=0/1 lines for the shell test.
+anchor base, so ASM_Start == ASM_End there); records flagged ASM_NONCONTIG are exempt (their span is
+declared unusable) and counted. Prints KEY=0/1 lines for the shell test.
 """
 import sys
 d = sys.argv[1]
@@ -29,7 +30,7 @@ recs = []
 sample = None
 comp = str.maketrans('ACGTN', 'TGCAN')
 asm_n = {'+': 0, '-': 0, 'ins': 0, 'del': 0, 'snp': 0}
-asm_bad, hdr_keys = 0, set()
+asm_bad, asm_nc, hdr_keys = 0, 0, set()
 for line in open(f'{d}/gvcf/CAND.g.vcf'):
     if line.startswith('#CHROM'): sample = line.rstrip('\n').split('\t')[9]
     if line.startswith('##INFO=<ID='): hdr_keys.add(line[11:].split(',')[0])
@@ -43,7 +44,8 @@ for line in open(f'{d}/gvcf/CAND.g.vcf'):
         aseq = cand['CAND_' + info['ASM_Chr']]
         want = ref[f[0]][pos - 1:end] if alt == '<NON_REF>' else alt
         got = aseq[a1 - 1:a2] if st == '+' else aseq[a2 - 1:a1][::-1].translate(comp)
-        if got != want or (a1 > a2) != (st == '-' and len(want) > 1): asm_bad += 1
+        if 'ASM_NONCONTIG' in info: asm_nc += 1
+        elif got != want or (a1 > a2) != (st == '-' and len(want) > 1): asm_bad += 1
         asm_n[st] += 1
         if alt != '<NON_REF>': asm_n['ins' if len(alt) > len(f[3]) else 'del' if len(alt) < len(f[3]) else 'snp'] += 1
     except (KeyError, ValueError): asm_bad += 1
@@ -71,6 +73,6 @@ c2cov = sum(min(r[2], 100_000) - r[1] + 1 for r in recs if r[0] == 'chr2' and r[
 print(f"GVCF_TRANSLOC_MISSING={ok(c2cov <= 1000)}")
 dl = [r for r in recs if r[0] == 'chr3' and len(r[3]) - len(r[4]) > 20000]
 print(f"GVCF_LTR_DEL={ok(len(dl) >= 1)}")
-print(f"GVCF_ASMPOS_HDR={ok({'ASM_Start', 'ASM_End'} <= hdr_keys)}")
+print(f"GVCF_ASMPOS_HDR={ok({'ASM_Start', 'ASM_End', 'ASM_NONCONTIG'} <= hdr_keys)}")
 print(f"GVCF_ASMPOS={ok(asm_bad == 0 and asm_n['+'] > 1000 and asm_n['-'] >= 1 and min(asm_n['ins'], asm_n['del'], asm_n['snp']) >= 5)}")
-print(f"asm coordinates: {asm_bad} bad; records {asm_n}", file=sys.stderr)
+print(f"asm coordinates: {asm_bad} bad, {asm_nc} flagged ASM_NONCONTIG; records {asm_n}", file=sys.stderr)

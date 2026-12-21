@@ -15,6 +15,8 @@
  *  - qa_homo_replace (--homology): inside a replaced segment, a ~10%-diverged homologous 1.5 kb block between
  *    unrelated flanks is aligned (base states MATCH/SNP over it, the flanks stay deleted); an unrelated pair stays a
  *    replacement; below the identity floor it stays a replacement
+ *  - qc_gvcf_emit: deletion anchors after left-alignment; ASM_Start / ASM_End and strand after left-aligning a
+ *    deletion across a chain boundary and an insertion over the same / another assembly run (ASM_NONCONTIG)
  */
 #include "../asmqc.c"
 
@@ -364,7 +366,7 @@ static void test_homology(void)
 	}
 	rand_seq(A + la, 700); la += 700;
 	b.gst_len = 10000; b.gst = (uint8_t*)calloc(b.gst_len, 1);
-	b.gas32 = (uint32_t*)calloc(b.gst_len, sizeof(uint32_t)); b.ga_base = A, b.ga_c0 = 0, b.ga_dir = 1; // assembly coordinates = offsets in A
+	b.gas = (uint32_t*)calloc(b.gst_len, sizeof(uint32_t)); b.ga_base = A, b.ga_c0 = 0, b.ga_dir = 1; // assembly coordinates = offsets in A
 	memset(&st, 0, sizeof(st));
 	qa_homo_replace(R, lr, A, la, &b, &st, 0, 1, 0);
 	for (i = 2000, n_al = n_snp = n_del = 0; i < 3500; ++i) {
@@ -399,7 +401,7 @@ static void test_homology(void)
 	free(st.hist);
 	qa_homo_on = 0, qa_homo_id = 0.85;
 	free(b.gst); b.gst = 0;
-	free(b.gas32); b.gas32 = 0;
+	free(b.gas); b.gas = 0;
 	free(R); free(A); free(H); qa_buf_free(&b);
 }
 
@@ -414,9 +416,9 @@ static int gvcf_dels(const char *ref, const char *state, long *pos1, int *reflen
 	char line[1024];
 	int n = 0;
 	memset(&b, 0, sizeof(b)); memset(cnt, 0, sizeof(cnt));
-	b.gas32 = (uint32_t*)calloc(len, sizeof(uint32_t)); // assembly position of each reference base (identity here)
+	b.gas = (uint32_t*)calloc(len, sizeof(uint32_t)); // assembly position of each reference base (identity here)
 	for (i = 0; i < len; ++i) {
-		b.gas32[i] = (uint32_t)i;
+		b.gas[i] = (uint32_t)i;
 		R[i] = ref[i] == 'A'? 1 : ref[i] == 'C'? 2 : ref[i] == 'G'? 3 : 4;
 		g[i] = state[i] == 'M'? QA_G_MATCH : state[i] == 'D'? QA_G_DEL : state[i] == 'U'? QA_G_UNK : QA_G_NONE;
 	}
@@ -430,8 +432,91 @@ static int gvcf_dels(const char *ref, const char *state, long *pos1, int *reflen
 		}
 	}
 	*dropped = cnt[5];
-	fclose(fp); free(R); free(g); free(b.gas32); qa_buf_free(&b);
+	fclose(fp); free(R); free(g); free(b.gas); qa_buf_free(&b);
 	return n;
+}
+
+/* run qc_gvcf_emit with per-base states, strands ('+' / '-') and assembly positions (0-based), plus at most one
+ * insertion (before reference ins_pos; ins_pos < 0: none); the records are written to out */
+static void gvcf_run(const char *ref, const char *state, const char *strand, const uint32_t *gas,
+					 int64_t ins_pos, const char *ins, int64_t ins_apos, int ins_adir, char *out, int m_out)
+{
+	int64_t len = strlen(ref), i, cnt[8];
+	uint8_t *R = (uint8_t*)malloc(len), *g = (uint8_t*)malloc(len);
+	qa_buf_t b;
+	FILE *fp = tmpfile();
+	size_t n;
+	memset(&b, 0, sizeof(b)); memset(cnt, 0, sizeof(cnt));
+	b.gas = (uint32_t*)calloc(len, sizeof(uint32_t));
+	for (i = 0; i < len; ++i) {
+		b.gas[i] = gas[i];
+		R[i] = ref[i] == 'A'? 1 : ref[i] == 'C'? 2 : ref[i] == 'G'? 3 : 4;
+		g[i] = (state[i] == 'M'? QA_G_MATCH : state[i] == 'D'? QA_G_DEL : QA_G_NONE) | (strand[i] == '-'? QA_G_MINUS : 0);
+	}
+	if (ins_pos >= 0) {
+		int64_t l = strlen(ins);
+		b.m_gi = b.n_gi = 1, b.gi = (qa_gins_t*)calloc(1, sizeof(qa_gins_t));
+		b.m_gp = b.n_gp = l, b.gpool = (uint8_t*)malloc(l);
+		for (i = 0; i < l; ++i) b.gpool[i] = ins[i] == 'A'? 1 : ins[i] == 'C'? 2 : ins[i] == 'G'? 3 : 4;
+		b.gi[0].pos = ins_pos, b.gi[0].off = 0, b.gi[0].len = l, b.gi[0].apos = ins_apos, b.gi[0].adir = ins_adir, b.gi[0].nc = 0;
+	}
+	qc_gvcf_emit(fp, "chr", "asm", R, len, g, &b, cnt);
+	rewind(fp);
+	n = fread(out, 1, m_out - 1, fp);
+	out[n] = 0;
+	fclose(fp); free(R); free(g); free(b.gas); qa_buf_free(&b);
+}
+
+/* the record line at POS pos (copied into line), or 0 */
+static const char *gvcf_rec(const char *out, long pos, char *line, int m)
+{
+	const char *p = out;
+	while (*p) {
+		const char *e = strchr(p, '\n');
+		long ps;
+		int l = e? (int)(e - p) : (int)strlen(p);
+		if (sscanf(p, "%*s %ld", &ps) == 1 && ps == pos && l < m) { memcpy(line, p, l); line[l] = 0; return line; }
+		if (!e) break;
+		p = e + 1;
+	}
+	return 0;
+}
+
+static void test_gvcf_asmpos_shifts(void)
+{
+	char out[4096], l1[512], l2[512];
+	const char *a, *c;
+	{ // deletion left-aligned across a chain boundary: the moved assembly base keeps its own strand
+		// ref CATTTGC; bases 0-3 matched on '+' (assembly 100-103), base 4 deleted by a '-' chain, 5-6 on '-'
+		static const uint32_t gas[] = { 100, 101, 102, 103, 0, 50, 49 };
+		gvcf_run("CATTTGC", "MMMMDMM", "++++---", gas, -1, 0, 0, 0, out, sizeof(out));
+		a = gvcf_rec(out, 2, l1, sizeof(l1)), c = gvcf_rec(out, 4, l2, sizeof(l2));
+		CHECK(a && strstr(a, "\tAT\tA,<NON_REF>") && strstr(a, "ASM_End=102;ASM_Start=102;ASM_Strand=+"),
+			  "gvcf: left-aligned deletion record keeps its anchor's assembly position and strand");
+		CHECK(c && strstr(c, "ASM_End=104;ASM_Start=103;ASM_Strand=+;END=5") && !strstr(c, "ASM_NONCONTIG"),
+			  "gvcf: the base moved by deletion left-alignment carries its '+' strand with its assembly position");
+		CHECK(gvcf_rec(out, 6, l1, sizeof(l1)) && strstr(l1, "ASM_End=50;ASM_Start=51;ASM_Strand=-;END=7"),
+			  "gvcf: the '-' chain after the shifted deletion is its own block");
+	}
+	{ // insertion left-aligned over bases of the same assembly run: positions move with it, no flag
+		// ref GCAAGT, assembly GCAAAGT: ref 0-3 -> 0-3, inserted A at 4, ref 4-5 -> 5-6
+		static const uint32_t gas[] = { 0, 1, 2, 3, 5, 6 };
+		gvcf_run("GCAAGT", "MMMMMM", "++++++", gas, 4, "A", 4, 1, out, sizeof(out));
+		a = gvcf_rec(out, 2, l1, sizeof(l1)), c = gvcf_rec(out, 3, l2, sizeof(l2));
+		CHECK(a && strstr(a, "\tC\tCA,<NON_REF>") && strstr(a, "ASM_End=3;ASM_Start=2;ASM_Strand=+\t"),
+			  "gvcf: left-aligned insertion spans its anchor and inserted base in the assembly");
+		CHECK(c && strstr(c, "ASM_End=7;ASM_Start=4;ASM_Strand=+;END=6"), "gvcf: the bases it moved over pair one assembly base on");
+		CHECK(!strstr(out, "ASM_NONCONTIG"), "gvcf: a one-run left-alignment is not flagged");
+	}
+	{ // the same insertion from another chain (assembly 50): the call is shifted as before, positions are not
+		static const uint32_t gas[] = { 0, 1, 2, 3, 5, 6 };
+		gvcf_run("GCAAGT", "MMMMMM", "++++++", gas, 4, "A", 50, 1, out, sizeof(out));
+		a = gvcf_rec(out, 2, l1, sizeof(l1)), c = gvcf_rec(out, 3, l2, sizeof(l2));
+		CHECK(a && strstr(a, "\tC\tCA,<NON_REF>") && strstr(a, ";ASM_NONCONTIG\t"),
+			  "gvcf: an insertion left-aligned over another chain's bases is still left-aligned and is flagged ASM_NONCONTIG");
+		CHECK(c && strstr(c, "ASM_Start=3;") && strstr(c, ";ASM_NONCONTIG;END=6"),
+			  "gvcf: the bases it moved over keep their own assembly positions; the block with the jump is flagged");
+	}
 }
 
 static void test_gvcf_del_anchor(void)
@@ -465,6 +550,7 @@ int main(void)
 	test_chain_kmers();
 	test_homology();
 	test_gvcf_del_anchor();
+	test_gvcf_asmpos_shifts();
 	printf("test_asmqc: %d passed, %d failed\n", n_pass, n_fail);
 	return n_fail? 1 : 0;
 }

@@ -101,8 +101,9 @@ typedef struct {
 	int gst_off;                             // > 0: do not record (ambiguous overlapping-anchor gaps)
 	struct qa_gins_s *gi; int64_t n_gi, m_gi; // insertions: assembly bases before a reference position
 	// --gvcf assembly coordinates (ASM_Start / ASM_End): 0-based forward-strand assembly position of every aligned
-	// reference base (parallel to gst; 32-bit unless the assembly sequence is >= 4 Gb)
-	uint32_t *gas32; int64_t *gas64;
+	// reference base (parallel to gst). Sequence lengths are int32_t (rb3_sid_t; asmqc-fa rejects longer
+	// sequences), so every position fits 32 bits and the VCF Integer type
+	uint32_t *gas;
 	// the assembly segment being aligned: oriented index i of ga_base is forward assembly position ga_c0 + ga_dir * i
 	const uint8_t *ga_base; int64_t ga_c0; int ga_dir;
 	uint8_t *gpool; int64_t n_gp, m_gp;      // their sequences (nt6)
@@ -123,10 +124,11 @@ typedef struct {
 typedef struct qa_gins_s { // inserted before reference pos
 	int64_t pos, off, len;
 	int64_t apos; int32_t adir; // forward assembly position of its first base (reference orientation); +1 / -1 for the following ones
+	int32_t nc;                 // 1: left-alignment moved it where its bases are not one run next to its anchor (ASM_NONCONTIG)
 } qa_gins_t;
 
-static inline int64_t qa_gas_get(const qa_buf_t *b, int64_t pos) { return b->gas32? (int64_t)b->gas32[pos] : b->gas64[pos]; }
-static inline void qa_gas_set(qa_buf_t *b, int64_t pos, int64_t a) { if (b->gas32) b->gas32[pos] = (uint32_t)a; else if (b->gas64) b->gas64[pos] = a; }
+static inline int64_t qa_gas_get(const qa_buf_t *b, int64_t pos) { return b->gas? (int64_t)b->gas[pos] : 0; }
+static inline void qa_gas_set(qa_buf_t *b, int64_t pos, int64_t a) { if (b->gas) b->gas[pos] = (uint32_t)a; }
 static inline int64_t qa_gas_of(const qa_buf_t *b, const uint8_t *ap) { return b->ga_c0 + b->ga_dir * (int64_t)(ap - b->ga_base); }
 
 static inline void qa_gset(qa_buf_t *b, int64_t pos, int64_t len, uint8_t v)
@@ -163,7 +165,7 @@ static void qa_gins(qa_buf_t *b, int64_t pos, const uint8_t *a, int64_t len)
 	if (b == 0 || b->gst == 0 || b->gst_off > 0 || len <= 0 || a == 0) return;
 	if (b->n_gi == b->m_gi) b->m_gi = b->m_gi? b->m_gi * 2 : 1024, b->gi = (qa_gins_t*)realloc(b->gi, b->m_gi * sizeof(qa_gins_t));
 	if (b->n_gp + len > b->m_gp) { b->m_gp = (b->n_gp + len) * 2; b->gpool = (uint8_t*)realloc(b->gpool, b->m_gp); }
-	b->gi[b->n_gi].apos = qa_gas_of(b, a), b->gi[b->n_gi].adir = b->ga_dir;
+	b->gi[b->n_gi].apos = qa_gas_of(b, a), b->gi[b->n_gi].adir = b->ga_dir, b->gi[b->n_gi].nc = 0;
 	b->gi[b->n_gi].pos = pos, b->gi[b->n_gi].off = b->n_gp, b->gi[b->n_gi].len = len, b->n_gi++;
 	memcpy(b->gpool + b->n_gp, a, len); b->n_gp += len;
 }
@@ -1175,6 +1177,7 @@ static void qa_put_seq(FILE *fp, const uint8_t *s, int64_t l)
 }
 
 #define QA_GV(x) (g[x] & 7)
+#define QA_NC_FLAG ";ASM_NONCONTIG" // the record's ASM_Start..ASM_End is not one assembly run: do not use the span
 static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const uint8_t *R, int64_t len, uint8_t *g, qa_buf_t *b, int64_t cnt[8])
 {
 	static const char nt[] = "NACGTN";
@@ -1193,9 +1196,10 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 		for (e = x; e < len && QA_GV(e) == QA_G_DEL; ++e) {}
 		p = x, e0 = e;
 		while (p > 1 && QA_GV(p - 2) >= 1 && QA_GV(p - 2) <= QA_G_DEL && QA_GV(p - 1) == QA_G_MATCH && R[p - 1] == R[e - 1] && qa_acgt(R[p - 1]) && !qa_has_ins(gi, ni, p - 1, e)) {
-			g[p - 1] = QA_G_DEL | (g[p - 1] & 0xc0);
-			g[e - 1] = QA_G_MATCH | (g[e - 1] & 0xc0);
-			qa_gas_set(b, e - 1, qa_gas_get(b, p - 1)); // the assembly base that was aligned to p - 1
+			uint8_t fm = g[p - 1] & 0xc0; // the assembly base aligned to p - 1 moves to e - 1 with its strand / INV bits
+			g[p - 1] = QA_G_DEL | (g[e - 1] & 0xc0);
+			g[e - 1] = QA_G_MATCH | fm;
+			qa_gas_set(b, e - 1, qa_gas_get(b, p - 1));
 			--p, --e, ++ns;
 		}
 		x = e0;
@@ -1207,11 +1211,16 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 		while (q - 1 - t >= 1 && QA_GV(q - 1 - t) == QA_G_MATCH && qa_acgt(R[q - 1 - t]) && R[q - 1 - t] == S[(L - 1 - (t % L))]
 			   && QA_GV(q - 2 - t) >= 1 && QA_GV(q - 2 - t) <= 5 && !(j > 0 && gi[j - 1].pos >= q - 1 - t)) ++t;
 		if (t == 0) continue;
-		for (r = 1; r <= t; ++r) { // the t assembly bases before the insertion now follow it: reference q - r pairs L bases on
+		// the t assembly bases before the insertion now follow it: reference q - r pairs L bases on. That is only
+		// the same alignment if those t bases and the inserted ones are one assembly run on one strand; check all of
+		// them first. Otherwise (bases from another chain) the call is still shifted, as without --gvcf, but no
+		// position is moved and the record is flagged ASM_NONCONTIG
+		for (r = 1; r <= t; ++r)
 			if (qa_gas_get(b, q - r) != gi[j].apos - gi[j].adir * r || !(g[q - r] & QA_G_MINUS) != (gi[j].adir > 0)) break;
-			qa_gas_set(b, q - r, qa_gas_get(b, q - r) + gi[j].adir * L);
-		}
-		gi[j].apos -= gi[j].adir * t;
+		if (r > t) {
+			for (r = 1; r <= t; ++r) qa_gas_set(b, q - r, qa_gas_get(b, q - r) + gi[j].adir * L);
+			gi[j].apos -= gi[j].adir * t;
+		} else gi[j].nc = 1;
 		r = t % L; // the new sequence = last r bases moved to the front
 		if (r) {
 			if (L > m_tmp) m_tmp = L, tmp = (uint8_t*)realloc(tmp, L);
@@ -1253,15 +1262,15 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 			if (carrier >= 0) { // replacement: last deleted base carries the inserted sequence
 				int64_t tot = 0, a0 = gi[j].apos, ad = gi[j].adir, bad = 0;
 				fl = g[carrier] & 0xc0, strand = fl & QA_G_MINUS? "-" : "+", inv = fl & QA_G_NONDOM? ";INV" : "";
-				if ((fl & QA_G_MINUS? -1 : 1) != ad) bad = 1;
+				if ((fl & QA_G_MINUS? -1 : 1) != ad || gi[j].nc) bad = 1;
 				fprintf(fp, "%s\t%ld\t.\t%c\t", chrom, (long)carrier + 1, nt[R[carrier]]);
 				for (; j < ni && gi[j].pos == carrier; ++j) {
-					if (gi[j].apos != a0 + ad * tot || gi[j].adir != ad) bad = 1;
+					if (gi[j].apos != a0 + ad * tot || gi[j].adir != ad || gi[j].nc) bad = 1;
 					qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len), tot += gi[j].len;
 				}
 				nbad[2] += bad;
-				fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
-						asm_lab, (long)(a0 + ad * (tot - 1)) + 1, (long)a0 + 1, strand, inv);
+				fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+						asm_lab, (long)(a0 + ad * (tot - 1)) + 1, (long)a0 + 1, strand, inv, bad? QA_NC_FLAG : "");
 				cnt[2]++;
 			}
 			x = e;
@@ -1271,12 +1280,12 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 			int64_t tot = 0, bad = 0;
 			fprintf(fp, "%s\t%ld\t.\t%c\t%c", chrom, (long)x + 1, nt[R[x]], v == QA_G_MATCH? nt[R[x]] : nt[v - 1]);
 			for (; j < ni && gi[j].pos == x; ++j) {
-				if (gi[j].apos != as1 - 1 + sd * (tot + 1) || gi[j].adir != sd) bad = 1;
+				if (gi[j].apos != as1 - 1 + sd * (tot + 1) || gi[j].adir != sd || gi[j].nc) bad = 1;
 				qa_put_seq(fp, b->gpool + gi[j].off, gi[j].len), tot += gi[j].len;
 			}
 			nbad[1] += bad;
-			fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
-					asm_lab, as1 + sd * (long)tot, as1, strand, inv);
+			fprintf(fp, ",<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s%s\tGT:AD:DP:PL\t1:0,30,0:30:90,90,0\n",
+					asm_lab, as1 + sd * (long)tot, as1, strand, inv, bad? QA_NC_FLAG : "");
 			cnt[2]++; ++x;
 			continue;
 		}
@@ -1300,12 +1309,14 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 			continue;
 		}
 		if (v == QA_G_MATCH) { // reference block
-			int64_t y;
+			int64_t y, z;
 			for (y = x + 1; y < len && QA_GV(y) == QA_G_MATCH && (g[y] & 0xc0) == fl && !(j < ni && gi[j].pos == y)
 				 && !(y + 1 < len && QA_GV(y + 1) == QA_G_DEL); ++y) {}
-			if (qa_gas_get(b, y - 1) != as1 - 1 + sd * (y - 1 - x)) nbad[0]++;
-			fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
-					chrom, (long)x + 1, nt[R[x]], asm_lab, (long)qa_gas_get(b, y - 1) + 1, as1, strand, inv, (long)y);
+			int bad = 0;
+			for (z = x + 1; z < y && !bad; ++z) bad = (qa_gas_get(b, z) != as1 - 1 + sd * (z - x)); // any assembly jump inside
+			nbad[0] += bad;
+			fprintf(fp, "%s\t%ld\t.\t%c\t<NON_REF>\t.\t.\tASM_Chr=%s;ASM_End=%ld;ASM_Start=%ld;ASM_Strand=%s%s%s;END=%ld\tGT:AD:DP:PL\t0:30,0:30:0,90,90\n",
+					chrom, (long)x + 1, nt[R[x]], asm_lab, (long)qa_gas_get(b, y - 1) + 1, as1, strand, inv, bad? QA_NC_FLAG : "", (long)y);
 			cnt[0] += y - x;
 			x = y;
 			continue;
@@ -1320,7 +1331,7 @@ static void qc_gvcf_emit(FILE *fp, const char *chrom, const char *asm_lab, const
 	}
 	free(tmp);
 	if (nbad[0] + nbad[1] + nbad[2] > 0)
-		fprintf(stderr, "[W::%s] %s: ASM_Start..ASM_End is not one contiguous assembly run for %ld reference blocks, %ld insertions, %ld replacements\n",
+		fprintf(stderr, "[W::%s] %s: ASM_Start..ASM_End is not one contiguous assembly run (flagged ASM_NONCONTIG) for %ld reference blocks, %ld insertions, %ld replacements\n",
 				__func__, chrom, (long)nbad[0], (long)nbad[1], (long)nbad[2]);
 	(void)ns;
 }
@@ -1373,6 +1384,7 @@ static int qc_gvcf_finish(qc_ctx_t *q)
 		fprintf(fp, "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods (constant: assembly call)\">\n");
 		fprintf(fp, "##INFO=<ID=ASM_Chr,Number=1,Type=String,Description=\"Assembly chromosome\">\n");
 		fprintf(fp, "##INFO=<ID=ASM_End,Number=1,Type=Integer,Description=\"Assembly end position\">\n");
+		fprintf(fp, "##INFO=<ID=ASM_NONCONTIG,Number=0,Type=Flag,Description=\"ASM_Start..ASM_End is not one contiguous assembly run (record built from more than one chain): do not use the span\">\n");
 		fprintf(fp, "##INFO=<ID=ASM_Start,Number=1,Type=Integer,Description=\"Assembly start position\">\n");
 		fprintf(fp, "##INFO=<ID=ASM_Strand,Number=1,Type=String,Description=\"Assembly strand\">\n");
 		fprintf(fp, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position of the interval\">\n");
@@ -1584,8 +1596,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 		if (qc_gvcf_dir) {
 			qb->gst_len = q->sid->len[rsid];
 			qb->gst = (uint8_t*)calloc(qb->gst_len + 1, 1);
-			if (q->sid->len[csid] <= (int64_t)UINT32_MAX) qb->gas32 = (uint32_t*)calloc(qb->gst_len + 1, sizeof(uint32_t)), qb->gas64 = 0;
-			else qb->gas64 = (int64_t*)calloc(qb->gst_len + 1, sizeof(int64_t)), qb->gas32 = 0;
+			qb->gas = (uint32_t*)calloc(qb->gst_len + 1, sizeof(uint32_t));
 			qb->n_gi = qb->n_gp = 0, qb->gst_off = 0;
 		}
 		uint64_t *cl = (uint64_t*)calloc(nb / 64 + 1, 8);
@@ -1671,7 +1682,7 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 		if (qb->gst) {
 			qc_gvcf_write_part((qc_ctx_t*)q, rsid, csid, qb);
 			free(qb->gst); qb->gst = 0, qb->gst_len = 0, qb->n_gi = qb->n_gp = 0;
-			free(qb->gas32); free(qb->gas64); qb->gas32 = 0, qb->gas64 = 0;
+			free(qb->gas); qb->gas = 0;
 		}
 		if (qb->dump && qb->n_v > 0) {
 			int64_t z2;
@@ -2216,6 +2227,11 @@ static int qf_load(const char *fn, const char *taxon, qf_seqs_t *ss)
 	while ((s = rb3_seq_read1(fp, &len, &nm)) != 0) {
 		const char *lab = nm;
 		char *full;
+		if (len > INT32_MAX) { // rb3_sid_t lengths and the gVCF's ASM_Start / ASM_End (VCF Integer) are 32-bit
+			fprintf(stderr, "ERROR: sequence '%s' in '%s' is %ld bp, longer than the supported %d bp\n", nm, fn, (long)len, INT32_MAX);
+			rb3_seq_close(fp);
+			return -1;
+		}
 		// strip an existing "<taxon>_" prefix (case of PHG-renamed FASTAs); the taxon's '-' matches '_' in the
 		// header, since qf_taxon_from_path turned '_' into '-' ("GEMS_0219.fa" + ">GEMS_0219_chr1" -> chr1)
 		if (strlen(nm) > tl && nm[tl] == '_') {

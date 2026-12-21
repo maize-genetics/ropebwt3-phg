@@ -201,7 +201,7 @@ use more cores.
 preceding reference base with literal sequence (deletion REF = anchor + deleted bases, ALT = anchor), the
 anchor base belonging to the indel record; a replacement is a deletion plus the last deleted base carrying the
 inserted sequence (`REF=<base> ALT=<inserted>`); INFO `ASM_Chr`, `ASM_Start`, `ASM_End`, `ASM_Strand`, flag
-`INV` for blocks from a chain against the chromosome's main orientation; FORMAT `GT:AD:DP:PL` with constant values; contigs named
+`INV` for blocks from a chain against the chromosome's main orientation, flag `ASM_NONCONTIG` (below); FORMAT `GT:AD:DP:PL` with constant values; contigs named
 after the reference sequences without the `<ref>_` prefix. To genotype a fixed site list (e.g. an existing
 panel VCF) from these gVCFs, project each with the merge-gvcfs rule; GRITS has a helper
 (`experiments/asm-variants/scripts/asmvar_panel.py project / merge`).
@@ -223,17 +223,22 @@ reverse complement of `ASM_End..ASM_Start`. Per record type:
 So for every record the assembly sequence `ASM_Start..ASM_End`, in reference orientation, is exactly `ALT` (the
 reference bases for a block), and e.g. the sample's own flanks of a SNP are the assembly bases on either side of
 `ASM_Start` (reverse-complement them on `-`). These are the maf-to-gvcf-converter conventions. `--gvcf` keeps
-4 more bytes per reference base of the chromosome being written for these positions (8 for assembly sequences >= 4 Gb).
+4 more bytes per reference base of the chromosome being written for these positions. Positions are VCF `Integer`
+(32-bit signed): sequence lengths in a ropebwt3 index are 32-bit, and `asmqc-fa` stops with an error on a FASTA
+sequence longer than 2,147,483,647 bp, so every written position fits.
 
 The rule holds wherever the records come from one alignment. It fails for a few records (cassava BGM-2098-hap1 vs
 v8: 4,105 of 15.8 M, 0.03%; every SNP record and 99.997% of reference blocks hold) whose calls are themselves not
-one alignment, so check a record against the assembly before trusting its span: (1) where two chains aligned the
+one alignment. Those that asmqc can detect carry the INFO flag `ASM_NONCONTIG`: `ASM_Start` and `ASM_End` are then
+still the assembly positions of the first and last base, but the bases between them are not the allele, so do not
+use the span. The cases: (1) where two chains aligned the
 same reference stretch, the base states of the later one are kept but the insertions of both are written -- an
 insertion can be written twice, or sit between bases that are adjacent in the assembly, and a reference block can
-join matches of both chains with an assembly jump inside (`ASM_End - ASM_Start` then differs from `END - POS`); a
-`[W::qc_gvcf_emit]` line on stderr counts these per chromosome; (2) anchors carry no strand, so a k-mer that matches
-only on the other strand (inverted repeats) can be chained and written as a match on the chain's strand (not counted
-by the warning).
+join matches of both chains with an assembly jump inside (`|ASM_End - ASM_Start|` then differs from `END - POS`);
+left-aligning an insertion over bases of the other chain keeps the left-aligned call but not its span. These are
+flagged, and a `[W::qc_gvcf_emit]` line on stderr counts them per chromosome; (2) anchors carry no strand, so a
+k-mer that matches only on the other strand (inverted repeats) can be chained and written as a match on the
+chain's strand (not flagged: check such a record against the assembly before trusting its span).
 
 **Limits.** Calls come only from chains on the matching chromosome (same `chrN` label, or bare `N`): a
 contig-level assembly with no chromosome names gets no calls; reference sequence placed on another
