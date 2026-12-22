@@ -11,7 +11,7 @@ order (first reference copy of an EXACT read, the copy kept per assembly sequenc
 the carrier list), so a few placements change:
 
 - 0.02-0.24% of reads change status (almost all FILTERED <-> PLACED, in both directions; no EXACT or MULTI read
-  changes), 0.6-1.6% of PS4G rows differ, carrier sets never change (measured on grape amplicon and skim, Tripsacum,
+  changes), 0.2-1.6% of PS4G rows differ, carrier sets never change (measured on grape amplicon and skim, Tripsacum,
   maize 25-NAM and 88-line inputs; table in the measurements below);
 - the output no longer depends on the SA sampling rate (`ssa -s`): byte-identical across `-s 8` and `-s 6`;
 - GRITS accuracy: 18 simulated maize samples at 0.1x (3 per class), whole-chromosome decode: class means within

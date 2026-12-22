@@ -689,6 +689,10 @@ the earlier behaviour byte-for-byte):
   project back to that copy, or when its exact core is shorter than 100 bp.
   They target likely-misplaced (e.g. wrong-chromosome) reads. `--filter-stats` appends the
   per-read features as extra columns.
+* **Speed** (see [docs/refmap-speed.md](docs/refmap-speed.md)): GRITS reads only the npy, so add
+  `--no-tsv` (and drop `> raw.tsv`) when the per-read table is not needed: it skips the table and rejects
+  filtered reads before locating them (6-27% less CPU); npy and PS4G are byte-identical. Hits are ordered by
+  (sequence, position) since Dec 2026; `--original-hit-order` reproduces matrices made before.
 * **No-clip ≤1-edit filter** (`--err-noclip --err-max-events=1`): extend the read
   from its exact core against one carrier, with no free read ends (a contig-end
   overhang costs its length, a k-bp indel costs k), and keep only reads within

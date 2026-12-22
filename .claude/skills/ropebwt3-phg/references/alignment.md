@@ -24,6 +24,11 @@ ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift=pan.k50_s200.lift -t 8 \
   precision setting. The log says `auto --max-occ = N (distinct taxa)`.
 - The log also says `X of Y sequences marked as reference`: X should be the reference's contig count. More
   means another assembly's name starts with the reference name (see troubleshooting).
+- Only need the matrix (GRITS)? Add `--no-tsv` and drop the `> sample.tsv`: no per-read table, filtered reads
+  are rejected before they are located (6-27% less CPU), `--npy`/`--ps4g` byte-identical. Keep the table when
+  something reads it (per-read status, `--filter-stats`/`--err-stats` columns, read names).
+- Hit order: since Dec 2026 hits are ordered by (sequence, position); `--original-hit-order` reproduces
+  earlier outputs byte for byte (`docs/refmap-speed.md`).
 - Memory and time: see the measured numbers in `building.md` (about 14-17 GB and ~20 min for a 1x maize
   sample on a 25-35 genome index with 8 threads).
 
@@ -85,7 +90,8 @@ its run guide `docs/run-sample.md` and its `grits-run-sample` skill (`scripts/al
 alignment with the flags the model was evaluated with, then the windowing and decoding. Prefer that script to
 typing the flags; if the two ever differ, the GRITS repository is the one that matches the model.
 
-What those flags do, in plain language: `docs/grits-overview.md`.
+What those flags do, in plain language: `docs/grits-overview.md`. When only the npy is used, `--no-tsv` is safe to add
+(identical npy/PS4G, faster).
 
 ## `chain`: RNA-seq reads
 
