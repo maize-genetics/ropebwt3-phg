@@ -133,6 +133,7 @@ typedef struct {
 	int64_t exact_agree_dist;    // EXACT: distance (bp) for an assembly projection to count as agreeing
 	int32_t min_core_len;        // EXACT/PLACED: min exact-match length (read length, or SMEM core on fallback)
 	int32_t filter_early;        // --filter-early: apply --min-core-len / --err-max-events before locating (single-end)
+	int8_t sorted_hits;          // --sorted-hits: locate by joint copy walking, hits in (sequence, position) order
 	int8_t filter_stats;         // append per-read filter features as extra TSV columns
 	// refmap --ed-stats / --ed-hist: per-read best edit distance to each assembly (off by default)
 	char *ed_stats_fn;     // --ed-stats: per-read (and per-pair) table; '.npy' suffix = uint8 matrix (NULL = off)
@@ -326,13 +327,6 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_, const int8_t *full);
 static void refmap_query_post(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, const rb3_sai_t *Iq_, rb3_pos_t *pos, int64_t np);
 static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_seq_t *const*seq, int8_t *found, rb3_sai_t *out);
-// RB3_SSA_WALK=old: rb3_ssa_multi() and its sampling-dependent hit order; =oldsort: that walk, hits sorted;
-// default: rb3_ssa_multi_set() (grouped walk, hits sorted)
-static int refmap_walk = -1;
-static inline void refmap_walk_init(void)
-{
-	if (refmap_walk < 0) { const char *e = getenv("RB3_SSA_WALK"); refmap_walk = !e? 2 : strcmp(e, "old") == 0? 0 : strcmp(e, "oldsort") == 0? 1 : 2; }
-}
 static int refmap_ed(void *km, const pipeline_t *p, int32_t len, const uint8_t *q, uint8_t *v, uint8_t *gbest);
 static int refmap_anchor_flank(void *km, const pipeline_t *p, const uint8_t *flank, int32_t flen, int side,
 							   int64_t *out_sid, int *out_strand, int64_t *out_coord, int32_t *out_mlen);
@@ -466,9 +460,11 @@ static void worker_for_seq(void *data, long i, int tid)
 	}
 }
 
-// refmap, whole-read path: RB3_RM_CHUNK reads at a time, so that the locate walks of all of them take turns
-// (rb3_ssa_multi_set_batch). Each read gets the same hits as from refmap_query(), so every output is the same.
-// RB3_NO_BATCH=1 or RB3_SSA_WALK=old|oldsort: one read at a time.
+// refmap, whole-read path: RB3_RM_CHUNK reads at a time, so that the backward searches and the locate walks
+// of all of them take turns with prefetch (default rb3_ssa_multi_batch: rb3_ssa_multi()'s own walk and hit
+// order; with --sorted-hits rb3_ssa_multi_set_batch, joint copy walking, hits sorted).
+// Each read gets the same hits, in the same order, as from refmap_query(), so every output is the same.
+// Debug switch: environment RB3_NO_BATCH=1, one read at a time (refmap_query()).
 #define RB3_RM_CHUNK 32
 
 static void worker_for_refmap_chunk(void *data, long ci, int tid)
@@ -502,7 +498,10 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 			++n;
 		}
 	}
-	if (n > 0) rb3_ssa_multi_set_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
+	if (n > 0) {
+		if (p->opt->sorted_hits) rb3_ssa_multi_set_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
+		else rb3_ssa_multi_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
+	}
 	for (j = 0; j < n; ++j)
 		refmap_query_post(b->km, p, &t->seq[idx[j]], &t->refmap[idx[j]], &Iq[j], pos[j], np[j]);
 	if (p->ed_gtab) { // --ed-stats/--ed-hist: independent of the placement above (as in worker_for_seq)
@@ -1621,12 +1620,8 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 	if (!refmap_query_pre(km, p, s, r, &Iq, 0)) return;
 	// locate a sample of occurrences; separate reference hits (exact) from assemblies
 	pos = Kmalloc(km, rb3_pos_t, L);
-	refmap_walk_init();
-	if (refmap_walk == 2) np = rb3_ssa_multi_set(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
-	else {
-		np = rb3_ssa_multi(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
-		if (refmap_walk == 1) qsort(pos, np, sizeof(rb3_pos_t), pos_cmp);
-	}
+	if (p->opt->sorted_hits) np = rb3_ssa_multi_set(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+	else np = rb3_ssa_multi(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
 	refmap_query_post(km, p, s, r, &Iq, pos, np);
 }
 
@@ -3347,8 +3342,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		if (p->opt->algo == RB3_SA_HAPDIV)
 			kt_for(p->opt->n_threads, worker_for_hapdiv, in, t->n_hapdiv);
 		else {
-			refmap_walk_init();
-			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && refmap_walk == 2 && !getenv("RB3_NO_BATCH"))
+			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && !getenv("RB3_NO_BATCH"))
 				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, (t->n_seq + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
 			else kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);
 		}
@@ -3458,6 +3452,7 @@ static ko_longopt_t long_options[] = {
 	{ "exact-agree-dist",    ko_required_argument, 396 },
 	{ "min-core-len",        ko_required_argument, 397 },
 	{ "filter-early",        ko_no_argument,       497 },
+	{ "sorted-hits",         ko_no_argument,       498 },
 	{ "filter-stats",        ko_no_argument,       398 },
 	{ "ed-stats",            ko_required_argument, 400 },
 	{ "ed-hist",             ko_required_argument, 401 },
@@ -3632,6 +3627,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 396) opt.exact_agree_dist = rb3_parse_num(o.arg);
 		else if (c == 397) opt.min_core_len = atoi(o.arg);
 		else if (c == 497) opt.filter_early = 1;
+		else if (c == 498) opt.sorted_hits = 1;
 		else if (c == 398) opt.filter_stats = 1;
 		else if (c == 501) opt.flag |= RB3_MF_NO_KALLOC;
 		else if (c == 502) rb3_dbg_flag |= RB3_DBG_DAWG;
@@ -3771,6 +3767,10 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			                "                    --err-max-events BEFORE they are located and projected (faster). --ps4g/--npy\n"
 			                "                    are unchanged; such rows are FILTERED with no hit list, including reads that\n"
 			                "                    would otherwise have ended UNPLACED\n");
+			fprintf(stderr, "  --sorted-hits     locate all copies of a read together (joint copy walking, faster) with the\n"
+			                "                    hits in (sequence, position) order, independent of the SA sampling. Changes\n"
+			                "                    ties (first reference copy, copy kept per assembly sequence): outputs\n"
+			                "                    differ slightly from the default (sampling-dependent) order\n");
 			fprintf(stderr, "  --filter-stats    append core_len,n_proj,n_chr_agree,spread,n_ref_hits,a_proj,a_agree,\n");
 			fprintf(stderr, "                    filter-reason columns to each output row\n");
 			fprintf(stderr, "  Edit-distance statistics (off by default; placement output is unchanged):\n");

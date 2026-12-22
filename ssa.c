@@ -194,6 +194,122 @@ end_ssa_multi:
 }
 
 /*
+ * rb3_ssa_multi_batch(): rb3_ssa_multi() for n intervals at once, with the same hits in the same order
+ * for every interval. Each interval runs exactly the walk of rb3_ssa_multi() (same heap, same pops,
+ * same stop at max_sa); only the timing changes. The walks take turns: a pop prefetches the frame
+ * entries of its rank, the next visit the blocks they point to, the visit after that does the rank,
+ * so the two cache misses of every rank overlap with the work of the other walks. A sampled row's SSA
+ * entry is a random read into a large array; it does not steer the walk, so it is read at the end.
+ */
+typedef struct {
+	ssa_aux_t aux;
+	ssa_intv_t x;   // popped, waiting for its rank
+	int8_t stg;     // 0: pop the next interval; 1: frame entries prefetched; 2: blocks prefetched
+} ssa_walk_t;
+
+typedef struct { int64_t l; int32_t own, idx; } ssa_dpend_t; // hit idx of walk own: SSA row l, offset in .pos
+
+typedef struct { void *km; ssa_dpend_t *a; int32_t n, m; } ssa_dpend_v;
+
+// ssa_add_intv() with the SSA reads deferred (sa[].pos holds the offset until then)
+static int32_t ssa_add_intv_def(const rb3_ssa_t *ssa, ssa_aux_t *aux, int64_t lo, int64_t hi, int64_t off, ssa_dpend_v *pv, int32_t own)
+{
+	int64_t m = aux->n0;
+	int64_t k = ((lo - m) >> ssa->ss << ssa->ss) + m;
+	if (aux->n_sa == aux->max_sa) return -1;
+	for (; k < hi; k += 1LL << ssa->ss) {
+		int64_t l = (k - m) >> ssa->ss;
+		if (k < lo) continue;
+		assert(l < ssa->n_ssa && aux->n_sa < aux->max_sa);
+		Kgrow(pv->km, ssa_dpend_t, pv->a, pv->n, pv->m);
+		pv->a[pv->n].l = l, pv->a[pv->n].own = own, pv->a[pv->n++].idx = (int32_t)aux->n_sa;
+		aux->sa[aux->n_sa].sid = -1, aux->sa[aux->n_sa].pos = off;
+		aux->n_sa++;
+		if (aux->n_sa == aux->max_sa) return -1;
+		if (lo < k) ssa_add_intv1(aux, lo, k, off);
+		lo = k + 1;
+	}
+	ssa_add_intv1(aux, lo, hi, off);
+	return 0;
+}
+
+static inline void ssa_walk_pf(const rld_t *e, const ssa_intv_t *x, int blk)
+{
+	uint64_t a = x->lo > 0? x->lo - 1 : x->hi; // rld_rank2a(): the block of lo-1, then (if needed) the one of hi
+	if (blk) rld_prefetch_blk(e, a), rld_prefetch_blk(e, x->hi);
+	else rld_prefetch_frame(e, a), rld_prefetch_frame(e, x->hi);
+}
+
+void rb3_ssa_multi_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_)
+{
+	int64_t ok[RB3_ASIZE], ol[RB3_ASIZE];
+	int32_t q, k, n_act = 0, *act;
+	const rld_t *e = f->is_fmd? f->e : 0;
+	ssa_walk_t *w;
+	ssa_dpend_v pv = {km, 0, 0, 0};
+	if (n_intv <= 0) return;
+	w = Kcalloc(km, ssa_walk_t, n_intv);
+	act = Kmalloc(km, int32_t, n_intv);
+	for (q = 0; q < n_intv; ++q) {
+		ssa_aux_t *aux = &w[q].aux;
+		n_sa_[q] = 0;
+		if (max_sa == 0 || lo_[q] >= hi_[q]) continue;
+		aux->max_sa = max_sa < hi_[q] - lo_[q]? max_sa : hi_[q] - lo_[q];
+		aux->m_a = 16, aux->n_a = 0;
+		aux->a = Kmalloc(km, ssa_intv_t, aux->m_a);
+		aux->km = km, aux->sa = sa_[q], aux->n0 = f->acc[1];
+		ssa_add_intv_def(ssa, aux, lo_[q], hi_[q], 0, &pv, q);
+		act[n_act++] = q;
+	}
+	while (n_act > 0) {
+		for (k = 0; k < n_act; ++k) {
+			ssa_walk_t *z = &w[act[k]];
+			ssa_aux_t *aux = &z->aux;
+			int64_t l;
+			int32_t c;
+			if (z->stg == 0) {
+				if (aux->n_a == 0 || aux->n_sa >= aux->max_sa) { act[k--] = act[--n_act]; continue; } // done
+				z->x = aux->a[0];
+				--aux->n_a;
+				if (aux->n_a > 0) { // maintain heap, exactly as rb3_ssa_multi()
+					aux->a[0] = aux->a[aux->n_a];
+					ks_heapdown_ssa_intv(0, aux->n_a, aux->a);
+				}
+				if (e) { ssa_walk_pf(e, &z->x, 0); z->stg = 1; continue; }
+			} else if (z->stg == 1) {
+				ssa_walk_pf(e, &z->x, 1); z->stg = 2;
+				continue;
+			}
+			z->stg = 0;
+			rb3_fmi_rank2a(f, z->x.lo, z->x.hi, ok, ol);
+			for (l = ok[0]; l < ol[0]; ++l) { // reaching sentinels
+				aux->sa[aux->n_sa].sid = ssa->r2i[l];
+				aux->sa[aux->n_sa].pos = z->x.off;
+				aux->n_sa++;
+				if (aux->n_sa == aux->max_sa) break;
+			}
+			if (aux->n_sa == aux->max_sa) { act[k--] = act[--n_act]; continue; }
+			for (c = 1; c < 6; ++c)
+				if (ok[c] < ol[c])
+					ssa_add_intv_def(ssa, aux, f->acc[c] + ok[c], f->acc[c] + ol[c], z->x.off + 1, &pv, act[k]);
+		}
+	}
+	for (k = 0; k < pv.n; ++k) { // the SSA entries of the sampled hits, a few prefetched ahead
+		const ssa_dpend_t *p = &pv.a[k];
+		rb3_pos_t *t = &w[p->own].aux.sa[p->idx];
+		uint64_t x;
+		if (k + 8 < pv.n) __builtin_prefetch(&ssa->ssa[pv.a[k + 8].l]);
+		x = ssa->ssa[p->l];
+		t->sid = x & ((1LL << ssa->ms) - 1), t->pos += x >> ssa->ms;
+	}
+	for (q = 0; q < n_intv; ++q) {
+		n_sa_[q] = w[q].aux.n_sa;
+		kfree(km, w[q].aux.a);
+	}
+	kfree(km, pv.a); kfree(km, act); kfree(km, w);
+}
+
+/*
  * rb3_ssa_multi_set(): every occurrence of an SA interval, sorted by (sid, pos).
  *
  * rb3_ssa_multi() cuts the interval at each sampled row it meets, so after a few hits the rows
