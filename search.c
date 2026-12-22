@@ -4377,6 +4377,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		RM_TSTART(t0);
 		rb3_sprintf_lite(&cmd, "ropebwt3");
 		for (k = 0; k < argc; ++k) rb3_sprintf_lite(&cmd, " %s", argv[k]);
+		rb3_ps4g_set_threads(opt.n_threads);
 		rb3_ps4g_npy_finalize(p.ps4g_acc, p.gtab, p.fmi.sid, p.label_bed, opt.npy_binary,
 							  p.lift_ridx, opt.anchor_dist_thresh, ref_gamete, opt.ps4g_fn, opt.npy_fn, cmd.s);
 		free(cmd.s);

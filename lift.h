@@ -66,6 +66,7 @@ void rb3_lift_ridx_destroy(rb3_lift_ridx_t *ridx);
 // has no anchor at all on rsid (e.g. the reference gamete itself, which has zero
 // liftover points by construction -- it never appears as an assembly/csid).
 int64_t rb3_lift_nearest_ref(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos);
+int64_t rb3_lift_nearest_ref_hint(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos, int64_t *hint);
 
 // Inverse projection, reference -> assembly: project reference position (rsid,rpos)
 // into founder `gamete`'s assembly using that founder's liftover anchors on rsid,

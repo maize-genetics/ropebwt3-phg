@@ -678,6 +678,33 @@ void rb3_lift_ridx_destroy(rb3_lift_ridx_t *ridx)
 	free(ridx->off); free(ridx->perm); free(ridx);
 }
 
+// rb3_lift_nearest_ref() for a run of calls with the same (gamete, rsid) and non-decreasing rpos: *hint
+// (-1 to start) keeps the index found last; every point before it lies before rpos, so the search starts
+// there and gallops. The same distance as rb3_lift_nearest_ref().
+int64_t rb3_lift_nearest_ref_hint(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos, int64_t *hint)
+{
+	int64_t key, lo, hi, l, r, b, step, best = -1;
+	if (ridx == 0 || gamete < 0 || gamete >= ridx->n_gamete || rsid < 0 || rsid >= ridx->n_seq) return -1;
+	key = (int64_t)gamete * ridx->n_seq + rsid;
+	lo = ridx->off[key], hi = ridx->off[key + 1];
+	if (hi <= lo) return -1;
+	l = *hint >= lo && *hint <= hi? *hint : lo; // every index before l has rpos < the target
+	for (b = l, step = 1; b < hi && ridx->lf->pt[ridx->perm[b]].rpos < rpos; b += step, step <<= 1)
+		l = b + 1;
+	r = b < hi? b : hi; // the first index with rpos >= the target is in [l, r]
+	while (l < r) {
+		int64_t mid = (l + r) >> 1;
+		if (ridx->lf->pt[ridx->perm[mid]].rpos < rpos) l = mid + 1; else r = mid;
+	}
+	*hint = l;
+	if (l < hi) best = ridx->lf->pt[ridx->perm[l]].rpos - rpos;
+	if (l > lo) {
+		int64_t d = rpos - ridx->lf->pt[ridx->perm[l-1]].rpos;
+		if (best < 0 || d < best) best = d;
+	}
+	return best;
+}
+
 int64_t rb3_lift_nearest_ref(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos)
 {
 	int64_t key, lo, hi, l, r, best = -1;

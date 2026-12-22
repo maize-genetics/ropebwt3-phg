@@ -168,6 +168,21 @@ static void test_nearest_ref(const rb3_lift_ridx_t *ridx)
 	CHECK(rb3_lift_nearest_ref(ridx, G_A, -1, 1000) == -1, "nearest_ref: negative rsid -> -1");
 	CHECK(rb3_lift_nearest_ref(ridx, G_A, 6, 1000) == -1, "nearest_ref: rsid >= n_seq(6) -> -1");
 	CHECK(rb3_lift_nearest_ref(0, G_A, RSID_CHR1, 1000) == -1, "nearest_ref: NULL ridx -> -1");
+	{ // rb3_lift_nearest_ref_hint: a run of non-decreasing positions per (gamete, rsid) gives the same distances
+		int32_t g, rs, bad = 0;
+		for (g = 0; g < 3; ++g)
+			for (rs = 0; rs < 2; ++rs) {
+				int64_t pos, hint = -1;
+				for (pos = 0; pos <= 4000; pos += 37)
+					if (rb3_lift_nearest_ref_hint(ridx, g, rs, pos, &hint) != rb3_lift_nearest_ref(ridx, g, rs, pos)) ++bad;
+				hint = -1; // every position across anchors, and each position twice
+				for (pos = 900; pos <= 2100; ++pos) {
+					if (rb3_lift_nearest_ref_hint(ridx, g, rs, pos, &hint) != rb3_lift_nearest_ref(ridx, g, rs, pos)) ++bad;
+					if (rb3_lift_nearest_ref_hint(ridx, g, rs, pos, &hint) != rb3_lift_nearest_ref(ridx, g, rs, pos)) ++bad;
+				}
+			}
+		CHECK(bad == 0, "nearest_ref_hint: same distance as nearest_ref over sorted positions (every gamete, chr1/chr2)");
+	}
 }
 
 /*******************************
