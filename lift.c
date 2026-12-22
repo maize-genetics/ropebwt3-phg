@@ -35,7 +35,36 @@ struct rb3_lift_s {
 	int64_t *off;         // off[sid]..off[sid+1] is the point range for assembly sid
 	rb3_liftpt_t *pt;     // all points, sorted by (csid, cpos)
 	int64_t n_pt;
+	// bucket index, built at load: for assembly sid, bk[bk_off[sid] + b] is the first point with
+	// cpos >= b << LIFT_BK_BITS (b in [0, n]) and bk[bk_off[sid] + n + 1 - 1] ... the last entry is off[sid+1].
+	// A binary search for a position then starts inside one bucket instead of the whole sequence.
+	int64_t *bk, *bk_off;
 };
+
+#define LIFT_BK_BITS 14
+
+static void lift_bucket_index(rb3_lift_t *lf)
+{
+	int64_t sid, i, tot = 0;
+	lf->bk_off = RB3_MALLOC(int64_t, lf->n_seq + 1);
+	for (sid = 0; sid < lf->n_seq; ++sid) { // entries per sequence: buckets 0..nb-1, plus the end
+		int64_t lo = lf->off[sid], hi = lf->off[sid + 1];
+		lf->bk_off[sid] = tot;
+		if (hi > lo) tot += (lf->pt[hi - 1].cpos >> LIFT_BK_BITS) + 2;
+	}
+	lf->bk_off[lf->n_seq] = tot;
+	lf->bk = RB3_MALLOC(int64_t, tot > 0? tot : 1);
+	for (sid = 0; sid < lf->n_seq; ++sid) {
+		int64_t lo = lf->off[sid], hi = lf->off[sid + 1], *bk = lf->bk + lf->bk_off[sid], b = 0, nb;
+		if (hi <= lo) continue;
+		nb = (lf->pt[hi - 1].cpos >> LIFT_BK_BITS) + 1;
+		for (i = lo; i < hi; ++i) {
+			int64_t c = lf->pt[i].cpos < 0? 0 : lf->pt[i].cpos >> LIFT_BK_BITS;
+			while (b <= c) bk[b++] = i;
+		}
+		while (b <= nb) bk[b++] = hi;
+	}
+}
 
 /* ---- build ------------------------------------------------------------- */
 
@@ -163,7 +192,7 @@ static rb3_lift_t *lift_builder_finalize(lift_builder_t *b)
 void rb3_lift_destroy(rb3_lift_t *lf)
 {
 	if (lf == 0) return;
-	free(lf->pt); free(lf->off); free(lf);
+	free(lf->pt); free(lf->off); free(lf->bk); free(lf->bk_off); free(lf);
 }
 
 /* ---- serialize --------------------------------------------------------- */
@@ -197,6 +226,7 @@ rb3_lift_t *rb3_lift_restore(const char *fn)
 		rb3_lift_destroy(lf); if (fp != stdin) fclose(fp); return 0;
 	}
 	if (fp != stdin) fclose(fp);
+	lift_bucket_index(lf);
 	return lf;
 }
 
@@ -211,17 +241,26 @@ const rb3_liftpt_t *rb3_lift_seq_points(const rb3_lift_t *lf, int64_t csid, int6
 
 /* ---- project ----------------------------------------------------------- */
 
-static int64_t i64_median(int64_t *a, int64_t n)
+// k-th smallest of a[0..n) by quickselect (a[] is reordered). The windows hold hundreds of
+// anchors, and this is called for every located hit of every read: a full sort was 14% of refmap.
+static int64_t i64_kth(int64_t *a, int64_t n, int64_t k)
 {
-	// nth_element would be faster; n is small (window). Simple sort of a copy.
-	int64_t i, j; // insertion sort
-	for (i = 1; i < n; ++i) {
-		int64_t v = a[i];
-		for (j = i - 1; j >= 0 && a[j] > v; --j) a[j+1] = a[j];
-		a[j+1] = v;
+	int64_t lo = 0, hi = n - 1;
+	while (lo < hi) {
+		int64_t x = a[(lo + hi) >> 1], i = lo, j = hi, t;
+		do {
+			while (a[i] < x) ++i;
+			while (x < a[j]) --j;
+			if (i <= j) { t = a[i], a[i] = a[j], a[j] = t; ++i, --j; }
+		} while (i <= j);
+		if (k <= j) hi = j;
+		else if (k >= i) lo = i;
+		else break;
 	}
-	return a[n>>1];
+	return a[k];
 }
+
+static int64_t i64_median(int64_t *a, int64_t n) { return i64_kth(a, n, n>>1); }
 
 // Optional LOCAL projection, tried before the wide-window median below. The wide
 // median offset over +-win (500kb by default) is robust but coarse: maize has 10-100kb
@@ -253,7 +292,22 @@ typedef struct {
 	int64_t lo, hi;      // view = [lo,hi) (indices into perm[] or pt[])
 	int inv;             // 0: key=cpos, value=(rsid,rpos); 1: key=rpos, value=(csid,cpos)
 	int best_slope;      // lift_collinear: take the slope with the smaller residual (see there)
+	const int64_t *bk;   // forward view only: bucket index of this sequence (NULL = none)
+	int64_t n_bk;        // number of buckets; bk[] has n_bk + 1 entries
 } lift_view_t;
+
+// Narrow [*l,*r) for a binary search of key position t (first index with key >= t, or with key > t):
+// every point before bucket t>>BITS has a smaller key, every point after it a larger one.
+static inline void lv_narrow(const lift_view_t *v, int64_t t, int64_t *l, int64_t *r)
+{
+	int64_t b;
+	if (v->bk == 0) return;
+	b = t < 0? 0 : t >> LIFT_BK_BITS;
+	if (b >= v->n_bk) b = v->n_bk - 1;
+	if (*l < v->bk[b]) *l = v->bk[b];
+	if (*r > v->bk[b + 1]) *r = v->bk[b + 1];
+	if (*l > *r) *l = *r;
+}
 
 static inline const rb3_liftpt_t *lv_pt(const lift_view_t *v, int64_t i) { return v->perm? &v->pt[v->perm[i]] : &v->pt[i]; }
 static inline int64_t lv_key(const lift_view_t *v, int64_t i) { const rb3_liftpt_t *p = lv_pt(v, i); return v->inv? p->rpos : p->cpos; }
@@ -291,6 +345,7 @@ static int lift_project_local(const lift_view_t *v, int64_t cpos, int64_t *out_r
 	int s;
 	if (hi - lo < 2) return 0;
 	l = lo, r = hi; // j = first index with key > cpos
+	lv_narrow(v, cpos, &l, &r);
 	while (l < r) { int64_t mid = (l + r) >> 1; if (lv_key(v, mid) <= cpos) l = mid + 1; else r = mid; }
 	j = l;
 	if (j - 1 >= lo && cpos - lv_key(v, j-1) <= lift_local_win) L = j - 1;
@@ -340,20 +395,14 @@ void rb3_lift_set_chain(int32_t nb, int interp)
 	lift_chain_nb = nb, lift_chain_interp = interp;
 }
 
-static int i64_cmp(const void *x, const void *y)
-{
-	int64_t a = *(const int64_t*)x, b = *(const int64_t*)y;
-	return a < b? -1 : a > b;
-}
-
 static int lift_project_chain_win(const lift_view_t *v, void *km, int64_t cpos, int64_t W, int64_t D,
 								  int64_t *out_rsid, int64_t *out_rpos, int *out_sign)
 {
 	int64_t lo = v->lo, hi = v->hi, a, b, n, i, k, l, r, best_key = -1, best_n = 0;
 	int8_t *sg;
 	int64_t vals[256], cnts[256]; int nv = 0, u;
-	l = lo, r = hi; while (l < r) { int64_t m = (l + r) >> 1; if (lv_key(v, m) < cpos - W) l = m + 1; else r = m; } a = l;
-	l = a, r = hi; while (l < r) { int64_t m = (l + r) >> 1; if (lv_key(v, m) <= cpos + W) l = m + 1; else r = m; } b = l;
+	l = lo, r = hi; lv_narrow(v, cpos - W, &l, &r); while (l < r) { int64_t m = (l + r) >> 1; if (lv_key(v, m) < cpos - W) l = m + 1; else r = m; } a = l;
+	l = a, r = hi; lv_narrow(v, cpos + W, &l, &r); while (l < r) { int64_t m = (l + r) >> 1; if (lv_key(v, m) <= cpos + W) l = m + 1; else r = m; } b = l;
 	n = b - a;
 	if (n < 2) return 0;
 	sg = Kcalloc(km, int8_t, n);
@@ -381,8 +430,7 @@ static int lift_project_chain_win(const lift_view_t *v, void *km, int64_t cpos, 
 		for (i = 0; i < n; ++i) // median diagonal of the dominant chain set: excludes chained TE/paralog strays
 			if (sg[i] != 0 && lv_vsid(v, a + i) * 2 + (sg[i] > 0) == best_key)
 				dg[nd++] = lv_val(v, a + i) - s * lv_key(v, a + i);
-		qsort(dg, nd, 8, i64_cmp);
-		med = dg[nd >> 1];
+		med = i64_kth(dg, nd, nd >> 1);
 		kfree(km, dg);
 		for (i = 0; i < n; ++i) {
 			int64_t x = a + i;
@@ -454,9 +502,11 @@ static int lift_project_core(const lift_view_t *v, void *km, int64_t cpos,
 	{
 		int64_t l = lo, r = hi; // first index with key >= target-win
 		int64_t t = cpos - win;
+		lv_narrow(v, t, &l, &r);
 		while (l < r) { int64_t mid = (l + r) >> 1; if (lv_key(v, mid) < t) l = mid + 1; else r = mid; }
 		a = l;
 		l = a, r = hi; t = cpos + win;
+		lv_narrow(v, t, &l, &r);
 		while (l < r) { int64_t mid = (l + r) >> 1; if (lv_key(v, mid) <= t) l = mid + 1; else r = mid; }
 		b = l;
 	}
@@ -531,6 +581,7 @@ static int lift_project_core(const lift_view_t *v, void *km, int64_t cpos,
 static inline void lift_view_fwd(lift_view_t *v, const rb3_lift_t *lf, int32_t csid)
 {
 	v->pt = lf->pt, v->perm = 0, v->lo = lf->off[csid], v->hi = lf->off[csid + 1], v->inv = 0, v->best_slope = 0;
+	v->n_bk = lf->bk? lf->bk_off[csid + 1] - lf->bk_off[csid] - 1 : 0, v->bk = v->n_bk > 0? lf->bk + lf->bk_off[csid] : 0;
 }
 
 // Project a assembly hit (csid, cpos) to a reference coordinate. Returns 1 and sets
@@ -578,7 +629,7 @@ struct rb3_lift_ridx_s {
 	const rb3_lift_t *lf; // NOT owned; caller must keep lf alive at least as long as this index
 };
 
-static const rb3_liftpt_t *ridx_sort_pt; // scratch for ridx_perm_cmp during the single-threaded per-bucket sort below
+static const rb3_liftpt_t *ridx_sort_pt; // ridx_perm_cmp: the points of the lift being indexed (set before the sorts, read-only during them)
 
 static int ridx_perm_cmp(const void *a, const void *b)
 {
@@ -587,7 +638,24 @@ static int ridx_perm_cmp(const void *a, const void *b)
 	return xa < xb? -1 : xa > xb? 1 : 0;
 }
 
+typedef struct { const rb3_lift_ridx_t *ridx; const int64_t *bk; } ridx_sort_t;
+
+static void ridx_sort_worker(void *data, long i, int tid) // one bucket's slice of perm[], as in the serial loop
+{
+	const ridx_sort_t *d = (const ridx_sort_t*)data;
+	int64_t lo = d->ridx->off[d->bk[i]], hi = d->ridx->off[d->bk[i] + 1];
+	(void)tid;
+	qsort(d->ridx->perm + lo, hi - lo, sizeof(int32_t), ridx_perm_cmp);
+}
+
 rb3_lift_ridx_t *rb3_lift_ridx_build(const rb3_lift_t *lf, const int32_t *sid2g, int32_t n_gamete)
+{
+	return rb3_lift_ridx_build_mt(lf, sid2g, n_gamete, 1);
+}
+
+// n_threads: the per-bucket sorts run in parallel (each bucket sorted by one qsort call, so the result
+// does not depend on n_threads)
+rb3_lift_ridx_t *rb3_lift_ridx_build_mt(const rb3_lift_t *lf, const int32_t *sid2g, int32_t n_gamete, int n_threads)
 {
 	rb3_lift_ridx_t *ridx;
 	int64_t i, n_buckets, *cursor;
@@ -614,9 +682,20 @@ rb3_lift_ridx_t *rb3_lift_ridx_build(const rb3_lift_t *lf, const int32_t *sid2g,
 	}
 	free(cursor);
 	ridx_sort_pt = lf->pt; // pass 3: sort each bucket's slice of perm[] by rpos
-	for (i = 0; i < n_buckets; ++i) {
-		int64_t lo = ridx->off[i], hi = ridx->off[i+1];
-		if (hi - lo > 1) qsort(ridx->perm + lo, hi - lo, sizeof(int32_t), ridx_perm_cmp);
+	if (n_threads <= 1) {
+		for (i = 0; i < n_buckets; ++i) {
+			int64_t lo = ridx->off[i], hi = ridx->off[i+1];
+			if (hi - lo > 1) qsort(ridx->perm + lo, hi - lo, sizeof(int32_t), ridx_perm_cmp);
+		}
+	} else {
+		ridx_sort_t d;
+		int64_t *bk, n_bk = 0;
+		for (i = 0; i < n_buckets; ++i) if (ridx->off[i+1] - ridx->off[i] > 1) ++n_bk;
+		bk = RB3_MALLOC(int64_t, n_bk > 0? n_bk : 1);
+		for (i = 0, n_bk = 0; i < n_buckets; ++i) if (ridx->off[i+1] - ridx->off[i] > 1) bk[n_bk++] = i;
+		d.ridx = ridx, d.bk = bk;
+		kt_for(n_threads, ridx_sort_worker, &d, n_bk);
+		free(bk);
 	}
 	return ridx;
 }
@@ -625,6 +704,33 @@ void rb3_lift_ridx_destroy(rb3_lift_ridx_t *ridx)
 {
 	if (ridx == 0) return;
 	free(ridx->off); free(ridx->perm); free(ridx);
+}
+
+// rb3_lift_nearest_ref() for a run of calls with the same (gamete, rsid) and non-decreasing rpos: *hint
+// (-1 to start) keeps the index found last; every point before it lies before rpos, so the search starts
+// there and gallops. The same distance as rb3_lift_nearest_ref().
+int64_t rb3_lift_nearest_ref_hint(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos, int64_t *hint)
+{
+	int64_t key, lo, hi, l, r, b, step, best = -1;
+	if (ridx == 0 || gamete < 0 || gamete >= ridx->n_gamete || rsid < 0 || rsid >= ridx->n_seq) return -1;
+	key = (int64_t)gamete * ridx->n_seq + rsid;
+	lo = ridx->off[key], hi = ridx->off[key + 1];
+	if (hi <= lo) return -1;
+	l = *hint >= lo && *hint <= hi? *hint : lo; // every index before l has rpos < the target
+	for (b = l, step = 1; b < hi && ridx->lf->pt[ridx->perm[b]].rpos < rpos; b += step, step <<= 1)
+		l = b + 1;
+	r = b < hi? b : hi; // the first index with rpos >= the target is in [l, r]
+	while (l < r) {
+		int64_t mid = (l + r) >> 1;
+		if (ridx->lf->pt[ridx->perm[mid]].rpos < rpos) l = mid + 1; else r = mid;
+	}
+	*hint = l;
+	if (l < hi) best = ridx->lf->pt[ridx->perm[l]].rpos - rpos;
+	if (l > lo) {
+		int64_t d = rpos - ridx->lf->pt[ridx->perm[l-1]].rpos;
+		if (best < 0 || d < best) best = d;
+	}
+	return best;
 }
 
 int64_t rb3_lift_nearest_ref(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos)
@@ -662,7 +768,7 @@ int rb3_lift_project_inv(const rb3_lift_ridx_t *ridx, void *km, int32_t gamete, 
 	int sign = 0, ret;
 	if (ridx == 0 || gamete < 0 || gamete >= ridx->n_gamete || rsid < 0 || rsid >= ridx->n_seq) return 0;
 	key = (int64_t)gamete * ridx->n_seq + rsid;
-	v.pt = ridx->lf->pt, v.perm = ridx->perm, v.lo = ridx->off[key], v.hi = ridx->off[key + 1], v.inv = 1, v.best_slope = 1;
+	v.pt = ridx->lf->pt, v.perm = ridx->perm, v.lo = ridx->off[key], v.hi = ridx->off[key + 1], v.inv = 1, v.best_slope = 1, v.bk = 0, v.n_bk = 0;
 	ret = lift_project_core(&v, km, rpos, win, max_mad, min_support, 0, out_csid, out_cpos, 0, &sign, out_method);
 	if (ret && sign < 0 && anchor_k > 1) *out_cpos += anchor_k - 1;
 	if (out_sign) *out_sign = sign;

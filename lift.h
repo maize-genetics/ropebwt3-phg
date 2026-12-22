@@ -59,6 +59,7 @@ typedef struct rb3_lift_ridx_s rb3_lift_ridx_t;
 // assembly SEQUENCE index (one founder owns many chromosomes/scaffolds), not a
 // gamete index directly.
 rb3_lift_ridx_t *rb3_lift_ridx_build(const rb3_lift_t *lf, const int32_t *sid2g, int32_t n_gamete);
+rb3_lift_ridx_t *rb3_lift_ridx_build_mt(const rb3_lift_t *lf, const int32_t *sid2g, int32_t n_gamete, int n_threads);
 void rb3_lift_ridx_destroy(rb3_lift_ridx_t *ridx);
 
 // Distance (bp) from reference position (rsid,rpos) to the nearest liftover anchor
@@ -66,6 +67,7 @@ void rb3_lift_ridx_destroy(rb3_lift_ridx_t *ridx);
 // has no anchor at all on rsid (e.g. the reference gamete itself, which has zero
 // liftover points by construction -- it never appears as an assembly/csid).
 int64_t rb3_lift_nearest_ref(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos);
+int64_t rb3_lift_nearest_ref_hint(const rb3_lift_ridx_t *ridx, int32_t gamete, int64_t rsid, int64_t rpos, int64_t *hint);
 
 // Inverse projection, reference -> assembly: project reference position (rsid,rpos)
 // into founder `gamete`'s assembly using that founder's liftover anchors on rsid,
