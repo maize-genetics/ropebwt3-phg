@@ -258,6 +258,14 @@ read_c  151  MULTI   0    .                         .        .      .         . 
 --target-hits=NUM  stop once NUM PLACED/EXACT records are written (0 = off) [0]
 --report-occ       append a trailing "copy number" column (0 = off, opt-in)
 
+Speed (see [refmap-speed.md](refmap-speed.md)):
+--no-tsv           no per-read table on stdout (only the --npy/--ps4g files); implies --filter-early
+--filter-early     single-end: reject reads failing --min-core-len/--err-max-events before
+                   locating them; npy/PS4G unchanged, table rows of those reads lose their hits
+--sorted-hits      joint copy walking with hits in (sequence, position) order: independent of
+                   the SA sampling, but tie-breaks (and so a few placements) differ from the default
+--timing           time per stage on stderr (no output change)
+
 Deprecated (documented only for migrating old scripts):
 --walk             use the old flank walk instead of --lift
 --max-walk=NUM     walk: max bases to walk outward per flank          [5000]

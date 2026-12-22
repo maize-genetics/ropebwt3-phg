@@ -1,0 +1,84 @@
+# `ropebwt3 refmap` speed: what is on by default, what is opt-in
+
+Branch `refmap-speed-integration` = `develop` + the `refmap-speed` work (buckler4, merged with its history) + the
+changes below. **With no new option, every output of every command is byte-identical to `develop`** (refmap TSV,
+npy and its sidecars, PS4G, mem/chain/sw output), for any thread count. Checked on real inputs: grape skim and
+amplicon reads (61-haplotype Vitis index), 1 M maize reads on the 25-NAM and 88-line indexes, Tripsacum (18
+haplotypes), at 1, 8 and 16 threads; and by `make test` (incl. valgrind runs of every new path).
+
+## On by default (output unchanged)
+
+| Change | Where | Why it is exact |
+|---|---|---|
+| Reads processed 32 at a time; whole-read backward search of the 32 in turns with prefetch | `worker_for_refmap_chunk`, `refmap_query_interval_batch` (from `refmap-speed`) | each read gets the same interval |
+| Locate: joint copy walking, then an exact **replay** of `rb3_ssa_multi()`'s hit order | `rb3_ssa_multi_batch_joint` (`ssa.c`) | the original loop runs unchanged (same heap, pops, splits, stop); each rank it asks for is answered from a record of the joint walk, which ranked every row the original visits. Debug check `RB3_LOCATE_CHECK=1` |
+| Longest-SMEM fallback (reads without an end-to-end match) without listing shorter SMEMs, 32 reads in turns with prefetch | `rb3_fmd_smem_longest[_batch]` (`fm-index.c`) | same walk with the minimum length raised to best+1; first longest SMEM kept. Debug check `RB3_SMEM_CHECK=1` |
+| Identical reads placed once per batch, result copied | `refmap_dedup`, `worker_for_refmap_dup` | a read's result depends on its sequence only. Off with `--ed-stats`/`--ed-hist`, per-assembly walk, `--kmer` |
+| Lift: 16-kb bucket index per assembly sequence, quickselect median | `lift.c` (from `refmap-speed`) | same anchors searched, same median |
+| npy finalize: rows in parallel, nearest-anchor search continued along sorted rows | `ps4g.c`, `rb3_lift_nearest_ref_hint` | each row filled as before by one thread |
+| Lift reference-position index (`--anchor-dist-npy`) built with `-t` threads | `rb3_lift_ridx_build_mt` | each bucket sorted by one `qsort` |
+| Index (BWT blocks, SSA) read with `-t` threads by `pread`; `--lift` file read alongside | `rld0.c`, `ssa.c`, `main_search` | same bytes |
+| mem/chain `-p`: each SMEM located by joint walking (`rb3_ssa_multi_set`) | `worker_for_seq` | same hits, same (sid, pos) sort as before |
+
+## Opt-in
+
+| Option | Effect on output | Gain |
+|---|---|---|
+| `--no-tsv` | no per-read table on stdout; implies `--filter-early`. npy, sidecars and PS4G byte-identical | 10-20% CPU (GRITS runs only need the npy) |
+| `--filter-early` | single-end: reads failing `--min-core-len`/`--err-max-events` are rejected before locating. npy/PS4G identical; their table rows are FILTERED with no hit list (also those that would have been UNPLACED) | same as above, keeps the table |
+| `--sorted-hits` | hits ordered by (sequence, position), independent of `ssa -s`; tie-breaks change (first reference copy of an EXACT read, copy kept per assembly sequence, carrier order). 0.02-0.24% of reads change status, 0.2-1.6% of PS4G rows. GRITS accuracy on 18 simulated maize samples at 0.1x: no change beyond noise (mean +0.004 pp SNP+RefCall, +0.001 pp gene-window) | 3-13% CPU (the default walks jointly too) |
+| `--timing` | none (time per stage on stderr) | - |
+
+Debug environment switches (not options): `RB3_NO_BATCH=1` (read by read), `RB3_LOCATE_REPLAY=0` (original walk in
+turns instead of joint walk + replay), `RB3_NO_DEDUP=1`, `RB3_LOCATE_CHECK=1`, `RB3_SMEM_CHECK=1` (compare with the
+original algorithms, abort on a difference). `RB3_SSA_WALK` of the `refmap-speed` branch is gone (`--sorted-hits`).
+
+## Measurements
+
+Measured 22 Dec 2026 on cbsubl02 (2 x 32-core AMD EPYC 9355, 2 NUMA nodes), index files in page cache, plain FASTQ/FASTA
+input, standard GRITS refmap options (grape: `-M --bin-size=256 --filter-stats --err-stats` added). The machine was shared
+(load average 35-55 on 64 cores), so wall times are +-10%. CPU-s = user + sys at 16 threads, per million reads.
+
+| input (reads) | develop CPU-s/M | default CPU-s/M | `--no-tsv` | `--sorted-hits` | both | wall t8 dev -> default (s) | t16 | t32 |
+|---|---|---|---|---|---|---|---|---|
+| grape amplicon, simulated (252k, 44.7k distinct) | 815 | 95 | 74 | 84 | 66 | 26.1 -> 3.8 | 14.9 -> 2.4 | 9.1 -> 1.6 |
+| grape skim, real (1 M) | 919 | 359 | 285 | 320 | 265 | 120.6 -> 43.9 | 63.0 -> 24.2 | 35.3 -> 13.0 |
+| Tripsacum T086, real (500k) | 431 | 192 | 141 | 185 | 135 | 30.6 -> 12.5 | 17.7 -> 7.2 | 11.5 -> 4.4 |
+| maize 25-NAM, simulated OUT-HYB (1 M) | 674 | 267 | 238 | 254 | 223 | 89.0 -> 33.5 | 48.1 -> 18.2 | 27.0 -> 10.6 |
+| maize 88-line, same reads (1 M) | 1435 | 476 | 446 | 416 | 403 | 165.7 -> 60.8 | 111.0 -> 33.0 | 60.3 -> 20.1 |
+
+Time per stage of the default (thread-seconds, 16 threads; `--timing`): locate (SA walk) is 55-70% of the work
+(grape skim 253 of 355 s, maize 25-NAM 147 of 261, maize 88 313 of 459, Tripsacum 52 of 91), lift projection
+7-17%, whole-read backward search 9-21%, SMEM fallback + error events 4-18%. Loading, input, output and npy
+finalize together are now < 1.5 s per run at 16 threads (maize 88: was ~12 s). Scaling is close to linear to 16
+threads (maize 25-NAM step-1 wall 234 s at 1 thread, 16.5 s at 16) and 1.6-1.8x from 16 to 32 on this loaded machine.
+
+## Memory
+
+Peak RSS is unchanged (the index dominates: grape 8.8 GB, maize 25-NAM 10-12 GB, maize 88 29 GB, Tripsacum 13 GB);
+the new per-chunk state is a few MB per thread. A denser suffix-array sample trades memory for locate time, see
+below.
+
+Denser suffix-array sample, grape 61-haplotype index, 1 M real skim reads, 16 threads (measured; `ssa -s 6` took
+62 min with 8 threads, 12.5 GB RAM):
+
+| SSA | file | peak RSS | CPU-s (default) | locate thread-s | wall | `--sorted-hits` CPU-s |
+|---|---|---|---|---|---|---|
+| `-s 8` (1/256, as built) | 1.9 GB | 10.8 GB | 342 | 242 | 23.3 s | 312 |
+| `-s 6` (1/64) | 7.5 GB | 16.4 GB | 151 | 50 | 11.3 s | 144 |
+
+A 4x denser sample costs 4x the SSA file (+5.6 GB here; maize 88: 12 -> ~49 GB, the `refmap-speed` README measured
+29 -> 65 GB RSS) and makes locate ~5x and the whole run ~2.3x faster. **The default output depends on the SSA
+sampling** (as in develop: hit order), so a run with another SSA gives slightly different default output (grape:
+0.17% of reads change status); `--sorted-hits` output is byte-identical across `-s`. `-s 7` was not measured
+(inferred: about halfway).
+
+## Recommended settings
+
+| Use case | Settings |
+|---|---|
+| One small sample (amplicon panel, < 1 M reads) | defaults; `-t` = cores you have (index loading is now parallel too); add `--no-tsv` if only the npy is used. Identical reads are collapsed automatically |
+| Big batch of samples | one process per sample with `-t 16` scales well (see the thread table); run 2-4 samples side by side rather than one at `-t 64`. Keep the index files in page cache (or on local disk) |
+| Amplicon (rhAmpSeq) | defaults: 80% of reads are copies and are placed once |
+| Large panel (88 maize lines) | defaults + `--no-tsv` for GRITS; `-M` (mmap) lets processes on one machine share the BWT pages (the SSA is still loaded per process); a denser SSA (`ssa -s 6`) roughly halves CPU if the memory is there |
+| gzip input | decompression is single-threaded (zlib, ~1.5 s per million reads); for big files pass `<(pigz -dc reads.fq.gz)` |
