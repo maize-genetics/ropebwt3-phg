@@ -563,6 +563,95 @@ int64_t rb3_fmd_smem_longest(const rb3_fmi_t *f, int64_t len, const uint8_t *q, 
 	return bl;
 }
 
+/*
+ * rb3_fmd_smem_longest() for n reads at once: the same steps for every read (so the same result),
+ * but the reads take turns. Each extension is a rank at two BWT rows; a visit prefetches their frame
+ * entries, the next one the blocks they point to, the one after that does the rank, so the cache
+ * misses of one read overlap with the work of the others (as in refmap_query_interval_batch()).
+ * best[k].info = start<<32 | end; bl[k] = the length (0: none, best[k] untouched).
+ */
+enum { SML_START, SML_CHK, SML_FWD, SML_BACK2 };
+typedef struct { int64_t x, i, j, L; rb3_sai_t ik; int8_t ph, stg, back; } sml_st_t;
+
+static inline void sml_pf(const rld_t *e, const rb3_sai_t *ik, int back, int blk)
+{
+	uint64_t k = ik->x[!back], l = k + ik->size, a = k > 0? k - 1 : l; // rld_rank2a(k, l): blocks of k-1 and l
+	if (blk) rld_prefetch_blk(e, a), rld_prefetch_blk(e, l);
+	else rld_prefetch_frame(e, a), rld_prefetch_frame(e, l);
+}
+
+void rb3_fmd_smem_longest_batch(void *km, const rb3_fmi_t *f, int32_t n, const int64_t *len, const uint8_t *const*q, int64_t min_len, rb3_sai_t *best, int64_t *bl)
+{
+	const rld_t *e = f->is_fmd? f->e : 0;
+	sml_st_t *st;
+	int32_t *act, n_act = 0, k;
+	if (n <= 0) return;
+	assert(min_len >= 1);
+	st = Kcalloc(km, sml_st_t, n);
+	act = Kmalloc(km, int32_t, n);
+	for (k = 0; k < n; ++k) {
+		bl[k] = 0, st[k].x = 0, st[k].L = min_len, st[k].ph = SML_START;
+		act[n_act++] = k;
+	}
+	while (n_act > 0) {
+		int32_t a;
+		for (a = 0; a < n_act; ++a) {
+			int32_t r = act[a], done = 0;
+			sml_st_t *z = &st[r];
+			const uint8_t *qq = q[r];
+			int64_t L = len[r];
+			rb3_sai_t ok[6];
+			int c;
+			if (z->stg == 1) { sml_pf(e, &z->ik, z->back, 1); z->stg = 2; continue; }
+			if (z->stg == 2) { // the rank of the pending extension
+				z->stg = 0;
+				if (z->ph == SML_CHK) {
+					c = qq[z->i];
+					rb3_fmd_extend(f, &z->ik, ok, 1);
+					if (ok[c].size < 1) z->x = z->i + 1, z->ph = SML_START; // no MEM of length >= L starts in [x, i]
+					else z->ik = ok[c], --z->i;
+				} else if (z->ph == SML_FWD) {
+					c = rb3_comp(qq[z->j]);
+					rb3_fmd_extend(f, &z->ik, ok, 0);
+					if (ok[c].size < 1) { // the SMEM [x, j)
+						best[r] = z->ik, best[r].info = (uint64_t)z->x<<32 | z->j, bl[r] = z->j - z->x, z->L = bl[r] + 1;
+						rb3_fmd_set_intv(f, qq[z->j], &z->ik);
+						z->i = z->j - 1, z->ph = SML_BACK2;
+					} else z->ik = ok[c], ++z->j;
+				} else { // SML_BACK2
+					c = qq[z->i];
+					rb3_fmd_extend(f, &z->ik, ok, 1);
+					if (ok[c].size < 1) z->x = z->i + 1, z->ph = SML_START;
+					else z->ik = ok[c], --z->i;
+				}
+			}
+			for (;;) { // steps that need no rank, up to the next rank (or the end)
+				if (z->ph == SML_START) {
+					if (z->x >= L || L - z->x < z->L) { done = 1; break; }
+					rb3_fmd_set_intv(f, qq[z->x + z->L - 1], &z->ik);
+					z->i = z->x + z->L - 2, z->ph = SML_CHK;
+				} else if (z->ph == SML_CHK) {
+					if (z->i < z->x) { z->j = z->x + z->L, z->ph = SML_FWD; continue; }
+					z->back = 1; break;
+				} else if (z->ph == SML_FWD) {
+					if (z->j >= L) { // the SMEM reaches the read end
+						best[r] = z->ik, best[r].info = (uint64_t)z->x<<32 | z->j, bl[r] = z->j - z->x;
+						done = 1; break;
+					}
+					z->back = 0; break;
+				} else { // SML_BACK2
+					if (z->i <= z->x) { z->x = z->i + 1, z->ph = SML_START; continue; }
+					z->back = 1; break;
+				}
+			}
+			if (done) { act[a--] = act[--n_act]; continue; }
+			if (e) { sml_pf(e, &z->ik, z->back, 0); z->stg = 1; }
+			else z->stg = 2; // no prefetch: rank on the next visit
+		}
+	}
+	kfree(km, st); kfree(km, act);
+}
+
 int64_t rb3_fmd_smem_TG(void *km, const rb3_fmi_t *f, int64_t len, const uint8_t *q, rb3_sai_v *mem, int64_t min_occ, int64_t min_len)
 {
 	int64_t x = 0;

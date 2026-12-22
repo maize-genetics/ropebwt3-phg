@@ -509,6 +509,20 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 	RM_TSTART(t0);
 	refmap_query_interval_batch(&p->fmi, (int32_t)(en - st), sp, full, Ifull); // whole-read matches of the chunk, in step
 	RM_TADD(RM_T_BWS, t0);
+	if (p->opt->min_len >= 1) { // reads without an end-to-end match: their longest SMEMs, in step (full = 2: found, 3: none)
+		int64_t slen[RB3_RM_CHUNK], sbl[RB3_RM_CHUNK];
+		const uint8_t *sq[RB3_RM_CHUNK];
+		rb3_sai_t sI[RB3_RM_CHUNK];
+		int32_t sidx[RB3_RM_CHUNK], ns = 0, k;
+		for (i = st; i < en; ++i)
+			if (!full[i - st] || Ifull[i - st].size == 0)
+				sidx[ns] = (int32_t)(i - st), slen[ns] = t->seq[i].len, sq[ns++] = t->seq[i].seq;
+		rb3_fmd_smem_longest_batch(b->km, &p->fmi, ns, slen, sq, p->opt->min_len, sI, sbl);
+		for (k = 0; k < ns; ++k) {
+			full[sidx[k]] = sbl[k] > 0? 2 : 3;
+			if (sbl[k] > 0) Ifull[sidx[k]] = sI[k];
+		}
+	}
 	for (i = st; i < en; ++i) {
 		rb3_sai_t I = Ifull[i - st];
 		if (refmap_query_pre(b->km, p, &t->seq[i], &t->refmap[i], &I, &full[i - st])) {
@@ -1206,8 +1220,9 @@ static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_s
 	}
 }
 
-// full: 0 for the usual call; else the whole-read search has been done already, *full >= 0 says whether
-// it matched and *Iq holds the interval.
+// full: 0 for the usual call; else the whole-read search has been done already: *full = 1 matched (*Iq
+// holds the interval), 0 did not, 2 did not and *Iq is the longest SMEM (info = start<<32 | end), 3 did not
+// and there is no SMEM of length >= min_len.
 // Debug switch, environment RB3_SMEM_CHECK=1: compare rb3_fmd_smem_longest() with the longest from
 // rb3_fmd_smem_TG() for every read that needs the fallback; abort on a difference.
 static int refmap_smem_check = 0;
@@ -1232,6 +1247,12 @@ static void refmap_smem_check1(void *km, const pipeline_t *p, const m_seq_t *s, 
 static int refmap_core(void *km, const pipeline_t *p, const m_seq_t *s, rb3_sai_t *Iq, int32_t *st, int32_t *en, const int8_t *full)
 {
 	const rb3_fmi_t *f = &p->fmi;
+	if (full && *full >= 2) { // the longest SMEM was found for the whole chunk (worker_for_refmap_chunk); 3: none
+		int32_t bl = *full == 2? (int32_t)Iq->info - (int32_t)(Iq->info>>32) : 0;
+		if (bl > 0) *st = (int32_t)(Iq->info>>32), *en = (int32_t)Iq->info;
+		if (refmap_smem_check) refmap_smem_check1(km, p, s, bl, Iq, *st, *en);
+		return bl > 0 && Iq->size > 0;
+	}
 	if (!(full? *full : refmap_query_interval(f, s->len, s->seq, Iq)) || Iq->size == 0) {
 		// no end-to-end match (e.g. a sequencing error): fall back to the longest exact core (SMEM),
 		// the first one on ties. rb3_fmd_smem_longest() finds it without listing the shorter SMEMs.
