@@ -1316,6 +1316,15 @@ check_eq "--filter-early: 88 reads rejected early at --min-core-len=101" "$(awk 
 check_eq "--filter-early, --min-core-len=101: PS4G identical, every 100 bp read FILTERED (l), MULTI or UNPLACED" \
 	"$(diff <(grep -v '^#Command' "$TMP/loc_early101.ps4g") <(grep -v '^#Command' "$TMP/loc_late101.ps4g") >/dev/null && echo same)/$(awk -F'\t' '$2==100 && $3!="UNPLACED" && $3!="MULTI" && !($3=="FILTERED" && $NF=="l")' "$TMP/loc_early101.tsv" | wc -l | tr -d ' ')" "same/0"
 
+# the log line "rows by status" counts the table's status column, and is written with --no-tsv too
+st_tab() { awk -F'\t' '{c[$3]++} END{printf "%d EXACT, %d PLACED, %d MULTI, %d FILTERED, %d UNPLACED, %d ONE_SIDE", c["EXACT"], c["PLACED"], c["MULTI"], c["FILTERED"], c["UNPLACED"], c["ONE_SIDE"]}' "$1"; }
+st_log() { sed -n 's/.*rows by status: //p' "$1"; }
+"$RB" $LOC -t2 "$PIDX" "$TMP/loc_mut.fa" > "$TMP/st_def.tsv" 2> "$TMP/st_def.log"
+check_eq "rows-by-status log line == status column of the table" "$(st_log "$TMP/st_def.log")" "$(st_tab "$TMP/st_def.tsv")"
+"$RB" $LOC -t2 --filter-early "$PIDX" "$TMP/loc_mut.fa" > "$TMP/st_early.tsv" 2>/dev/null
+"$RB" $LOC -t2 --no-tsv "$PIDX" "$TMP/loc_mut.fa" > /dev/null 2> "$TMP/st_notsv.log"
+check_eq "--no-tsv: the log counts the statuses the --filter-early table has" "$(st_log "$TMP/st_notsv.log")" "$(st_tab "$TMP/st_early.tsv")"
+
 # --- memory safety, if valgrind is available ---
 if command -v valgrind >/dev/null 2>&1; then
 	valgrind --error-exitcode=99 --leak-check=full -q \

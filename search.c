@@ -247,6 +247,7 @@ typedef struct {
 	int pe_warned;           // --paired: the "too few pairs to estimate" warning was printed
 	int8_t err_on;           // refmap: count mismatch events per read (any --err-* filter/stats flag)
 	int32_t err_cut;         // refmap --err-max-events in force (fixed, or calibrated); -1 = off
+	int64_t st_cnt[8];       // refmap: output rows by status (RB3_RM_*), logged at the end (also with --no-tsv)
 	int64_t err_nfilt[5];    // refmap: reads (mates) FILTERED by events / span / --pe-drop-disc / match_frac / overhang
 	int8_t err_edit;         // refmap edit mode (--err-noclip, --err-clip-reject, --err-cigar, --min-match-frac)
 	rb3_gtab_t *ed_gtab;     // refmap --ed-stats/--ed-hist: assembly (sample) of each sequence; NULL = off
@@ -1922,6 +1923,7 @@ static void write_ps4g_read(FILE *fp, const rb3_fmi_t *f, const m_seq_t *s, cons
 static void refmap_count_hit(const pipeline_t *p, int8_t status)
 {
 	rb3_hitcount_add(&((pipeline_t*)p)->hitcount, status == RB3_RM_PLACED || status == RB3_RM_EXACT);
+	if (status >= 0 && status < 8) ++((pipeline_t*)p)->st_cnt[(int)status]; // step 2 is serial
 }
 
 static inline int refmap_is_placed(const refmap_rst_t *r) { return r->status == RB3_RM_EXACT || r->status == RB3_RM_PLACED; }
@@ -4351,6 +4353,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 	p.err_on = (opt.err_max_ev != -1 || opt.err_hist_fn || opt.err_stats || p.err_edit);
 	p.err_cut = opt.err_max_ev >= 0? opt.err_max_ev : -1;
 	memset(p.err_nfilt, 0, sizeof(p.err_nfilt));
+	memset(p.st_cnt, 0, sizeof(p.st_cnt));
 	if (opt.algo == RB3_SA_REFMAP && (opt.err_max_ev == -2 || opt.err_hist_fn)) // calibration pre-pass
 		if (refmap_err_calibrate(&p, argv[o.ind + 1], opt.paired && argc - o.ind - 1 == 2? argv[o.ind + 2] : 0, is_line) < 0)
 			return 1;
@@ -4388,6 +4391,10 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		if (rb3_hitcount_short(&p.hitcount, &tgt, &n) && rb3_verbose >= 1)
 			fprintf(stderr, "WARNING: --target-hits=%ld requested but the input was exhausted after only %ld PLACED/EXACT records\n", (long)tgt, (long)n);
 	}
+	if (opt.algo == RB3_SA_REFMAP && rb3_verbose >= 3) // the status column of the table, counted (also with --no-tsv)
+		fprintf(stderr, "[M::%s] rows by status: %ld EXACT, %ld PLACED, %ld MULTI, %ld FILTERED, %ld UNPLACED, %ld ONE_SIDE\n", __func__,
+				(long)p.st_cnt[RB3_RM_EXACT], (long)p.st_cnt[RB3_RM_PLACED], (long)p.st_cnt[RB3_RM_MULTI], (long)p.st_cnt[RB3_RM_FILTERED],
+				(long)p.st_cnt[RB3_RM_UNPLACED], (long)p.st_cnt[RB3_RM_ONE_SIDE]);
 	if (opt.algo == RB3_SA_REFMAP && (p.err_cut >= 0 || opt.max_ref_span > 0 || opt.pe_drop_disc) && rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s] FILTERED %s: %ld by events (> %d), %ld by span (> %ld bp), %ld by --pe-drop-disc\n", __func__,
 				opt.paired? "mates" : "reads", (long)p.err_nfilt[0], p.err_cut, (long)p.err_nfilt[1], (long)opt.max_ref_span, (long)p.err_nfilt[2]);
