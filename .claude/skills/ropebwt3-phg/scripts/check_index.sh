@@ -42,14 +42,15 @@ if [ "$NSYM" -eq $((2*SUMLEN + NSEQ)) ]; then pass "BWT length $NSYM matches the
 else fail "BWT length $NSYM != 2 x $SUMLEN bp + $NSEQ separators: .len.gz does not describe this index (order or content)"; fi
 
 # ---- names and assemblies
-BADN=$(gzip -cd "$IDX.len.gz" | awk -F'\t' 'index($1,"_")<2' | head -3)
+BADN=$(gzip -cd "$IDX.len.gz" | awk -F'\t' 'index($1,"_")<2' | awk 'NR<=3')
 [ -z "$BADN" ] && pass "every contig is named <Assembly>_<contig>" || fail "contig names without an '<Assembly>_' prefix, e.g.: $(echo $BADN)"
-DUP=$(gzip -cd "$IDX.len.gz" | cut -f1 | sort | uniq -d | head -3)
+DUP=$(gzip -cd "$IDX.len.gz" | cut -f1 | sort | uniq -d | awk 'NR<=3')
 [ -z "$DUP" ] && pass "contig names are unique" || fail "duplicate contig names, e.g.: $(echo $DUP)"
 echo "      assemblies in index order (contigs, Mb):"
 gzip -cd "$IDX.len.gz" | awk -F'\t' '{a=$1; sub(/_.*/,"",a); if(!(a in n)) o[++k]=a; n[a]++; s[a]+=$2}
   END{for(i=1;i<=k;i++) printf "        %3d  %-20s %6d  %10.1f\n", i, o[i], n[o[i]], s[o[i]]/1e6}'
-FIRST=$(gzip -cd "$IDX.len.gz" | head -1 | cut -f1 | sed 's/_.*//')
+# awk, not head: under pipefail, head closing the pipe early makes gzip die of SIGPIPE on a large .len.gz
+FIRST=$(gzip -cd "$IDX.len.gz" | awk -F'\t' 'NR==1{sub(/_.*/,"",$1); print $1}')
 TAXA=$(gzip -cd "$IDX.len.gz" | cut -f1 | sed 's/_.*//' | awk '!s[$0]++')
 if echo "$TAXA" | grep -qxF "$REF"; then
   if [ "$FIRST" = "$REF" ]; then pass "reference $REF is present and first"; else warn "reference $REF is present but not first (first is $FIRST)"; fi
