@@ -132,6 +132,7 @@ typedef struct {
 	int32_t exact_min_asm_proj;  // EXACT: apply exact_min_asm_agree only if >= this many assembly hits project
 	int64_t exact_agree_dist;    // EXACT: distance (bp) for an assembly projection to count as agreeing
 	int32_t min_core_len;        // EXACT/PLACED: min exact-match length (read length, or SMEM core on fallback)
+	int32_t filter_early;        // --filter-early: apply --min-core-len / --err-max-events before locating (single-end)
 	int8_t filter_stats;         // append per-read filter features as extra TSV columns
 	// refmap --ed-stats / --ed-hist: per-read best edit distance to each assembly (off by default)
 	char *ed_stats_fn;     // --ed-stats: per-read (and per-pair) table; '.npy' suffix = uint8 matrix (NULL = off)
@@ -322,6 +323,16 @@ typedef struct {
 } step_t;
 
 static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r);
+static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_, const int8_t *full);
+static void refmap_query_post(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, const rb3_sai_t *Iq_, rb3_pos_t *pos, int64_t np);
+static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_seq_t *const*seq, int8_t *found, rb3_sai_t *out);
+// RB3_SSA_WALK=old: rb3_ssa_multi() and its sampling-dependent hit order; =oldsort: that walk, hits sorted;
+// default: rb3_ssa_multi_set() (grouped walk, hits sorted)
+static int refmap_walk = -1;
+static inline void refmap_walk_init(void)
+{
+	if (refmap_walk < 0) { const char *e = getenv("RB3_SSA_WALK"); refmap_walk = !e? 2 : strcmp(e, "old") == 0? 0 : strcmp(e, "oldsort") == 0? 1 : 2; }
+}
 static int refmap_ed(void *km, const pipeline_t *p, int32_t len, const uint8_t *q, uint8_t *v, uint8_t *gbest);
 static int refmap_anchor_flank(void *km, const pipeline_t *p, const uint8_t *flank, int32_t flen, int side,
 							   int64_t *out_sid, int *out_strand, int64_t *out_coord, int32_t *out_mlen);
@@ -451,6 +462,58 @@ static void worker_for_seq(void *data, long i, int tid)
 					q->pos[j].pos = rb3_ssa(&p->fmi, p->fmi.ssa, q->mem.x[0] + j, &q->pos[j].sid);
 			}
 			#endif
+		}
+	}
+}
+
+// refmap, whole-read path: RB3_RM_CHUNK reads at a time, so that the locate walks of all of them take turns
+// (rb3_ssa_multi_set_batch). Each read gets the same hits as from refmap_query(), so every output is the same.
+// RB3_NO_BATCH=1 or RB3_SSA_WALK=old|oldsort: one read at a time.
+#define RB3_RM_CHUNK 32
+
+static void worker_for_refmap_chunk(void *data, long ci, int tid)
+{
+	step_t *t = (step_t*)data;
+	const pipeline_t *p = t->p;
+	m_tbuf_t *b = &t->buf[tid];
+	long st = ci * RB3_RM_CHUNK, en = st + RB3_RM_CHUNK < t->n_seq? st + RB3_RM_CHUNK : t->n_seq, i;
+	int32_t L = p->opt->max_locate, n = 0, j;
+	rb3_sai_t Iq[RB3_RM_CHUNK];
+	rb3_pos_t *pos[RB3_RM_CHUNK];
+	int64_t lo[RB3_RM_CHUNK], hi[RB3_RM_CHUNK], np[RB3_RM_CHUNK];
+	long idx[RB3_RM_CHUNK];
+	const m_seq_t *sp[RB3_RM_CHUNK];
+	int8_t full[RB3_RM_CHUNK];
+	rb3_sai_t Ifull[RB3_RM_CHUNK];
+	for (i = st; i < en; ++i) {
+		m_seq_t *s = &t->seq[i];
+		if (rb3_dbg_flag & RB3_DBG_QNAME)
+			fprintf(stderr, "Q\t%s\t%d\n", s->name, tid);
+		rb3_char2nt6(s->len, s->seq);
+		if (p->opt->trim_polya > 0) m_trim_polya(s, p->opt->trim_polya);
+		sp[i - st] = s;
+	}
+	refmap_query_interval_batch(&p->fmi, (int32_t)(en - st), sp, full, Ifull); // whole-read matches of the chunk, in step
+	for (i = st; i < en; ++i) {
+		rb3_sai_t I = Ifull[i - st];
+		if (refmap_query_pre(b->km, p, &t->seq[i], &t->refmap[i], &I, &full[i - st])) {
+			Iq[n] = I, lo[n] = I.x[0], hi[n] = I.x[0] + I.size, idx[n] = i;
+			pos[n] = Kmalloc(b->km, rb3_pos_t, L);
+			++n;
+		}
+	}
+	if (n > 0) rb3_ssa_multi_set_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
+	for (j = 0; j < n; ++j)
+		refmap_query_post(b->km, p, &t->seq[idx[j]], &t->refmap[idx[j]], &Iq[j], pos[j], np[j]);
+	if (p->ed_gtab) { // --ed-stats/--ed-hist: independent of the placement above (as in worker_for_seq)
+		for (i = st; i < en; ++i) {
+			m_seq_t *s = &t->seq[i];
+			refmap_rst_t *r = &t->refmap[i];
+			uint64_t h = (uint64_t)(p->opt->paired? s->id >> 1 : s->id) * 0x9E3779B97F4A7C15ULL;
+			r->ed = RB3_MALLOC(uint8_t, p->ed_gtab->n_gamete);
+			if (p->opt->ed_frac >= 1.0 || (double)(h >> 11) * (1.0 / 9007199254740992.0) < p->opt->ed_frac)
+				r->ed_flags = refmap_ed(b->km, p, s->len, s->seq, r->ed, &r->ed_best);
+			else memset(r->ed, RB3_ED_NA, p->ed_gtab->n_gamete), r->ed_flags = RB3_ED_F_SKIP, r->ed_best = RB3_ED_NA;
 		}
 	}
 }
@@ -1079,10 +1142,53 @@ static void refmap_err_edits(const rb3_fmi_t *f, int32_t len, const uint8_t *q, 
 
 // The exact core refmap places a read with: the whole read, else its longest SMEM (first one on
 // ties). Returns 0 if nothing of the read occurs in any genome; *st/*en = the core's read span.
-static int refmap_core(void *km, const pipeline_t *p, const m_seq_t *s, rb3_sai_t *Iq, int32_t *st, int32_t *en)
+// Whole-read backward search for n reads in step, each visit prefetching the next rank of its read
+// (same idea as rb3_ssa_multi_set_batch). found[i] and out[i] are what refmap_query_interval() gives.
+static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_seq_t *const*seq, int8_t *found, rb3_sai_t *out)
+{
+	int32_t act[RB3_RM_CHUNK], n_act = 0, i, k;
+	int64_t at[RB3_RM_CHUNK];
+	int8_t stg[RB3_RM_CHUNK];
+	const rld_t *e = f->is_fmd? f->e : 0;
+	for (i = 0; i < n; ++i) {
+		const m_seq_t *s = seq[i];
+		found[i] = 0;
+		if (s->len <= 0) continue;
+		rb3_fmd_set_intv(f, s->seq[s->len-1], &out[i]);
+		if (out[i].size == 0) continue;
+		if (s->len == 1) { found[i] = 1; continue; }
+		at[i] = s->len - 2, stg[i] = 0, act[n_act++] = i;
+		if (e) rld_prefetch_frame(e, out[i].x[0] > 0? out[i].x[0] - 1 : 0), rld_prefetch_frame(e, out[i].x[0] + out[i].size);
+	}
+	while (n_act > 0) {
+		for (k = 0; k < n_act; ++k) {
+			rb3_sai_t ok[RB3_ASIZE];
+			const uint8_t *q;
+			int c;
+			i = act[k], q = (const uint8_t*)seq[i]->seq;
+			if (e && stg[i] == 0) {
+				rld_prefetch_blk(e, out[i].x[0] > 0? out[i].x[0] - 1 : 0), rld_prefetch_blk(e, out[i].x[0] + out[i].size);
+				stg[i] = 1;
+				continue;
+			}
+			c = q[at[i]];
+			if (c == 0 || c > 4) { act[k--] = act[--n_act]; continue; } // sentinel or ambiguous base: no full match
+			rb3_fmd_extend(f, &out[i], ok, 1);
+			if (ok[c].size == 0) { act[k--] = act[--n_act]; continue; }
+			out[i] = ok[c];
+			if (--at[i] < 0) { found[i] = 1; act[k--] = act[--n_act]; continue; }
+			if (e) rld_prefetch_frame(e, out[i].x[0] > 0? out[i].x[0] - 1 : 0), rld_prefetch_frame(e, out[i].x[0] + out[i].size);
+			stg[i] = 0;
+		}
+	}
+}
+
+// full: 0 for the usual call; else the whole-read search has been done already, *full >= 0 says whether
+// it matched and *Iq holds the interval.
+static int refmap_core(void *km, const pipeline_t *p, const m_seq_t *s, rb3_sai_t *Iq, int32_t *st, int32_t *en, const int8_t *full)
 {
 	const rb3_fmi_t *f = &p->fmi;
-	if (!refmap_query_interval(f, s->len, s->seq, Iq) || Iq->size == 0) {
+	if (!(full? *full : refmap_query_interval(f, s->len, s->seq, Iq)) || Iq->size == 0) {
 		// no end-to-end match (e.g. a sequencing error): fall back to the longest exact core (SMEM)
 		rb3_sai_v mem = {0,0,0};
 		size_t bi;
@@ -1351,14 +1457,12 @@ static int refmap_ed(void *km, const pipeline_t *p, int32_t len, const uint8_t *
 	return flags;
 }
 
-static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r)
+// refmap_query() in two halves, so that the locate step between them can be done for many reads at once
+// (worker_for_refmap_chunk). refmap_query_pre() returns 1 when the interval *Iq_ has to be located.
+static int refmap_query_pre(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, rb3_sai_t *Iq_, const int8_t *full)
 {
 	const rb3_fmi_t *f = &p->fmi;
 	rb3_sai_t Iq;
-	if (p->opt->kmer_len > 0) { refmap_query_kmer(km, p, s, r); return; }
-	rb3_pos_t *pos;
-	int64_t np, i;
-	int32_t L = p->opt->max_locate, *asm_seen, n_asm = 0;
 
 	memset(r, 0, sizeof(*r));
 	r->status = RB3_RM_UNPLACED, r->strand = 0, r->qlen = s->len;
@@ -1368,7 +1472,8 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 	r->n_ev = -1, r->span = -1, r->n_eq = -1;
 	{
 		int32_t st = 0, en = 0;
-		if (!refmap_core(km, p, s, &Iq, &st, &en)) return; // nothing of the query occurs in any genome
+		if (full) Iq = *Iq_;
+		if (!refmap_core(km, p, s, &Iq, &st, &en, full)) return 0; // nothing of the query occurs in any genome
 		r->core_len = en - st;
 		if (p->err_edit) { // edit mode: per-base edits, '=' count, overhang, CIGAR
 			err_ed_t e;
@@ -1383,12 +1488,27 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 	// repeat/retro and cannot be placed confidently (it would be reported at one arbitrary copy).
 	if (p->opt->max_occ > 0 && Iq.size > p->opt->max_occ) {
 		r->status = RB3_RM_MULTI;
-		return;
+		return 0;
 	}
 
-	// locate a sample of occurrences; separate reference hits (exact) from assemblies
-	pos = Kmalloc(km, rb3_pos_t, L);
-	np = rb3_ssa_multi(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+	// --filter-early: both tests below only need the exact core, which is known by now. A read failing one would be
+	// located, projected and then dropped (FILTERED, or UNPLACED if no projection held), adding nothing to PS4G/npy.
+	if (p->opt->filter_early && !p->opt->paired) {
+		if (p->opt->min_core_len > 0 && r->core_len < p->opt->min_core_len) { r->status = RB3_RM_FILTERED, r->filt = 'l'; return 0; }
+		if (p->err_cut >= 0 && (r->n_ev < 0 || r->n_ev > p->err_cut)) { r->status = RB3_RM_FILTERED, r->filt = 'e'; return 0; }
+	}
+
+	*Iq_ = Iq;
+	return 1;
+}
+
+static void refmap_query_post(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r, const rb3_sai_t *Iq_, rb3_pos_t *pos, int64_t np)
+{
+	const rb3_fmi_t *f = &p->fmi;
+	rb3_sai_t Iq = *Iq_;
+	int64_t i;
+	int32_t L = p->opt->max_locate, *asm_seen, n_asm = 0;
+
 	r->capped = (np >= L);
 	{
 		int ref_found = 0;
@@ -1488,6 +1608,26 @@ static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap
 	}
 	// consensus / strict: a single placement from the shared assembly path
 	refmap_place(km, p, s, &Iq, 0, r);
+}
+
+static void refmap_query(void *km, const pipeline_t *p, const m_seq_t *s, refmap_rst_t *r)
+{
+	const rb3_fmi_t *f = &p->fmi;
+	rb3_sai_t Iq;
+	rb3_pos_t *pos;
+	int64_t np;
+	int32_t L = p->opt->max_locate;
+	if (p->opt->kmer_len > 0) { refmap_query_kmer(km, p, s, r); return; }
+	if (!refmap_query_pre(km, p, s, r, &Iq, 0)) return;
+	// locate a sample of occurrences; separate reference hits (exact) from assemblies
+	pos = Kmalloc(km, rb3_pos_t, L);
+	refmap_walk_init();
+	if (refmap_walk == 2) np = rb3_ssa_multi_set(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+	else {
+		np = rb3_ssa_multi(km, f, f->ssa, Iq.x[0], Iq.x[0] + Iq.size, L, pos);
+		if (refmap_walk == 1) qsort(pos, np, sizeof(rb3_pos_t), pos_cmp);
+	}
+	refmap_query_post(km, p, s, r, &Iq, pos, np);
 }
 
 static void write_paf(kstring_t *out, const rb3_fmi_t *f, const rb3_swhit_t *h, const m_seq_t *s)
@@ -1856,6 +1996,7 @@ static void refmap_filter_pre(pipeline_t *p, step_t *t)
 	if (!p->opt->paired) {
 		for (j = 0; j < t->n_seq; ++j) {
 			refmap_rst_t *r = &t->refmap[j];
+			if (p->opt->filter_early && r->status == RB3_RM_FILTERED && r->filt == 'e') ++p->err_nfilt[0]; // rejected before locating
 			if (!refmap_is_placed(r)) continue;
 			if (p->err_cut >= 0 && (r->n_ev < 0 || r->n_ev > p->err_cut)) refmap_filter1(p, r, 'e', 0);
 			else if (refmap_mf_fail(r->n_eq > 0? r->n_eq : 0, r->qlen, mmf)) refmap_filter1(p, r, 'm', 3);
@@ -1929,7 +2070,7 @@ static void err_cal_worker(void *data, long i, int tid)
 	int32_t st = 0, en = 0;
 	rb3_char2nt6(s->len, s->seq);
 	if (c->p->opt->trim_polya > 0) m_trim_polya(s, c->p->opt->trim_polya);
-	if (!refmap_core(c->km[tid], c->p, s, &Iq, &st, &en)) c->ev[i] = -1, c->eq[i] = -1;
+	if (!refmap_core(c->km[tid], c->p, s, &Iq, &st, &en, 0)) c->ev[i] = -1, c->eq[i] = -1;
 	else if (c->p->err_edit) {
 		err_ed_t e;
 		refmap_err_edits(&c->p->fmi, s->len, s->seq, &Iq, st, en, &e, 0);
@@ -3205,8 +3346,12 @@ static void *worker_pipeline(void *shared, int step, void *in)
 	} else if (step == 1) {
 		if (p->opt->algo == RB3_SA_HAPDIV)
 			kt_for(p->opt->n_threads, worker_for_hapdiv, in, t->n_hapdiv);
-		else
-			kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);
+		else {
+			refmap_walk_init();
+			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && refmap_walk == 2 && !getenv("RB3_NO_BATCH"))
+				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, (t->n_seq + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
+			else kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);
+		}
 		if (p->opt->algo == RB3_SA_REFMAP && (p->err_cut >= 0 || p->opt->max_ref_span > 0 || p->opt->min_match_frac > 0.0 || p->opt->err_clip_rej))
 			refmap_filter_pre(p, t);
 		if (p->opt->paired && p->opt->algo == RB3_SA_REFMAP) {
@@ -3312,6 +3457,7 @@ static ko_longopt_t long_options[] = {
 	{ "exact-min-asm-proj",  ko_required_argument, 395 },
 	{ "exact-agree-dist",    ko_required_argument, 396 },
 	{ "min-core-len",        ko_required_argument, 397 },
+	{ "filter-early",        ko_no_argument,       497 },
 	{ "filter-stats",        ko_no_argument,       398 },
 	{ "ed-stats",            ko_required_argument, 400 },
 	{ "ed-hist",             ko_required_argument, 401 },
@@ -3485,6 +3631,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 395) opt.exact_min_asm_proj = atoi(o.arg);
 		else if (c == 396) opt.exact_agree_dist = rb3_parse_num(o.arg);
 		else if (c == 397) opt.min_core_len = atoi(o.arg);
+		else if (c == 497) opt.filter_early = 1;
 		else if (c == 398) opt.filter_stats = 1;
 		else if (c == 501) opt.flag |= RB3_MF_NO_KALLOC;
 		else if (c == 502) rb3_dbg_flag |= RB3_DBG_DAWG;
@@ -3620,6 +3767,10 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			fprintf(stderr, "  --exact-min-asm-proj=INT  apply --exact-min-asm-agree only with >= INT projections [%d]\n", opt.exact_min_asm_proj);
 			fprintf(stderr, "  --exact-agree-dist=NUM  see --exact-min-asm-agree [%ld]\n", (long)opt.exact_agree_dist);
 			fprintf(stderr, "  --min-core-len=INT  EXACT/PLACED: min exact-match length (SMEM core on fallback) (0 = off)\n");
+			fprintf(stderr, "  --filter-early    single-end: reject reads failing --min-core-len or a fixed/calibrated\n"
+			                "                    --err-max-events BEFORE they are located and projected (faster). --ps4g/--npy\n"
+			                "                    are unchanged; such rows are FILTERED with no hit list, including reads that\n"
+			                "                    would otherwise have ended UNPLACED\n");
 			fprintf(stderr, "  --filter-stats    append core_len,n_proj,n_chr_agree,spread,n_ref_hits,a_proj,a_agree,\n");
 			fprintf(stderr, "                    filter-reason columns to each output row\n");
 			fprintf(stderr, "  Edit-distance statistics (off by default; placement output is unchanged):\n");

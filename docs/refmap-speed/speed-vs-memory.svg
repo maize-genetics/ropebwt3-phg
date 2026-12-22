@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE svg
+  PUBLIC '-//W3C//DTD SVG 1.0//EN'
+  'http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd'>
+<svg width="490" height="128" preserveAspectRatio="xMinYMin meet" viewBox="0 0 490 128" xmlns="http://www.w3.org/2000/svg" version="1.0" fill-rule="evenodd" xmlns:xlink="http://www.w3.org/1999/xlink">
+	<title>...</title>
+	<desc>...</desc>
+	<clipPath id="clip">
+		<rect x="0" y="0" width="490" height="128"/>
+	</clipPath>
+	<g id="group" transform="scale(1,-1) translate(0,-128)" style="clip-path: url(#clip)">
+		<g transform="">
+			<text x="150" y="116" style="font-family: Helvetica-Bold; font-size: 8px;fill: rgb(76%,33%,17%); stroke:none;" transform="translate(0,232) scale(1,-1)">CPU s per 1 M reads</text>
+			<text x="335" y="116" style="font-family: Helvetica-Bold; font-size: 8px;fill: rgb(35%,43%,70%); stroke:none;" transform="translate(0,232) scale(1,-1)">memory per process, GB</text>
+			<text x="25.459399999999988" y="99" style="font-family: Helvetica; font-size: 8.3px;fill: rgb(12%,16%,20%); stroke:none;" transform="translate(0,198) scale(1,-1)">Original, sample every 256 rows</text>
+			<rect x="150" y="96" width="160.0" height="12" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(76%,33%,17%); fill-rule: evenodd;"/>
+			<text x="314.0" y="99" style="font-family: Helvetica; font-size: 7.5px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,198) scale(1,-1)">1,400</text>
+			<rect x="335" y="96" width="49.076923076923094" height="12" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(35%,43%,70%); fill-rule: evenodd;"/>
+			<text x="388.0769230769231" y="99" style="font-family: Helvetica; font-size: 7.5px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,198) scale(1,-1)">29</text>
+			<text x="51.27239999999999" y="75" style="font-family: Helvetica-Bold; font-size: 8.3px;fill: rgb(12%,16%,20%); stroke:none;" transform="translate(0,150) scale(1,-1)">Branch, every 256 rows</text>
+			<rect x="150" y="72" width="52.571428571428555" height="12" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(76%,33%,17%); fill-rule: evenodd;"/>
+			<text x="206.57142857142856" y="75" style="font-family: Helvetica; font-size: 7.5px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,150) scale(1,-1)">460</text>
+			<rect x="335" y="72" width="49.076923076923094" height="12" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(35%,43%,70%); fill-rule: evenodd;"/>
+			<text x="388.0769230769231" y="75" style="font-family: Helvetica; font-size: 7.5px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,150) scale(1,-1)">29</text>
+			<text x="406.0769230769231" y="75" style="font-family: Helvetica-Bold; font-size: 7.5px;fill: rgb(18%,49%,35%); stroke:none;" transform="translate(0,150) scale(1,-1)">commodity setting</text>
+			<text x="61.43159999999999" y="51" style="font-family: Helvetica; font-size: 8.3px;fill: rgb(12%,16%,20%); stroke:none;" transform="translate(0,102) scale(1,-1)">Branch, every 64 rows</text>
+			<rect x="150" y="48" width="32.1142857142857" height="12" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(76%,33%,17%); fill-rule: evenodd;"/>
+			<text x="186.1142857142857" y="51" style="font-family: Helvetica; font-size: 7.5px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,102) scale(1,-1)">281</text>
+			<rect x="335" y="48" width="110.0" height="12" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(35%,43%,70%); fill-rule: evenodd;"/>
+			<text x="449.0" y="51" style="font-family: Helvetica; font-size: 7.5px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,102) scale(1,-1)">65</text>
+			<path d="M 389.153846,20 L 389.153846,112 Z" style="stroke: rgb(79%,82%,85%); stroke-linecap: butt; stroke-width: 0.8; stroke-dasharray: 2, 2;"/>
+			<text x="392.15384615384613" y="22" style="font-family: Helvetica; font-size: 7px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,44) scale(1,-1)">32 GB</text>
+			<text x="8" y="6" style="font-family: Helvetica; font-size: 7px;fill: rgb(38%,43%,48%); stroke:none;" transform="translate(0,12) scale(1,-1)">The first two lines use the same index files. Only the third needs a new sample file (49 GB against 12 GB).</text>
+		</g>
+	</g>
+</svg>

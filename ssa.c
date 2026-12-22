@@ -193,6 +193,225 @@ end_ssa_multi:
 	return aux.n_sa;
 }
 
+/*
+ * rb3_ssa_multi_set(): every occurrence of an SA interval, sorted by (sid, pos).
+ *
+ * rb3_ssa_multi() cuts the interval at each sampled row it meets, so after a few hits the rows
+ * walk the BWT one at a time: about n * 2^ss / 2 rank calls for n occurrences. Here the rows of
+ * the interval stay together. One rank2a moves the whole group one base back; rows that share
+ * the preceding base keep their order, so a per-row "done" flag follows them, and a located row
+ * simply stays in the group until all of them are located. The group is split only where the
+ * preceding bases differ (the genomes diverge); the BWT characters of its rows say which row
+ * goes where. That is about 2^ss * ln(n) rank calls, so the cost grows with log n, not n.
+ *
+ * The set of hits is the one rb3_ssa_multi() returns for an interval of at most max_sa rows. The
+ * order of rb3_ssa_multi() depends on the SA sampling rate; here it is fixed by the sort, so the
+ * result is the same for any `ssa -s`. Larger intervals fall back to rb3_ssa_multi() (which
+ * samples max_sa of the rows) and are sorted as well.
+ */
+#define SSA_SET_MAX 256
+
+typedef struct {
+	int64_t lo, hi, off;
+	int32_t n_left, own; // own: which interval of the batch the group belongs to
+	int8_t stg; // 0: frame entry prefetched; 1: block prefetched, ready for the rank
+	uint8_t done[SSA_SET_MAX];
+} ssa_grp_t;
+
+static inline void ssa_grp_pf_frame(const rld_t *e, const ssa_grp_t *g)
+{
+	rld_prefetch_frame(e, g->hi - g->lo == 1? g->lo : g->lo - 1);
+	if (g->hi - g->lo > 1) rld_prefetch_frame(e, g->hi);
+}
+
+static inline void ssa_grp_pf_blk(const rld_t *e, const ssa_grp_t *g)
+{
+	rld_prefetch_blk(e, g->hi - g->lo == 1? g->lo : g->lo - 1);
+	if (g->hi - g->lo > 1) rld_prefetch_blk(e, g->hi);
+}
+
+#define pos_lt(a, b) ((a).sid < (b).sid || ((a).sid == (b).sid && (a).pos < (b).pos))
+static void ssa_pos_sort(int64_t n, rb3_pos_t *a) // insertion sort: n is at most SSA_SET_MAX and usually a few tens
+{
+	int64_t i, j;
+	for (i = 1; i < n; ++i) {
+		rb3_pos_t t = a[i];
+		for (j = i; j > 0 && pos_lt(t, a[j-1]); --j) a[j] = a[j-1];
+		a[j] = t;
+	}
+}
+
+typedef struct { int64_t k, off; int32_t own; int8_t stg; } ssa_one_t;   // a group of one row
+typedef struct { int64_t l, off; int32_t own; } ssa_pend_t;              // a hit waiting for its SSA entry
+
+typedef struct {
+	void *km;
+	ssa_grp_t *g; int32_t n_g, m_g;
+	ssa_one_t *o; int32_t n_o, m_o;
+	ssa_pend_t *p; int32_t n_p, m_p;
+} ssa_set_t;
+
+static inline void ssa_set_pend(ssa_set_t *z, int64_t l, int64_t off, int32_t own)
+{
+	Kgrow(z->km, ssa_pend_t, z->p, z->n_p, z->m_p);
+	z->p[z->n_p].l = l, z->p[z->n_p].off = off, z->p[z->n_p++].own = own;
+}
+
+static inline void ssa_set_one(ssa_set_t *z, const rld_t *e, int64_t k, int64_t off, int32_t own)
+{
+	Kgrow(z->km, ssa_one_t, z->o, z->n_o, z->m_o);
+	z->o[z->n_o].k = k, z->o[z->n_o].off = off, z->o[z->n_o].own = own, z->o[z->n_o++].stg = 0;
+	if (e) rld_prefetch_frame(e, k);
+}
+
+// Note the sampled rows of g that are not located yet (their SSA entries are read at the end, see
+// ssa_set_t.p), then trim located rows off both ends. Returns the number of rows still to locate.
+static inline int32_t ssa_grp_sample(const rb3_ssa_t *ssa, int64_t m, ssa_grp_t *g, ssa_set_t *z)
+{
+	int64_t k = ((g->lo - m) >> ssa->ss << ssa->ss) + m;
+	int32_t a, b, n = (int32_t)(g->hi - g->lo);
+	for (; k < g->hi; k += 1LL << ssa->ss) {
+		if (k < g->lo || g->done[k - g->lo]) continue;
+		ssa_set_pend(z, (k - m) >> ssa->ss, g->off, g->own);
+		g->done[k - g->lo] = 1, --g->n_left;
+	}
+	if (g->n_left == 0) return 0;
+	for (a = 0; g->done[a]; ++a) {}
+	for (b = n; g->done[b-1]; --b) {}
+	if (a > 0 || b < n) {
+		if (a > 0) memmove(g->done, g->done + a, b - a);
+		g->lo += a, g->hi = g->lo + (b - a);
+	}
+	return g->n_left;
+}
+
+// g (already sampled) goes on: as a single row if only one is left, else as a group
+static inline void ssa_set_keep(ssa_set_t *z, const rld_t *e, const ssa_grp_t *g)
+{
+	if (g->hi - g->lo == 1) ssa_set_one(z, e, g->lo, g->off, g->own);
+	else {
+		Kgrow(z->km, ssa_grp_t, z->g, z->n_g, z->m_g);
+		z->g[z->n_g] = *g, z->g[z->n_g].stg = 0;
+		if (e) ssa_grp_pf_frame(e, &z->g[z->n_g]);
+		++z->n_g;
+	}
+}
+
+// n intervals at once: the groups of all of them take turns, so there is always other work to do
+// while a prefetch is on its way (one interval alone runs out of groups towards the end of its walk).
+// A rank is two cache misses (frame entry, then block headers), so each visit prepares the next:
+// after a step the frame entry of the next rank is prefetched; on the next visit, the block it
+// points to; on the visit after that, the rank itself. Most of the work is single rows, kept in
+// their own compact list.
+void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_)
+{
+	int64_t m = f->acc[1], ok[RB3_ASIZE], ol[RB3_ASIZE], tmp[RB3_ASIZE], smask = (1LL << ssa->ss) - 1;
+	int32_t i, q;
+	const rld_t *e = f->is_fmd? f->e : 0;
+	ssa_set_t z;
+	ssa_grp_t g0, h[6];
+	memset(&z, 0, sizeof(z));
+	z.km = km;
+	for (q = 0; q < n_intv; ++q) {
+		int64_t lo = lo_[q], hi = hi_[q];
+		n_sa_[q] = 0;
+		if (max_sa == 0 || lo >= hi) continue;
+		if (hi - lo > max_sa || hi - lo > SSA_SET_MAX || lo < m) { // capped, too wide, or sentinel rows: the sampling walk
+			n_sa_[q] = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa_[q]);
+			continue;
+		}
+		g0.lo = lo, g0.hi = hi, g0.off = 0, g0.n_left = (int32_t)(hi - lo), g0.stg = 0, g0.own = q;
+		memset(g0.done, 0, hi - lo);
+		if (ssa_grp_sample(ssa, m, &g0, &z)) ssa_set_keep(&z, e, &g0);
+	}
+	while (z.n_g > 0 || z.n_o > 0) {
+		for (i = 0; i < z.n_o; ++i) { // single rows: one rank gives the character and the next row
+			ssa_one_t *o = &z.o[i];
+			int32_t c;
+			if (e && o->stg == 0) { rld_prefetch_blk(e, o->k); o->stg = 1; continue; }
+			c = rb3_fmi_rank1a(f, o->k, ok);
+			if (c == 0) { // start of a sequence
+				rb3_pos_t *sa = sa_[o->own];
+				sa[n_sa_[o->own]].sid = ssa->r2i[ok[0]], sa[n_sa_[o->own]++].pos = o->off;
+			} else {
+				o->k = f->acc[c] + ok[c], ++o->off;
+				if (((o->k - m) & smask) != 0) {
+					if (e) rld_prefetch_frame(e, o->k);
+					o->stg = 0;
+					continue;
+				}
+				ssa_set_pend(&z, (o->k - m) >> ssa->ss, o->off, o->own);
+			}
+			z.o[i--] = z.o[--z.n_o]; // located
+		}
+		for (i = 0; i < z.n_g; ++i) {
+			ssa_grp_t *g = &z.g[i];
+			int32_t c, nc = 0, c1 = -1, n = (int32_t)(g->hi - g->lo), j;
+			if (e && g->stg == 0) { ssa_grp_pf_blk(e, g); g->stg = 1; continue; }
+			rb3_fmi_rank2a(f, g->lo, g->hi, ok, ol);
+			for (c = 0; c < 6; ++c)
+				if (ok[c] < ol[c]) ++nc, c1 = c;
+			if (nc == 1 && c1 > 0) { // all rows preceded by the same base: same rows, same order
+				g->lo = f->acc[c1] + ok[c1], g->hi = f->acc[c1] + ol[c1], ++g->off;
+				if (ssa_grp_sample(ssa, m, g, &z) && g->hi - g->lo > 1) {
+					if (e) ssa_grp_pf_frame(e, g);
+					g->stg = 0;
+					continue;
+				}
+				if (g->n_left > 0) ssa_set_one(&z, e, g->lo, g->off, g->own);
+			} else if (nc == 1) { // all rows at the start of a sequence
+				rb3_pos_t *sa = sa_[g->own];
+				for (j = 0; j < n; ++j)
+					if (!g->done[j]) sa[n_sa_[g->own]].sid = ssa->r2i[ok[0] + j], sa[n_sa_[g->own]++].pos = g->off;
+			} else { // the rows diverge: split by the BWT character of each row
+				int32_t cnt[6];
+				uint8_t ch[SSA_SET_MAX];
+				rb3_pos_t *sa;
+				g0 = *g, sa = sa_[g0.own];
+				for (j = 0; j < n; ++j) ch[j] = (uint8_t)rb3_fmi_rank1a(f, g0.lo + j, tmp);
+				for (c = 0; c < 6; ++c) {
+					cnt[c] = 0;
+					h[c].lo = f->acc[c] + ok[c], h[c].hi = f->acc[c] + ol[c], h[c].off = g0.off + 1, h[c].n_left = 0, h[c].stg = 0, h[c].own = g0.own;
+				}
+				for (j = 0; j < n; ++j) {
+					c = ch[j];
+					if (c == 0) {
+						if (!g0.done[j]) sa[n_sa_[g0.own]].sid = ssa->r2i[ok[0] + cnt[0]], sa[n_sa_[g0.own]++].pos = g0.off;
+					} else {
+						h[c].done[cnt[c]] = g0.done[j];
+						if (!g0.done[j]) ++h[c].n_left;
+					}
+					++cnt[c];
+				}
+				z.g[i] = z.g[--z.n_g]; // the parent is gone; its place is taken before the new groups are appended
+				for (c = 1; c < 6; ++c)
+					if (ok[c] < ol[c] && h[c].n_left > 0 && ssa_grp_sample(ssa, m, &h[c], &z)) ssa_set_keep(&z, e, &h[c]);
+				--i;
+				continue;
+			}
+			z.g[i--] = z.g[--z.n_g]; // finished, or handed to the single-row list
+		}
+	}
+	// the SSA entries of the hits: random reads into a large array, so prefetch a few ahead
+	for (i = 0; i < z.n_p; ++i) {
+		const ssa_pend_t *p = &z.p[i];
+		uint64_t x;
+		rb3_pos_t *sa = sa_[p->own];
+		if (i + 8 < z.n_p) __builtin_prefetch(&ssa->ssa[z.p[i + 8].l]);
+		x = ssa->ssa[p->l];
+		sa[n_sa_[p->own]].sid = x & ((1LL << ssa->ms) - 1), sa[n_sa_[p->own]++].pos = p->off + (x >> ssa->ms);
+	}
+	kfree(km, z.g); kfree(km, z.o); kfree(km, z.p);
+	for (q = 0; q < n_intv; ++q) ssa_pos_sort(n_sa_[q], sa_[q]);
+}
+
+int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_t lo, int64_t hi, int64_t max_sa, rb3_pos_t *sa)
+{
+	int64_t n_sa = 0;
+	rb3_ssa_multi_set_batch(km, f, ssa, 1, &lo, &hi, max_sa, &sa, &n_sa);
+	return n_sa;
+}
+
 // Like ssa_add_intv() but only stores hits in reference sequences (aux->is_ref) and
 // charges every examined SA entry against aux->scan_left.
 static int32_t ssa_add_intv_ref(const rb3_ssa_t *ssa, ssa_aux_t *aux, int64_t lo, int64_t hi, int64_t off)

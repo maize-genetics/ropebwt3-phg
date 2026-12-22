@@ -121,6 +121,24 @@ static inline int64_t rld_dec(const rld_t *e, rlditr_t *itr, int *_c, int is_fre
 	} else return l;
 }
 
+// Prefetch for a later rld_rank*() at position k, in two steps because the block address is read
+// from the frame: first the frame entry, then (once that is in cache) the small-block headers
+// that rld_locate_blk() scans from the start of the frame.
+#define RLD_PF_LINES 12
+static inline void rld_prefetch_frame(const rld_t *e, uint64_t k)
+{
+	const uint64_t *z = e->frame + (k>>e->ibits) * e->asize1;
+	__builtin_prefetch(z); __builtin_prefetch(z + e->asize1 - 1);
+}
+
+static inline void rld_prefetch_blk(const rld_t *e, uint64_t k)
+{
+	const uint64_t *z = e->frame + (k>>e->ibits) * e->asize1;
+	const uint64_t *q = e->z[*z>>RLD_LBITS] + (*z&RLD_LMASK);
+	int j;
+	for (j = 1; j <= RLD_PF_LINES; ++j) __builtin_prefetch(q + j * e->ssize);
+}
+
 // take k symbols from e0 and write it to e
 static inline void rld_dec_enc(rld_t *e, rlditr_t *itr, const rld_t *e0, rlditr_t *itr0, int64_t k)
 {
