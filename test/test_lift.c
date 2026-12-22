@@ -311,6 +311,21 @@ int main(int argc, char *argv[])
 	test_nearest_ref(ridx);
 	test_finalize_ref_gamete_ternary(sid, gtab, ridx, outdir);
 	test_finalize_spliced_segments(sid, gtab, ridx, outdir);
+	{ // the multi-threaded build gives the same index (same distances everywhere), and the finalize the same rows
+		rb3_lift_ridx_t *r4 = rb3_lift_ridx_build_mt(lf, gtab->sid2g, gtab->n_gamete, 4);
+		int32_t g, rs, bad = 0;
+		int64_t pos;
+		for (g = 0; g < 3; ++g)
+			for (rs = 0; rs < 6; ++rs)
+				for (pos = 0; pos <= 4000; pos += 7)
+					if (rb3_lift_nearest_ref(r4, g, rs, pos) != rb3_lift_nearest_ref(ridx, g, rs, pos)) ++bad;
+		CHECK(r4 != 0 && bad == 0, "ridx_build_mt(4 threads): same nearest-anchor distances as the serial build");
+		rb3_ps4g_set_threads(4);
+		test_finalize_ref_gamete_ternary(sid, gtab, r4, outdir);
+		test_finalize_spliced_segments(sid, gtab, r4, outdir);
+		rb3_ps4g_set_threads(1);
+		rb3_lift_ridx_destroy(r4);
+	}
 	rb3_lift_ridx_destroy(ridx); // must not crash
 
 	test_ternary_state();

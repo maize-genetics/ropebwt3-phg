@@ -629,7 +629,7 @@ struct rb3_lift_ridx_s {
 	const rb3_lift_t *lf; // NOT owned; caller must keep lf alive at least as long as this index
 };
 
-static const rb3_liftpt_t *ridx_sort_pt; // scratch for ridx_perm_cmp during the single-threaded per-bucket sort below
+static const rb3_liftpt_t *ridx_sort_pt; // ridx_perm_cmp: the points of the lift being indexed (set before the sorts, read-only during them)
 
 static int ridx_perm_cmp(const void *a, const void *b)
 {
@@ -638,7 +638,24 @@ static int ridx_perm_cmp(const void *a, const void *b)
 	return xa < xb? -1 : xa > xb? 1 : 0;
 }
 
+typedef struct { const rb3_lift_ridx_t *ridx; const int64_t *bk; } ridx_sort_t;
+
+static void ridx_sort_worker(void *data, long i, int tid) // one bucket's slice of perm[], as in the serial loop
+{
+	const ridx_sort_t *d = (const ridx_sort_t*)data;
+	int64_t lo = d->ridx->off[d->bk[i]], hi = d->ridx->off[d->bk[i] + 1];
+	(void)tid;
+	qsort(d->ridx->perm + lo, hi - lo, sizeof(int32_t), ridx_perm_cmp);
+}
+
 rb3_lift_ridx_t *rb3_lift_ridx_build(const rb3_lift_t *lf, const int32_t *sid2g, int32_t n_gamete)
+{
+	return rb3_lift_ridx_build_mt(lf, sid2g, n_gamete, 1);
+}
+
+// n_threads: the per-bucket sorts run in parallel (each bucket sorted by one qsort call, so the result
+// does not depend on n_threads)
+rb3_lift_ridx_t *rb3_lift_ridx_build_mt(const rb3_lift_t *lf, const int32_t *sid2g, int32_t n_gamete, int n_threads)
 {
 	rb3_lift_ridx_t *ridx;
 	int64_t i, n_buckets, *cursor;
@@ -665,9 +682,20 @@ rb3_lift_ridx_t *rb3_lift_ridx_build(const rb3_lift_t *lf, const int32_t *sid2g,
 	}
 	free(cursor);
 	ridx_sort_pt = lf->pt; // pass 3: sort each bucket's slice of perm[] by rpos
-	for (i = 0; i < n_buckets; ++i) {
-		int64_t lo = ridx->off[i], hi = ridx->off[i+1];
-		if (hi - lo > 1) qsort(ridx->perm + lo, hi - lo, sizeof(int32_t), ridx_perm_cmp);
+	if (n_threads <= 1) {
+		for (i = 0; i < n_buckets; ++i) {
+			int64_t lo = ridx->off[i], hi = ridx->off[i+1];
+			if (hi - lo > 1) qsort(ridx->perm + lo, hi - lo, sizeof(int32_t), ridx_perm_cmp);
+		}
+	} else {
+		ridx_sort_t d;
+		int64_t *bk, n_bk = 0;
+		for (i = 0; i < n_buckets; ++i) if (ridx->off[i+1] - ridx->off[i] > 1) ++n_bk;
+		bk = RB3_MALLOC(int64_t, n_bk > 0? n_bk : 1);
+		for (i = 0, n_bk = 0; i < n_buckets; ++i) if (ridx->off[i+1] - ridx->off[i] > 1) bk[n_bk++] = i;
+		d.ridx = ridx, d.bk = bk;
+		kt_for(n_threads, ridx_sort_worker, &d, n_bk);
+		free(bk);
 	}
 	return ridx;
 }

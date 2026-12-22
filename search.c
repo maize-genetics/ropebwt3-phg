@@ -17,8 +17,8 @@
 
 /* --timing: time per refmap stage (summed over threads for the worker stages), printed at the end.
  * Wall-clock nanoseconds, measured per chunk of reads, so the cost is a few clock reads per chunk. */
-enum { RM_T_LOAD, RM_T_READ, RM_T_STEP1, RM_T_BWS, RM_T_PRE, RM_T_LOC, RM_T_POST, RM_T_ED, RM_T_SERIAL1, RM_T_WRITE, RM_T_FINAL, RM_T_N };
-static const char *rm_t_name[RM_T_N] = { "index+lift load (wall)", "read input, step 0 (wall)", "worker step 1 (wall)",
+enum { RM_T_LOAD, RM_T_RIDX, RM_T_READ, RM_T_STEP1, RM_T_BWS, RM_T_PRE, RM_T_LOC, RM_T_POST, RM_T_ED, RM_T_SERIAL1, RM_T_WRITE, RM_T_FINAL, RM_T_N };
+static const char *rm_t_name[RM_T_N] = { "index+lift load (wall)", "lift reference-position index (wall)", "read input, step 0 (wall)", "worker step 1 (wall)",
 	"  whole-read backward search (thr)", "  SMEM fallback + error events (thr)", "  locate / SA walk (thr)",
 	"  place: lift projection + filters (thr)", "  --ed-stats (thr)", "  serial filters / pairing in step 1 (wall)",
 	"write tsv/ps4g accumulate, step 2 (wall)", "ps4g/npy finalize (wall)" };
@@ -4245,7 +4245,11 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 				}
 				for (k = 0; k < p.fmi.sid->n_seq; ++k) // any reference sequence's gamete is THE reference gamete
 					if (p.is_ref[k]) { ref_gamete = p.gtab->sid2g[k]; break; }
-				p.lift_ridx = rb3_lift_ridx_build(p.lift, p.gtab->sid2g, p.gtab->n_gamete);
+				{
+					RM_TSTART(t0);
+					p.lift_ridx = rb3_lift_ridx_build_mt(p.lift, p.gtab->sid2g, p.gtab->n_gamete, opt.n_threads);
+					RM_TADD(RM_T_RIDX, t0);
+				}
 				if (rb3_verbose >= 3)
 					fprintf(stderr, "[M::%s] built lift reference-position index for --anchor-dist-npy (ref_gamete=%d)\n", __func__, ref_gamete);
 				// chain shares this block unchanged: chain_emit/chain_emit_pav feed the same accumulator
