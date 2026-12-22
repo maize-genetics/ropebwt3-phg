@@ -1356,7 +1356,7 @@ if command -v valgrind >/dev/null 2>&1; then
 		-K 2000 -t2 "$TMP/pe.fmd" "$DIR/pe/r1.fa" "$DIR/pe/r2.fa" > /dev/null 2>"$TMP/valgrind_prom.log"
 	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on the recommended flag set + --ed-stats"; cat "$TMP/valgrind_prom.log" >&2; fi
 	valgrind --error-exitcode=99 --leak-check=full -q \
-		"$RB" refmap --ref-prefix=B73 --lift="$TMP/pe.lift" $PROMF --sorted-hits --filter-early --ps4g "$TMP/vg_sorted.ps4g" --npy "$TMP/vg_sorted.npy" \
+		"$RB" refmap --ref-prefix=B73 --lift="$TMP/pe.lift" $PROMF --sorted-hits --filter-early --timing --ps4g "$TMP/vg_sorted.ps4g" --npy "$TMP/vg_sorted.npy" \
 		-K 2000 -t2 "$TMP/pe.fmd" "$TMP/loc_reads.fa" > /dev/null 2>"$TMP/valgrind_sorted.log"
 	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on refmap --sorted-hits --filter-early"; cat "$TMP/valgrind_sorted.log" >&2; fi
 	RB3_LOCATE_CHECK=1 valgrind --error-exitcode=99 --leak-check=full -q \

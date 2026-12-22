@@ -13,6 +13,20 @@
 #include "errprof.h"
 #include "edstats.h"
 #include "khashl-km.h"
+#include <time.h>
+
+/* --timing: time per refmap stage (summed over threads for the worker stages), printed at the end.
+ * Wall-clock nanoseconds, measured per chunk of reads, so the cost is a few clock reads per chunk. */
+enum { RM_T_LOAD, RM_T_READ, RM_T_STEP1, RM_T_BWS, RM_T_PRE, RM_T_LOC, RM_T_POST, RM_T_ED, RM_T_SERIAL1, RM_T_WRITE, RM_T_FINAL, RM_T_N };
+static const char *rm_t_name[RM_T_N] = { "index+lift load (wall)", "read input, step 0 (wall)", "worker step 1 (wall)",
+	"  whole-read backward search (thr)", "  SMEM fallback + error events (thr)", "  locate / SA walk (thr)",
+	"  place: lift projection + filters (thr)", "  --ed-stats (thr)", "  serial filters / pairing in step 1 (wall)",
+	"write tsv/ps4g accumulate, step 2 (wall)", "ps4g/npy finalize (wall)" };
+static int rm_timing = 0;
+static int64_t rm_tm[RM_T_N];
+static inline int64_t rm_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+#define RM_TADD(k, t0) do { if (rm_timing) { int64_t _t1 = rm_now(); __atomic_fetch_add(&rm_tm[k], _t1 - (t0), __ATOMIC_RELAXED); (t0) = _t1; } } while (0)
+#define RM_TSTART(t0) int64_t t0 = rm_timing? rm_now() : 0
 
 KHASHL_MAP_INIT(KH_LOCAL, rb3_name2sid_t, rb3_name2sid, kh_cstr_t, int32_t, kh_hash_str, kh_eq_str)
 
@@ -492,7 +506,9 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 		if (p->opt->trim_polya > 0) m_trim_polya(s, p->opt->trim_polya);
 		sp[i - st] = s;
 	}
+	RM_TSTART(t0);
 	refmap_query_interval_batch(&p->fmi, (int32_t)(en - st), sp, full, Ifull); // whole-read matches of the chunk, in step
+	RM_TADD(RM_T_BWS, t0);
 	for (i = st; i < en; ++i) {
 		rb3_sai_t I = Ifull[i - st];
 		if (refmap_query_pre(b->km, p, &t->seq[i], &t->refmap[i], &I, &full[i - st])) {
@@ -501,13 +517,16 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 			++n;
 		}
 	}
+	RM_TADD(RM_T_PRE, t0);
 	if (n > 0) {
 		if (p->opt->sorted_hits) rb3_ssa_multi_set_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
 		else if (refmap_replay) rb3_ssa_multi_batch_joint(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
 		else rb3_ssa_multi_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
 	}
+	RM_TADD(RM_T_LOC, t0);
 	for (j = 0; j < n; ++j)
 		refmap_query_post(b->km, p, &t->seq[idx[j]], &t->refmap[idx[j]], &Iq[j], pos[j], np[j]);
+	RM_TADD(RM_T_POST, t0);
 	if (p->ed_gtab) { // --ed-stats/--ed-hist: independent of the placement above (as in worker_for_seq)
 		for (i = st; i < en; ++i) {
 			m_seq_t *s = &t->seq[i];
@@ -518,6 +537,7 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 				r->ed_flags = refmap_ed(b->km, p, s->len, s->seq, r->ed, &r->ed_best);
 			else memset(r->ed, RB3_ED_NA, p->ed_gtab->n_gamete), r->ed_flags = RB3_ED_F_SKIP, r->ed_best = RB3_ED_NA;
 		}
+		RM_TADD(RM_T_ED, t0);
 	}
 }
 
@@ -3281,6 +3301,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		int64_t len, tot = 0;
 		int32_t n_seq = 0, m_seq = 0;
 		m_seq_t *seq = 0;
+		RM_TSTART(t0);
 		while (!rb3_hitcount_reached(&p->hitcount)) { // read sequences; --paired: whole mate pairs only
 			int32_t k, nm = p->opt->paired? 2 : 1;
 			for (k = 0; k < nm; ++k) {
@@ -3315,6 +3336,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			if (tot >= p->opt->batch_size)
 				break;
 		}
+		RM_TADD(RM_T_READ, t0);
 		if (n_seq > 0) { // construct a step_t object
 			t = RB3_CALLOC(step_t, 1);
 			t->p = p;
@@ -3343,6 +3365,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			return t;
 		}
 	} else if (step == 1) {
+		RM_TSTART(t0);
 		if (p->opt->algo == RB3_SA_HAPDIV)
 			kt_for(p->opt->n_threads, worker_for_hapdiv, in, t->n_hapdiv);
 		else {
@@ -3351,6 +3374,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, (t->n_seq + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
 			else kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);
 		}
+		RM_TADD(RM_T_STEP1, t0);
 		if (p->opt->algo == RB3_SA_REFMAP && (p->err_cut >= 0 || p->opt->max_ref_span > 0 || p->opt->min_match_frac > 0.0 || p->opt->err_clip_rej))
 			refmap_filter_pre(p, t);
 		if (p->opt->paired && p->opt->algo == RB3_SA_REFMAP) {
@@ -3360,8 +3384,10 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			mem_pair_batch(p, t);
 		else if (p->opt->paired && p->opt->algo == RB3_SA_SW)
 			sw_pair_batch(p, t);
+		RM_TADD(RM_T_SERIAL1, t0);
 		return in;
 	} else if (step == 2) {
+		RM_TSTART(t0);
 		for (i = 0; i < p->opt->n_threads; ++i) {
 			kfree(t->buf[i].km, t->buf[i].mem.a);
 			km_destroy(t->buf[i].km);
@@ -3377,6 +3403,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		if (rb3_verbose >= 3)
 			fprintf(stderr, "[M::%s::%.3f*%.2f] processed %d sequences\n", __func__, rb3_realtime(), rb3_percent_cpu(), t->n_seq);
 		free(t);
+		RM_TADD(RM_T_WRITE, t0);
 	}
 	return 0;
 }
@@ -3458,6 +3485,7 @@ static ko_longopt_t long_options[] = {
 	{ "min-core-len",        ko_required_argument, 397 },
 	{ "filter-early",        ko_no_argument,       497 },
 	{ "sorted-hits",         ko_no_argument,       498 },
+	{ "timing",              ko_no_argument,       499 },
 	{ "filter-stats",        ko_no_argument,       398 },
 	{ "ed-stats",            ko_required_argument, 400 },
 	{ "ed-hist",             ko_required_argument, 401 },
@@ -3633,6 +3661,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 397) opt.min_core_len = atoi(o.arg);
 		else if (c == 497) opt.filter_early = 1;
 		else if (c == 498) opt.sorted_hits = 1;
+		else if (c == 499) rm_timing = 1;
 		else if (c == 398) opt.filter_stats = 1;
 		else if (c == 501) opt.flag |= RB3_MF_NO_KALLOC;
 		else if (c == 502) rb3_dbg_flag |= RB3_DBG_DAWG;
@@ -3776,6 +3805,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			                "                    hits in (sequence, position) order, independent of the SA sampling. Changes\n"
 			                "                    ties (first reference copy, copy kept per assembly sequence): outputs\n"
 			                "                    differ slightly from the default (sampling-dependent) order\n");
+			fprintf(stderr, "  --timing          print the time spent per refmap stage on stderr at the end (no output change)\n");
 			fprintf(stderr, "  --filter-stats    append core_len,n_proj,n_chr_agree,spread,n_ref_hits,a_proj,a_agree,\n");
 			fprintf(stderr, "                    filter-reason columns to each output row\n");
 			fprintf(stderr, "  Edit-distance statistics (off by default; placement output is unchanged):\n");
@@ -3952,7 +3982,11 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		}
 	}
 
-	ret = rb3_fmi_load_all(&p.fmi, argv[o.ind], load_flag);
+	{
+		RM_TSTART(t0);
+		ret = rb3_fmi_load_all(&p.fmi, argv[o.ind], load_flag);
+		RM_TADD(RM_T_LOAD, t0);
+	}
 	if (ret < 0) return 1;
 	if (opt.max_pos > 0 && (p.fmi.ssa == 0 || p.fmi.sid == 0)) {
 		if (rb3_verbose >= 1)
@@ -4040,7 +4074,9 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		if (opt.lift_fn) { // E4: load the assembly->reference liftover
 			rb3_lift_set_local(lift_local_win_opt, lift_local_tol_opt);
 			rb3_lift_set_chain(lift_chain_nb_opt, lift_chain_interp_opt);
+			RM_TSTART(t0);
 			p.lift = rb3_lift_restore(opt.lift_fn);
+			RM_TADD(RM_T_LOAD, t0);
 			if (p.lift == 0) {
 				if (rb3_verbose >= 1) fprintf(stderr, "ERROR: failed to load liftover '%s'\n", opt.lift_fn);
 				free(p.is_ref);
@@ -4198,12 +4234,19 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 	if (p.ps4g_acc) {
 		kstring_t cmd = {0,0,0};
 		int32_t k;
+		RM_TSTART(t0);
 		rb3_sprintf_lite(&cmd, "ropebwt3");
 		for (k = 0; k < argc; ++k) rb3_sprintf_lite(&cmd, " %s", argv[k]);
 		rb3_ps4g_npy_finalize(p.ps4g_acc, p.gtab, p.fmi.sid, p.label_bed, opt.npy_binary,
 							  p.lift_ridx, opt.anchor_dist_thresh, ref_gamete, opt.ps4g_fn, opt.npy_fn, cmd.s);
 		free(cmd.s);
 		rb3_ps4g_acc_destroy(p.ps4g_acc);
+		RM_TADD(RM_T_FINAL, t0);
+	}
+	if (rm_timing) {
+		int32_t k;
+		for (k = 0; k < RM_T_N; ++k)
+			fprintf(stderr, "[M::refmap_timing] %-42s %10.3f s\n", rm_t_name[k], rm_tm[k] * 1e-9);
 	}
 	if (p.ps4g_per_read_fp) fclose(p.ps4g_per_read_fp);
 	if (p.ed_gtab) refmap_ed_finish(&p);
