@@ -31,13 +31,6 @@ static inline int64_t rm_now(void) { struct timespec ts; clock_gettime(CLOCK_MON
 
 KHASHL_MAP_INIT(KH_LOCAL, rb3_name2sid_t, rb3_name2sid, kh_cstr_t, int32_t, kh_hash_str, kh_eq_str)
 
-static int pos_cmp(const void *a, const void *b) // SMEM hits by (sequence/strand id, position)
-{
-	const rb3_pos_t *x = (const rb3_pos_t*)a, *y = (const rb3_pos_t*)b;
-	if (x->sid != y->sid) return x->sid < y->sid? -1 : 1;
-	return x->pos < y->pos? -1 : x->pos > y->pos? 1 : 0;
-}
-
 typedef enum { RB3_SA_MEM_TG, RB3_SA_MEM_ORI, RB3_SA_SW, RB3_SA_HAPDIV, RB3_SA_REFMAP, RB3_SA_CHAIN } rb3_search_algo_t;
 
 #define RB3_WALK_CONSENSUS  0 // follow the base shared by the most assemblies
@@ -456,10 +449,12 @@ static void worker_for_seq(void *data, long i, int tid)
 			pos = Kmalloc(b->km, rb3_pos_t, p->opt->max_pos);
 			for (i = 0; i < s->n_mem; ++i) {
 				m_sai_pos_t *q = &s->mem[i];
-				q->n_pos = rb3_ssa_multi(b->km, &p->fmi, p->fmi.ssa, q->mem.x[0], q->mem.x[0] + q->mem.size, p->opt->max_pos, pos);
 				// rb3_ssa_multi's hit order depends on the SA sampling rate (ssa -s); chain keeps the
-				// first reference hit and breaks DP ties by order, so sort for an index-independent result
-				qsort(pos, q->n_pos, sizeof(rb3_pos_t), pos_cmp);
+				// first reference hit and breaks DP ties by order, so the hits are sorted by (sid, pos) for an
+				// index-independent result. rb3_ssa_multi_set() gives that: the same hits as rb3_ssa_multi()
+				// (whose walk it uses itself when the interval is larger than max_pos), sorted the same way,
+				// by joint copy walking.
+				q->n_pos = rb3_ssa_multi_set(b->km, &p->fmi, p->fmi.ssa, q->mem.x[0], q->mem.x[0] + q->mem.size, p->opt->max_pos, pos);
 				q->pos = RB3_MALLOC(rb3_pos_t, q->n_pos);
 				memcpy(q->pos, pos, sizeof(rb3_pos_t) * q->n_pos);
 			}
