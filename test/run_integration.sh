@@ -1218,6 +1218,77 @@ check_eq "recommended flag set: the clean fixture loses no EXACT/PLACED read (vs
 	"$(awk -F'\t' '$3=="EXACT"||$3=="PLACED"' "$TMP/rf_prom.tsv" | wc -l | tr -d ' ')" \
 	"$(awk -F'\t' '$3=="EXACT"||$3=="PLACED"' "$TMP/rf_base.tsv" | wc -l | tr -d ' ')"
 
+# --- 19. refmap locate paths: default output is the same on every path; --sorted-hits; --filter-early ---
+# The default locates the reads of a chunk together (joint walk + replay of rb3_ssa_multi's order,
+# rb3_ssa_multi_batch_joint); RB3_LOCATE_REPLAY=0 runs rb3_ssa_multi's own walk in turns
+# (rb3_ssa_multi_batch); RB3_NO_BATCH=1 locates read by read with rb3_ssa_multi. All three must give
+# byte-identical TSV, npy (+ sidecars) and PS4G body, for any thread count.
+LOC="refmap --ref-prefix=B73 --lift=$PLIFT $PROMF --filter-stats --err-stats --anchor-dist-npy"
+loc_run() { # loc_run <tag> <env assignment or -> <refmap args...>
+	local tag=$1 ev=$2; shift 2
+	if [ "$ev" = "-" ]; then "$RB" $LOC --ps4g="$TMP/loc_$tag.ps4g" --npy="$TMP/loc_$tag.npy" "$@" > "$TMP/loc_$tag.tsv" 2>"$TMP/loc_$tag.log"
+	else env "$ev" "$RB" $LOC --ps4g="$TMP/loc_$tag.ps4g" --npy="$TMP/loc_$tag.npy" "$@" > "$TMP/loc_$tag.tsv" 2>"$TMP/loc_$tag.log"; fi
+}
+loc_same() { # loc_same <tagA> <tagB>: every output byte-identical (PS4G without its #Command line)
+	local a=$1 b=$2 f
+	for f in tsv npy npy.bins.tsv npy.gametes.tsv npy.layout.tsv; do cmp -s "$TMP/loc_$a.$f" "$TMP/loc_$b.$f" || { echo "$f differs"; return; }; done
+	diff <(grep -v '^#Command' "$TMP/loc_$a.ps4g") <(grep -v '^#Command' "$TMP/loc_$b.ps4g") >/dev/null || { echo "ps4g differs"; return; }
+	echo same
+}
+cat "$PE/r1.fa" "$PE/r2.fa" > "$TMP/loc_reads.fa"
+loc_run def - -t2 "$PIDX" "$TMP/loc_reads.fa"; check_eq "locate: default run exits 0" "$?" "0"
+loc_run perread RB3_NO_BATCH=1 -t2 "$PIDX" "$TMP/loc_reads.fa"
+loc_run walk RB3_LOCATE_REPLAY=0 -t2 "$PIDX" "$TMP/loc_reads.fa"
+loc_run chk RB3_LOCATE_CHECK=1 -t2 "$PIDX" "$TMP/loc_reads.fa"; check_eq "locate: RB3_LOCATE_CHECK=1 (replay == rb3_ssa_multi for every read) exits 0" "$?" "0"
+loc_run t1 - -t1 "$PIDX" "$TMP/loc_reads.fa"
+loc_run t5 - -t5 -K 3000 "$PIDX" "$TMP/loc_reads.fa"
+check_eq "locate: default == read-by-read rb3_ssa_multi (RB3_NO_BATCH=1)" "$(loc_same def perread)" "same"
+check_eq "locate: default == rb3_ssa_multi's walk in turns (RB3_LOCATE_REPLAY=0)" "$(loc_same def walk)" "same"
+check_eq "locate: default identical for -t1, -t2, -t5 -K 3000" "$(loc_same def t1)/$(loc_same def t5)" "same/same"
+if [ -n "${SIM:-}" ] && [ -s "$SIM/p.fmd.ssa" ]; then # many copies, SA sampled 1/16: long joint walks
+	"$RB" extract -f "$SIM/ref_queries.tsv" "$SIM/p.fmd" > "$TMP/loc_sim.fa" 2>/dev/null
+	cat "$SIM/direct.fa" "$TMP/loc_sim.fa" > "$TMP/loc_sim_all.fa"
+	env RB3_LOCATE_CHECK=1 "$RB" refmap --ref-prefix=B73 --lift="$SIM/p.lift" --max-occ=-1 -l 19 -t2 "$SIM/p.fmd" "$TMP/loc_sim_all.fa" > "$TMP/loc_simchk.tsv" 2>"$TMP/loc_simchk.log"
+	check_eq "locate: RB3_LOCATE_CHECK=1 on the simulated pangenome exits 0" "$?" "0"
+	env RB3_NO_BATCH=1 "$RB" refmap --ref-prefix=B73 --lift="$SIM/p.lift" --max-occ=-1 -l 19 -t2 "$SIM/p.fmd" "$TMP/loc_sim_all.fa" > "$TMP/loc_simpr.tsv" 2>/dev/null
+	check_eq "locate: simulated pangenome, default == read-by-read" "$(cmp -s "$TMP/loc_simchk.tsv" "$TMP/loc_simpr.tsv" && echo same)" "same"
+fi
+
+# --sorted-hits: joint copy walking with hits in (sequence, position) order. The hits of a read are
+# the same SET as in the default; only their order differs, and refmap breaks ties by order (first
+# reference copy of an EXACT read, the copy kept per assembly sequence, the order of the carrier
+# list). So, per read: same status apart from tie-broken placements, same carrier SET, same occ; and
+# the output no longer depends on the SA sampling rate (checked byte-for-byte across `ssa -s`).
+loc_run sorted - -t2 --sorted-hits "$PIDX" "$TMP/loc_reads.fa"; check_eq "--sorted-hits exits 0" "$?" "0"
+check_eq "--sorted-hits: same reads in the same order" "$(cut -f1 "$TMP/loc_sorted.tsv" | md5sum)" "$(cut -f1 "$TMP/loc_def.tsv" | md5sum)"
+srt_carriers() { awk -F'\t' '{n=split($5,a,","); for(i=1;i<=n;i++){sub(/:.*/,"",a[i])}; asort(a); s=""; for(i=1;i<=n;i++) s=s a[i] ","; print $1"\t"$4"\t"s}' "$1"; }
+check_eq "--sorted-hits: per read the same number and set of carrier sequences" \
+	"$(diff <(srt_carriers "$TMP/loc_sorted.tsv") <(srt_carriers "$TMP/loc_def.tsv") >/dev/null && echo same)" "same"
+cp "$PIDX" "$TMP/pe_ss1.fmd"; cp "$PIDX.len.gz" "$TMP/pe_ss1.fmd.len.gz"
+"$RB" ssa -s1 -o "$TMP/pe_ss1.fmd.ssa" "$TMP/pe_ss1.fmd" >/dev/null 2>&1
+loc_run sorted_ss1 - -t2 --sorted-hits "$TMP/pe_ss1.fmd" "$TMP/loc_reads.fa"
+check_eq "--sorted-hits: output identical across SA sampling rates" "$(loc_same sorted sorted_ss1)" "same"
+loc_run sorted_t1 - -t1 --sorted-hits "$PIDX" "$TMP/loc_reads.fa"
+check_eq "--sorted-hits: identical for -t1 and -t2" "$(loc_same sorted sorted_t1)" "same"
+env RB3_NO_BATCH=1 "$RB" $LOC --sorted-hits -t2 "$PIDX" "$TMP/loc_reads.fa" > "$TMP/loc_sorted_pr.tsv" 2>/dev/null
+check_eq "--sorted-hits: chunked == read-by-read" "$(cmp -s "$TMP/loc_sorted.tsv" "$TMP/loc_sorted_pr.tsv" && echo same)" "same"
+
+# --filter-early (single-end): --min-core-len / --err-max-events applied before locating. npy and
+# PS4G are byte-identical to the run without it; TSV rows differ only for reads rejected early: they
+# are FILTERED with reason l or e and no hit list, where the late filter made them FILTERED (same
+# reason) or, when no projection held, UNPLACED.
+loc_run early - -t2 --filter-early "$PIDX" "$TMP/loc_reads.fa"; check_eq "--filter-early exits 0" "$?" "0"
+check_eq "--filter-early: npy, sidecars and PS4G identical to the late filters" \
+	"$(for f in npy npy.bins.tsv npy.gametes.tsv npy.layout.tsv; do cmp -s "$TMP/loc_def.$f" "$TMP/loc_early.$f" || echo "$f"; done; diff <(grep -v '^#Command' "$TMP/loc_def.ps4g") <(grep -v '^#Command' "$TMP/loc_early.ps4g") >/dev/null || echo ps4g)" ""
+check_eq "--filter-early: every differing TSV row is an early FILTERED l/e that was FILTERED (same reason) or UNPLACED" \
+	"$(paste -d '|' "$TMP/loc_def.tsv" "$TMP/loc_early.tsv" | awk -F'|' '$1 != $2 { na=split($1,a,"\t"); nb=split($2,b,"\t");
+		if (!(b[3]=="FILTERED" && (b[nb]=="l" || b[nb]=="e") && (a[3]=="UNPLACED" || (a[3]=="FILTERED" && a[na]==b[nb])))) bad++ } END{print bad+0}')" "0"
+"$RB" $LOC --min-core-len=101 --filter-early --ps4g="$TMP/loc_early101.ps4g" -t2 "$PIDX" "$TMP/loc_reads.fa" > "$TMP/loc_early101.tsv" 2>/dev/null
+"$RB" $LOC --min-core-len=101 --ps4g="$TMP/loc_late101.ps4g" -t2 "$PIDX" "$TMP/loc_reads.fa" > "$TMP/loc_late101.tsv" 2>/dev/null
+check_eq "--filter-early: 88 reads rejected early at --min-core-len=101" "$(awk -F'\t' '$3=="FILTERED" && $NF=="l"' "$TMP/loc_early101.tsv" | wc -l | tr -d ' ')" "88"
+check_eq "--filter-early, --min-core-len=101: PS4G identical, every 100 bp read FILTERED (l), MULTI or UNPLACED" \
+	"$(diff <(grep -v '^#Command' "$TMP/loc_early101.ps4g") <(grep -v '^#Command' "$TMP/loc_late101.ps4g") >/dev/null && echo same)/$(awk -F'\t' '$2==100 && $3!="UNPLACED" && $3!="MULTI" && !($3=="FILTERED" && $NF=="l")' "$TMP/loc_early101.tsv" | wc -l | tr -d ' ')" "same/0"
+
 # --- memory safety, if valgrind is available ---
 if command -v valgrind >/dev/null 2>&1; then
 	valgrind --error-exitcode=99 --leak-check=full -q \
@@ -1284,6 +1355,13 @@ if command -v valgrind >/dev/null 2>&1; then
 		--ed-stats="$TMP/vg_prom_ed.tsv" --ed-hist="$TMP/vg_prom_ed.hist" --ps4g "$TMP/vg_prom.ps4g" --npy "$TMP/vg_prom.npy" --anchor-dist-npy \
 		-K 2000 -t2 "$TMP/pe.fmd" "$DIR/pe/r1.fa" "$DIR/pe/r2.fa" > /dev/null 2>"$TMP/valgrind_prom.log"
 	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on the recommended flag set + --ed-stats"; cat "$TMP/valgrind_prom.log" >&2; fi
+	valgrind --error-exitcode=99 --leak-check=full -q \
+		"$RB" refmap --ref-prefix=B73 --lift="$TMP/pe.lift" $PROMF --sorted-hits --filter-early --ps4g "$TMP/vg_sorted.ps4g" --npy "$TMP/vg_sorted.npy" \
+		-K 2000 -t2 "$TMP/pe.fmd" "$TMP/loc_reads.fa" > /dev/null 2>"$TMP/valgrind_sorted.log"
+	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on refmap --sorted-hits --filter-early"; cat "$TMP/valgrind_sorted.log" >&2; fi
+	RB3_LOCATE_CHECK=1 valgrind --error-exitcode=99 --leak-check=full -q \
+		"$RB" refmap --ref-prefix=B73 --lift="$TMP/pe.lift" $PROMF -K 2000 -t2 "$TMP/pe.fmd" "$TMP/loc_reads.fa" > /dev/null 2>"$TMP/valgrind_replay.log"
+	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on the default locate (replay) with RB3_LOCATE_CHECK=1"; cat "$TMP/valgrind_replay.log" >&2; fi
 else
 	echo "SKIP: valgrind not installed; skipping the memory-safety pass" >&2
 fi

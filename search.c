@@ -461,11 +461,14 @@ static void worker_for_seq(void *data, long i, int tid)
 }
 
 // refmap, whole-read path: RB3_RM_CHUNK reads at a time, so that the backward searches and the locate walks
-// of all of them take turns with prefetch (default rb3_ssa_multi_batch: rb3_ssa_multi()'s own walk and hit
-// order; with --sorted-hits rb3_ssa_multi_set_batch, joint copy walking, hits sorted).
+// of all of them take turns with prefetch (default rb3_ssa_multi_batch_joint: joint copy walking, then a replay
+// that gives the hits in rb3_ssa_multi()'s order; with --sorted-hits rb3_ssa_multi_set_batch, hits sorted).
 // Each read gets the same hits, in the same order, as from refmap_query(), so every output is the same.
 // Debug switch: environment RB3_NO_BATCH=1, one read at a time (refmap_query()).
 #define RB3_RM_CHUNK 32
+// Debug switch, environment RB3_LOCATE_REPLAY=0: the original walk itself (rb3_ssa_multi_batch) instead of the joint
+// walk + replay (rb3_ssa_multi_batch_joint); both give the hits of rb3_ssa_multi() in its order.
+static int refmap_replay = 1;
 
 static void worker_for_refmap_chunk(void *data, long ci, int tid)
 {
@@ -500,6 +503,7 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 	}
 	if (n > 0) {
 		if (p->opt->sorted_hits) rb3_ssa_multi_set_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
+		else if (refmap_replay) rb3_ssa_multi_batch_joint(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
 		else rb3_ssa_multi_batch(b->km, &p->fmi, p->fmi.ssa, n, lo, hi, L, pos, np);
 	}
 	for (j = 0; j < n; ++j)
@@ -3342,6 +3346,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		if (p->opt->algo == RB3_SA_HAPDIV)
 			kt_for(p->opt->n_threads, worker_for_hapdiv, in, t->n_hapdiv);
 		else {
+			if (getenv("RB3_LOCATE_REPLAY") && strcmp(getenv("RB3_LOCATE_REPLAY"), "0") == 0) refmap_replay = 0;
 			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && !getenv("RB3_NO_BATCH"))
 				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, (t->n_seq + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
 			else kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);

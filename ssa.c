@@ -330,9 +330,35 @@ void rb3_ssa_multi_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int
 typedef struct {
 	int64_t lo, hi, off;
 	int32_t n_left, own; // own: which interval of the batch the group belongs to
+	int32_t prid;        // replay mode: the record of the previous rank of these rows (-1: none yet)
 	int8_t stg; // 0: frame entry prefetched; 1: block prefetched, ready for the rank
+	int8_t pc;           // replay mode: the character that led here from record prid
 	uint8_t done[SSA_SET_MAX];
 } ssa_grp_t;
+
+/* Replay mode (rb3_ssa_multi_batch_joint): every rank of the joint walk is kept as a record, from which
+ * the rank of ANY sub-interval of the rows it covered can be computed without the index:
+ * Occ(c, x) = occ[c] + #{rows in [lo, x) with BWT character c}. */
+typedef struct {
+	int64_t lo;          // first row of the group (or the single row)
+	int64_t occ;         // all rows have character c1: Occ(c1, lo)
+	int32_t next;        // all rows have character c1: the record of their next rank (-1: none)
+	int32_t ext;         // the rows' characters differ: index of the ssa_rext_t; else -1
+	int8_t c1;
+} ssa_rec_t;
+
+typedef struct {
+	int64_t occ[6];      // Occ(., lo)
+	int32_t next[6];     // record of the next rank of the rows with character c (-1: none)
+	int32_t ch;          // offset of the rows' characters in the pool
+} ssa_rext_t;
+
+typedef struct {
+	ssa_rec_t *a; int32_t n, m;
+	ssa_rext_t *x; int32_t n_x, m_x;
+	uint8_t *ch; int32_t n_ch, m_ch;
+	int32_t *root;       // per interval: the record of its first rank (-1: none)
+} ssa_rec_ctx_t;
 
 static inline void ssa_grp_pf_frame(const rld_t *e, const ssa_grp_t *g)
 {
@@ -357,7 +383,7 @@ static void ssa_pos_sort(int64_t n, rb3_pos_t *a) // insertion sort: n is at mos
 	}
 }
 
-typedef struct { int64_t k, off; int32_t own; int8_t stg; } ssa_one_t;   // a group of one row
+typedef struct { int64_t k, off; int32_t own, prid; int8_t stg, pc; } ssa_one_t;   // a group of one row
 typedef struct { int64_t l, off; int32_t own; } ssa_pend_t;              // a hit waiting for its SSA entry
 
 typedef struct {
@@ -365,7 +391,34 @@ typedef struct {
 	ssa_grp_t *g; int32_t n_g, m_g;
 	ssa_one_t *o; int32_t n_o, m_o;
 	ssa_pend_t *p; int32_t n_p, m_p;
+	ssa_rec_ctx_t *rc;   // replay mode: records of the ranks (NULL: off)
 } ssa_set_t;
+
+// replay mode: a new record for a rank at row lo (Occ(., lo) = occ), linked from the record it follows
+// nc: number of distinct characters of the rows, c1: the character if nc == 1
+static inline int32_t ssa_rec_new(ssa_set_t *z, int64_t lo, const int64_t *occ, int32_t nc, int32_t c1, int32_t prid, int32_t pc, int32_t own)
+{
+	ssa_rec_ctx_t *rc = z->rc;
+	ssa_rec_t *r;
+	int32_t c;
+	Kgrow(z->km, ssa_rec_t, rc->a, rc->n, rc->m);
+	r = &rc->a[rc->n];
+	r->lo = lo, r->next = -1, r->ext = -1, r->c1 = -1, r->occ = 0;
+	if (nc == 1) r->c1 = c1, r->occ = occ[c1];
+	else {
+		ssa_rext_t *x;
+		Kgrow(z->km, ssa_rext_t, rc->x, rc->n_x, rc->m_x);
+		x = &rc->x[rc->n_x];
+		for (c = 0; c < 6; ++c) x->occ[c] = occ[c], x->next[c] = -1;
+		x->ch = -1, r->ext = rc->n_x++;
+	}
+	if (prid >= 0) {
+		ssa_rec_t *p = &rc->a[prid];
+		if (p->ext < 0) p->next = rc->n;
+		else rc->x[p->ext].next[pc] = rc->n;
+	} else rc->root[own] = rc->n;
+	return rc->n++;
+}
 
 static inline void ssa_set_pend(ssa_set_t *z, int64_t l, int64_t off, int32_t own)
 {
@@ -373,9 +426,10 @@ static inline void ssa_set_pend(ssa_set_t *z, int64_t l, int64_t off, int32_t ow
 	z->p[z->n_p].l = l, z->p[z->n_p].off = off, z->p[z->n_p++].own = own;
 }
 
-static inline void ssa_set_one(ssa_set_t *z, const rld_t *e, int64_t k, int64_t off, int32_t own)
+static inline void ssa_set_one(ssa_set_t *z, const rld_t *e, int64_t k, int64_t off, int32_t own, int32_t prid, int8_t pc)
 {
 	Kgrow(z->km, ssa_one_t, z->o, z->n_o, z->m_o);
+	z->o[z->n_o].prid = prid, z->o[z->n_o].pc = pc;
 	z->o[z->n_o].k = k, z->o[z->n_o].off = off, z->o[z->n_o].own = own, z->o[z->n_o++].stg = 0;
 	if (e) rld_prefetch_frame(e, k);
 }
@@ -404,7 +458,7 @@ static inline int32_t ssa_grp_sample(const rb3_ssa_t *ssa, int64_t m, ssa_grp_t 
 // g (already sampled) goes on: as a single row if only one is left, else as a group
 static inline void ssa_set_keep(ssa_set_t *z, const rld_t *e, const ssa_grp_t *g)
 {
-	if (g->hi - g->lo == 1) ssa_set_one(z, e, g->lo, g->off, g->own);
+	if (g->hi - g->lo == 1) ssa_set_one(z, e, g->lo, g->off, g->own, g->prid, g->pc);
 	else {
 		Kgrow(z->km, ssa_grp_t, z->g, z->n_g, z->m_g);
 		z->g[z->n_g] = *g, z->g[z->n_g].stg = 0;
@@ -419,7 +473,8 @@ static inline void ssa_set_keep(ssa_set_t *z, const rld_t *e, const ssa_grp_t *g
 // after a step the frame entry of the next rank is prefetched; on the next visit, the block it
 // points to; on the visit after that, the rank itself. Most of the work is single rows, kept in
 // their own compact list.
-void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_)
+// is_joint (replay mode, rc != NULL): set to 1 for the intervals walked jointly (the others are left to the caller)
+static void ssa_set_walk(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_, ssa_rec_ctx_t *rc, int8_t *is_joint)
 {
 	int64_t m = f->acc[1], ok[RB3_ASIZE], ol[RB3_ASIZE], tmp[RB3_ASIZE], smask = (1LL << ssa->ss) - 1;
 	int32_t i, q;
@@ -427,16 +482,18 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 	ssa_set_t z;
 	ssa_grp_t g0, h[6];
 	memset(&z, 0, sizeof(z));
-	z.km = km;
+	z.km = km, z.rc = rc;
 	for (q = 0; q < n_intv; ++q) {
 		int64_t lo = lo_[q], hi = hi_[q];
 		n_sa_[q] = 0;
+		if (rc) rc->root[q] = -1, is_joint[q] = 0;
 		if (max_sa == 0 || lo >= hi) continue;
 		if (hi - lo > max_sa || hi - lo > SSA_SET_MAX || lo < m) { // capped, too wide, or sentinel rows: the sampling walk
-			n_sa_[q] = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa_[q]);
+			if (!rc) n_sa_[q] = rb3_ssa_multi(km, f, ssa, lo, hi, max_sa, sa_[q]);
 			continue;
 		}
-		g0.lo = lo, g0.hi = hi, g0.off = 0, g0.n_left = (int32_t)(hi - lo), g0.stg = 0, g0.own = q;
+		if (rc) is_joint[q] = 1;
+		g0.lo = lo, g0.hi = hi, g0.off = 0, g0.n_left = (int32_t)(hi - lo), g0.stg = 0, g0.own = q, g0.prid = -1, g0.pc = 0;
 		memset(g0.done, 0, hi - lo);
 		if (ssa_grp_sample(ssa, m, &g0, &z)) ssa_set_keep(&z, e, &g0);
 	}
@@ -446,6 +503,7 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 			int32_t c;
 			if (e && o->stg == 0) { rld_prefetch_blk(e, o->k); o->stg = 1; continue; }
 			c = rb3_fmi_rank1a(f, o->k, ok);
+			if (rc) o->prid = ssa_rec_new(&z, o->k, ok, 1, c, o->prid, o->pc, o->own), o->pc = c;
 			if (c == 0) { // start of a sequence
 				rb3_pos_t *sa = sa_[o->own];
 				sa[n_sa_[o->own]].sid = ssa->r2i[ok[0]], sa[n_sa_[o->own]++].pos = o->off;
@@ -467,6 +525,10 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 			rb3_fmi_rank2a(f, g->lo, g->hi, ok, ol);
 			for (c = 0; c < 6; ++c)
 				if (ok[c] < ol[c]) ++nc, c1 = c;
+			if (rc) {
+				g->prid = ssa_rec_new(&z, g->lo, ok, nc, c1, g->prid, g->pc, g->own);
+				g->pc = c1; // used by the uniform case below; the split case sets its children
+			}
 			if (nc == 1 && c1 > 0) { // all rows preceded by the same base: same rows, same order
 				g->lo = f->acc[c1] + ok[c1], g->hi = f->acc[c1] + ol[c1], ++g->off;
 				if (ssa_grp_sample(ssa, m, g, &z) && g->hi - g->lo > 1) {
@@ -474,7 +536,7 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 					g->stg = 0;
 					continue;
 				}
-				if (g->n_left > 0) ssa_set_one(&z, e, g->lo, g->off, g->own);
+				if (g->n_left > 0) ssa_set_one(&z, e, g->lo, g->off, g->own, g->prid, g->pc);
 			} else if (nc == 1) { // all rows at the start of a sequence
 				rb3_pos_t *sa = sa_[g->own];
 				for (j = 0; j < n; ++j)
@@ -485,9 +547,15 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 				rb3_pos_t *sa;
 				g0 = *g, sa = sa_[g0.own];
 				for (j = 0; j < n; ++j) ch[j] = (uint8_t)rb3_fmi_rank1a(f, g0.lo + j, tmp);
+				if (rc) { // keep the rows' characters with the record
+					Kgrow(km, uint8_t, rc->ch, rc->n_ch + n - 1, rc->m_ch);
+					memcpy(rc->ch + rc->n_ch, ch, n);
+					rc->x[rc->a[g0.prid].ext].ch = rc->n_ch, rc->n_ch += n;
+				}
 				for (c = 0; c < 6; ++c) {
 					cnt[c] = 0;
 					h[c].lo = f->acc[c] + ok[c], h[c].hi = f->acc[c] + ol[c], h[c].off = g0.off + 1, h[c].n_left = 0, h[c].stg = 0, h[c].own = g0.own;
+					h[c].prid = g0.prid, h[c].pc = c;
 				}
 				for (j = 0; j < n; ++j) {
 					c = ch[j];
@@ -509,7 +577,7 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 		}
 	}
 	// the SSA entries of the hits: random reads into a large array, so prefetch a few ahead
-	for (i = 0; i < z.n_p; ++i) {
+	for (i = 0; i < z.n_p && !rc; ++i) { // replay mode: the hits are found again by the replay
 		const ssa_pend_t *p = &z.p[i];
 		uint64_t x;
 		rb3_pos_t *sa = sa_[p->own];
@@ -518,7 +586,194 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 		sa[n_sa_[p->own]].sid = x & ((1LL << ssa->ms) - 1), sa[n_sa_[p->own]++].pos = p->off + (x >> ssa->ms);
 	}
 	kfree(km, z.g); kfree(km, z.o); kfree(km, z.p);
-	for (q = 0; q < n_intv; ++q) ssa_pos_sort(n_sa_[q], sa_[q]);
+	if (!rc) for (q = 0; q < n_intv; ++q) ssa_pos_sort(n_sa_[q], sa_[q]);
+}
+
+void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_)
+{
+	ssa_set_walk(km, f, ssa, n_intv, lo_, hi_, max_sa, sa_, n_sa_, 0, 0);
+}
+
+/*
+ * rb3_ssa_multi_batch_joint(): the hits of rb3_ssa_multi() IN ITS ORDER, at about the cost of the joint walk.
+ *
+ * The order of rb3_ssa_multi() comes from its heap of intervals, so it is replayed: the joint walk
+ * (ssa_set_walk) runs first and keeps every rank it does as a record (ssa_rec_t); then rb3_ssa_multi()'s
+ * loop runs unchanged (same heap, same pops, same splits at sampled rows, same stop), except that each
+ * rb3_fmi_rank2a(lo, hi) is answered from a record instead of the index. This is exact: every interval
+ * rb3_ssa_multi() ranks is a run of not-yet-located rows that share their path back from the query, so
+ * they are rows of one group (or the single row) the joint walk ranked at the same offset, and
+ * Occ(c, x) for x inside that group follows from the group's Occ(., lo) and its rows' characters.
+ * Empty intervals (rb3_ssa_multi() pushes and ranks those too) have no rows and need no record. The
+ * replay touches only the records (small, in cache); the SSA entries are read at the end with prefetch.
+ * Intervals the joint walk does not take (more rows than max_sa or SSA_SET_MAX, sentinel rows) use
+ * rb3_ssa_multi_batch(). Environment RB3_LOCATE_CHECK=1 compares every result with rb3_ssa_multi().
+ */
+// The heap of rb3_ssa_multi() holds (off, lo, hi) by value; here an entry is the interval size and a slot
+// holding the rest. The heap code and the comparison (size only) are the same, so the pops are the same.
+typedef struct { int32_t sz, slot; } ssa_rintv_t;
+#define rintv_lt(x, y) ((x).sz < (y).sz)
+KSORT_INIT(ssa_rintv, ssa_rintv_t, rintv_lt)
+typedef struct { int64_t lo; int32_t off, rid; } ssa_rslot_t;
+
+typedef struct {
+	int64_t n_sa, max_sa, n0;
+	int32_t n_a, m_a;
+	ssa_rintv_t *a;
+	ssa_rslot_t *s; int32_t n_s, m_s, *fr, n_fr, m_fr; // slots, free slots
+	rb3_pos_t *sa;
+	void *km;
+} ssa_raux_t;
+
+static inline void ssa_radd_intv1(ssa_raux_t *aux, int64_t lo, int64_t hi, int64_t off, int32_t rid)
+{
+	int32_t k;
+	if (aux->n_fr > 0) k = aux->fr[--aux->n_fr];
+	else {
+		Kgrow(aux->km, ssa_rslot_t, aux->s, aux->n_s, aux->m_s);
+		k = aux->n_s++;
+	}
+	aux->s[k].lo = lo, aux->s[k].off = (int32_t)off, aux->s[k].rid = rid;
+	Kgrow(aux->km, ssa_rintv_t, aux->a, aux->n_a, aux->m_a);
+	aux->a[aux->n_a].sz = (int32_t)(hi - lo), aux->a[aux->n_a].slot = k;
+	aux->n_a++;
+	ks_heapup_ssa_rintv(aux->n_a, aux->a);
+}
+
+// ssa_add_intv_def() for the replay: same hits, same pushes
+static int32_t ssa_radd_intv(const rb3_ssa_t *ssa, ssa_raux_t *aux, int64_t lo, int64_t hi, int64_t off, int32_t rid, ssa_dpend_v *pv, int32_t own)
+{
+	int64_t m = aux->n0;
+	int64_t k = ((lo - m) >> ssa->ss << ssa->ss) + m;
+	if (aux->n_sa == aux->max_sa) return -1;
+	for (; k < hi; k += 1LL << ssa->ss) {
+		int64_t l = (k - m) >> ssa->ss;
+		if (k < lo) continue;
+		Kgrow(pv->km, ssa_dpend_t, pv->a, pv->n, pv->m);
+		pv->a[pv->n].l = l, pv->a[pv->n].own = own, pv->a[pv->n++].idx = (int32_t)aux->n_sa;
+		aux->sa[aux->n_sa].sid = -1, aux->sa[aux->n_sa].pos = off;
+		aux->n_sa++;
+		if (aux->n_sa == aux->max_sa) return -1;
+		if (lo < k) ssa_radd_intv1(aux, lo, k, off, rid);
+		lo = k + 1;
+	}
+	ssa_radd_intv1(aux, lo, hi, off, rid);
+	return 0;
+}
+
+static void ssa_replay1(const rb3_fmi_t *f, const rb3_ssa_t *ssa, const ssa_rec_ctx_t *rc, ssa_raux_t *aux, int64_t lo, int64_t hi, int32_t root, ssa_dpend_v *pv, int32_t own)
+{
+	ssa_radd_intv(ssa, aux, lo, hi, 0, root, pv, own);
+	while (aux->n_a > 0 && aux->n_sa < aux->max_sa) {
+		int64_t l, xlo, xhi, xoff;
+		int32_t c, rid;
+		const ssa_rec_t *r;
+		ssa_rintv_t x = aux->a[0];
+		--aux->n_a;
+		if (aux->n_a > 0) { // maintain heap
+			aux->a[0] = aux->a[aux->n_a];
+			ks_heapdown_ssa_rintv(0, aux->n_a, aux->a);
+		}
+		xlo = aux->s[x.slot].lo, xhi = xlo + x.sz, xoff = aux->s[x.slot].off, rid = aux->s[x.slot].rid;
+		if (aux->m_fr < aux->m_s) { // room to free every slot
+			aux->m_fr = aux->m_s;
+			aux->fr = Krealloc(aux->km, int32_t, aux->fr, aux->m_fr);
+		}
+		aux->fr[aux->n_fr++] = x.slot;
+		if (x.sz <= 0) continue; // an empty interval: rb3_fmi_rank2a() gives ok == ol, nothing follows
+		assert(rid >= 0 && rid < rc->n);
+		r = &rc->a[rid];
+		if (r->ext < 0) { // every row has character c1: Occ(c1, .) grows by one per row, the others stay
+			int64_t a = r->occ + (xlo - r->lo), b = a + x.sz;
+			if (r->c1 == 0) { // reaching sentinels
+				for (l = a; l < b; ++l) {
+					aux->sa[aux->n_sa].sid = ssa->r2i[l];
+					aux->sa[aux->n_sa].pos = xoff;
+					aux->n_sa++;
+					if (aux->n_sa == aux->max_sa) return;
+				}
+			} else ssa_radd_intv(ssa, aux, f->acc[r->c1] + a, f->acc[r->c1] + b, xoff + 1, r->next, pv, own);
+		} else {
+			const ssa_rext_t *e = &rc->x[r->ext];
+			const uint8_t *ch = rc->ch + e->ch;
+			int64_t ok[RB3_ASIZE], ol[RB3_ASIZE], j;
+			for (c = 0; c < 6; ++c) ok[c] = e->occ[c];
+			for (j = 0; j < xlo - r->lo; ++j) ++ok[ch[j]];
+			for (c = 0; c < 6; ++c) ol[c] = ok[c];
+			for (; j < xhi - r->lo; ++j) ++ol[ch[j]];
+			for (l = ok[0]; l < ol[0]; ++l) { // reaching sentinels
+				aux->sa[aux->n_sa].sid = ssa->r2i[l];
+				aux->sa[aux->n_sa].pos = xoff;
+				aux->n_sa++;
+				if (aux->n_sa == aux->max_sa) return;
+			}
+			for (c = 1; c < 6; ++c)
+				if (ok[c] < ol[c])
+					ssa_radd_intv(ssa, aux, f->acc[c] + ok[c], f->acc[c] + ol[c], xoff + 1, e->next[c], pv, own);
+		}
+	}
+}
+
+static int ssa_locate_check = -1;
+
+void rb3_ssa_multi_batch_joint(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int32_t n_intv, const int64_t *lo_, const int64_t *hi_, int64_t max_sa, rb3_pos_t **sa_, int64_t *n_sa_)
+{
+	ssa_rec_ctx_t rc;
+	ssa_dpend_v pv = {km, 0, 0, 0};
+	ssa_raux_t aux;
+	int8_t *is_joint;
+	int32_t q, n_rest = 0, k;
+	if (n_intv <= 0) return;
+	memset(&rc, 0, sizeof(rc));
+	rc.root = Kmalloc(km, int32_t, n_intv);
+	is_joint = Kmalloc(km, int8_t, n_intv);
+	ssa_set_walk(km, f, ssa, n_intv, lo_, hi_, max_sa, sa_, n_sa_, &rc, is_joint);
+	memset(&aux, 0, sizeof(aux));
+	aux.km = km, aux.n0 = f->acc[1];
+	aux.m_s = aux.m_fr = 256; // slots: at most one per heap entry plus the one popped
+	aux.s = Kmalloc(km, ssa_rslot_t, aux.m_s), aux.fr = Kmalloc(km, int32_t, aux.m_fr);
+	for (q = 0; q < n_intv; ++q) {
+		if (!is_joint[q]) { ++n_rest; continue; }
+		aux.n_a = 0, aux.n_sa = 0, aux.sa = sa_[q], aux.n_s = 0, aux.n_fr = 0;
+		aux.max_sa = max_sa < hi_[q] - lo_[q]? max_sa : hi_[q] - lo_[q];
+		ssa_replay1(f, ssa, &rc, &aux, lo_[q], hi_[q], rc.root[q], &pv, q);
+		n_sa_[q] = aux.n_sa;
+	}
+	for (k = 0; k < pv.n; ++k) { // the SSA entries of the sampled hits, a few prefetched ahead
+		const ssa_dpend_t *p = &pv.a[k];
+		rb3_pos_t *t = &sa_[p->own][p->idx];
+		uint64_t x;
+		if (k + 8 < pv.n) __builtin_prefetch(&ssa->ssa[pv.a[k + 8].l]);
+		x = ssa->ssa[p->l];
+		t->sid = x & ((1LL << ssa->ms) - 1), t->pos += x >> ssa->ms;
+	}
+	if (n_rest > 0) { // the others: rb3_ssa_multi()'s walk itself, in turns
+		int64_t *lo2 = Kmalloc(km, int64_t, n_rest * 3), *hi2 = lo2 + n_rest, *n2 = hi2 + n_rest;
+		rb3_pos_t **sa2 = Kmalloc(km, rb3_pos_t*, n_rest);
+		for (q = 0, k = 0; q < n_intv; ++q)
+			if (!is_joint[q]) lo2[k] = lo_[q], hi2[k] = hi_[q], sa2[k++] = sa_[q];
+		rb3_ssa_multi_batch(km, f, ssa, n_rest, lo2, hi2, max_sa, sa2, n2);
+		for (q = 0, k = 0; q < n_intv; ++q)
+			if (!is_joint[q]) n_sa_[q] = n2[k++];
+		kfree(km, sa2); kfree(km, lo2);
+	}
+	if (ssa_locate_check < 0) { const char *s = getenv("RB3_LOCATE_CHECK"); ssa_locate_check = s && *s && strcmp(s, "0") != 0; }
+	if (ssa_locate_check) { // development check: the same hits in the same order as rb3_ssa_multi()
+		rb3_pos_t *ref = Kmalloc(km, rb3_pos_t, max_sa > 0? max_sa : 1);
+		for (q = 0; q < n_intv; ++q) {
+			int64_t n = rb3_ssa_multi(km, f, ssa, lo_[q], hi_[q], max_sa, ref), i;
+			int bad = (n != n_sa_[q]);
+			for (i = 0; i < n && !bad; ++i)
+				if (ref[i].sid != sa_[q][i].sid || ref[i].pos != sa_[q][i].pos) bad = 1;
+			if (bad) {
+				fprintf(stderr, "ERROR: RB3_LOCATE_CHECK: interval [%ld,%ld) differs from rb3_ssa_multi (%ld vs %ld hits)\n",
+						(long)lo_[q], (long)hi_[q], (long)n_sa_[q], (long)n);
+				abort();
+			}
+		}
+		kfree(km, ref);
+	}
+	kfree(km, aux.a); kfree(km, aux.s); kfree(km, aux.fr); kfree(km, pv.a); kfree(km, rc.a); kfree(km, rc.x); kfree(km, rc.ch); kfree(km, rc.root); kfree(km, is_joint);
 }
 
 int64_t rb3_ssa_multi_set(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_t lo, int64_t hi, int64_t max_sa, rb3_pos_t *sa)
