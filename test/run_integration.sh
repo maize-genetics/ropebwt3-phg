@@ -1262,6 +1262,21 @@ if [ -n "${SIM:-}" ] && [ -s "$SIM/p.fmd.ssa" ]; then # many copies, SA sampled 
 	check_eq "locate: simulated pangenome, default == read-by-read" "$(cmp -s "$TMP/loc_simchk.tsv" "$TMP/loc_simpr.tsv" && echo same)" "same"
 fi
 
+# identical reads are placed once per batch and the result copied (in input order): the same output
+# as placing every read (RB3_NO_DEDUP=1), single-end, --sorted-hits and --paired (duplicated pairs)
+awk '/^>/{n++; print $0 "_c" n; next} {print}' "$TMP/loc_reads.fa" "$TMP/loc_mut.fa" "$TMP/loc_reads.fa" "$TMP/loc_mut.fa" > "$TMP/loc_dup.fa"
+loc_run dup - -t3 "$PIDX" "$TMP/loc_dup.fa"
+loc_run dupoff RB3_NO_DEDUP=1 -t3 "$PIDX" "$TMP/loc_dup.fa"
+check_eq "dedup: identical reads placed once, output == every read placed" "$(loc_same dup dupoff)" "same"
+check_eq "dedup: the log reports the distinct sequences" "$(grep -c 'placed [0-9]* distinct sequences for 376 reads' "$TMP/loc_dup.log")" "1"
+loc_run dups - -t3 --sorted-hits "$PIDX" "$TMP/loc_dup.fa"
+loc_run dupsoff RB3_NO_DEDUP=1 -t3 --sorted-hits "$PIDX" "$TMP/loc_dup.fa"
+check_eq "dedup: --sorted-hits, output == every read placed" "$(loc_same dups dupsoff)" "same"
+for k in 1 2; do awk -v k=$k '/^>/{n++; sub(/\/[12]$/, ""); print $0 "_d" int((n-1)/47) "/" k; next} {print}' "$PE/r$k.fa" "$PE/r$k.fa" "$PE/r$k.fa" > "$TMP/loc_dup_r$k.fa"; done
+loc_run duppe - -t3 --paired "$PIDX" "$TMP/loc_dup_r1.fa" "$TMP/loc_dup_r2.fa"; check_eq "dedup: --paired with duplicated pairs exits 0" "$?" "0"
+loc_run duppeoff RB3_NO_DEDUP=1 -t3 --paired "$PIDX" "$TMP/loc_dup_r1.fa" "$TMP/loc_dup_r2.fa"
+check_eq "dedup: --paired, output == every read placed" "$(loc_same duppe duppeoff)" "same"
+
 # --sorted-hits: joint copy walking with hits in (sequence, position) order. The hits of a read are
 # the same SET as in the default; only their order differs, and refmap breaks ties by order (first
 # reference copy of an EXACT read, the copy kept per assembly sequence, the order of the carrier
@@ -1368,8 +1383,8 @@ if command -v valgrind >/dev/null 2>&1; then
 		-K 2000 -t2 "$TMP/pe.fmd" "$TMP/loc_reads.fa" > /dev/null 2>"$TMP/valgrind_sorted.log"
 	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on refmap --sorted-hits --filter-early"; cat "$TMP/valgrind_sorted.log" >&2; fi
 	RB3_LOCATE_CHECK=1 valgrind --error-exitcode=99 --leak-check=full -q \
-		"$RB" refmap --ref-prefix=B73 --lift="$TMP/pe.lift" $PROMF -K 2000 -t2 "$TMP/pe.fmd" "$TMP/loc_reads.fa" > /dev/null 2>"$TMP/valgrind_replay.log"
-	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on the default locate (replay) with RB3_LOCATE_CHECK=1"; cat "$TMP/valgrind_replay.log" >&2; fi
+		"$RB" refmap --ref-prefix=B73 --lift="$TMP/pe.lift" $PROMF -K 2000 -t2 "$TMP/pe.fmd" "$TMP/loc_dup.fa" > /dev/null 2>"$TMP/valgrind_replay.log"
+	if [ $? -eq 0 ]; then pass; else fail "valgrind reported errors or leaks on the default locate (replay, dedup) with RB3_LOCATE_CHECK=1"; cat "$TMP/valgrind_replay.log" >&2; fi
 else
 	echo "SKIP: valgrind not installed; skipping the memory-safety pass" >&2
 fi

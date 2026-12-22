@@ -331,6 +331,8 @@ typedef struct {
 	rb3_swrst_t *rst, *rst_rev;
 	m_hapdiv_t *hapdiv;
 	refmap_rst_t *refmap; // refmap: one entry per query
+	long *uidx;           // refmap: the reads to place (the first of each distinct sequence; NULL = all)
+	int32_t n_uniq, *dup_of; // refmap: number of those; per read, the read whose result it copies
 	rb3_pe_res_t *pe;     // --paired: one entry per mate pair (seq[2i], seq[2i+1])
 	int64_t pe_max_dist;  // --paired (mem/sw): concordance window used for this batch
 	uint8_t **sw_keep;    // --paired (sw): per read, keep flags over its (hit, position) list; NULL = keep all
@@ -489,43 +491,45 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 	step_t *t = (step_t*)data;
 	const pipeline_t *p = t->p;
 	m_tbuf_t *b = &t->buf[tid];
-	long st = ci * RB3_RM_CHUNK, en = st + RB3_RM_CHUNK < t->n_seq? st + RB3_RM_CHUNK : t->n_seq, i;
+	long n_all = t->uidx? t->n_uniq : t->n_seq;
+	long st = ci * RB3_RM_CHUNK, en = st + RB3_RM_CHUNK < n_all? st + RB3_RM_CHUNK : n_all, i, k, nc = en - st;
 	int32_t L = p->opt->max_locate, n = 0, j;
 	rb3_sai_t Iq[RB3_RM_CHUNK];
 	rb3_pos_t *pos[RB3_RM_CHUNK];
 	int64_t lo[RB3_RM_CHUNK], hi[RB3_RM_CHUNK], np[RB3_RM_CHUNK];
-	long idx[RB3_RM_CHUNK];
+	long idx[RB3_RM_CHUNK], ids[RB3_RM_CHUNK]; // ids[k]: the read of slot k (the distinct reads only, with t->uidx)
 	const m_seq_t *sp[RB3_RM_CHUNK];
 	int8_t full[RB3_RM_CHUNK];
 	rb3_sai_t Ifull[RB3_RM_CHUNK];
-	for (i = st; i < en; ++i) {
-		m_seq_t *s = &t->seq[i];
+	for (k = 0; k < nc; ++k) {
+		m_seq_t *s = &t->seq[ids[k] = t->uidx? t->uidx[st + k] : st + k];
 		if (rb3_dbg_flag & RB3_DBG_QNAME)
 			fprintf(stderr, "Q\t%s\t%d\n", s->name, tid);
 		rb3_char2nt6(s->len, s->seq);
 		if (p->opt->trim_polya > 0) m_trim_polya(s, p->opt->trim_polya);
-		sp[i - st] = s;
+		sp[k] = s;
 	}
 	RM_TSTART(t0);
-	refmap_query_interval_batch(&p->fmi, (int32_t)(en - st), sp, full, Ifull); // whole-read matches of the chunk, in step
+	refmap_query_interval_batch(&p->fmi, (int32_t)nc, sp, full, Ifull); // whole-read matches of the chunk, in step
 	RM_TADD(RM_T_BWS, t0);
 	if (p->opt->min_len >= 1) { // reads without an end-to-end match: their longest SMEMs, in step (full = 2: found, 3: none)
 		int64_t slen[RB3_RM_CHUNK], sbl[RB3_RM_CHUNK];
 		const uint8_t *sq[RB3_RM_CHUNK];
 		rb3_sai_t sI[RB3_RM_CHUNK];
-		int32_t sidx[RB3_RM_CHUNK], ns = 0, k;
-		for (i = st; i < en; ++i)
-			if (!full[i - st] || Ifull[i - st].size == 0)
-				sidx[ns] = (int32_t)(i - st), slen[ns] = t->seq[i].len, sq[ns++] = t->seq[i].seq;
+		int32_t sidx[RB3_RM_CHUNK], ns = 0, m;
+		for (k = 0; k < nc; ++k)
+			if (!full[k] || Ifull[k].size == 0)
+				sidx[ns] = (int32_t)k, slen[ns] = sp[k]->len, sq[ns++] = sp[k]->seq;
 		rb3_fmd_smem_longest_batch(b->km, &p->fmi, ns, slen, sq, p->opt->min_len, sI, sbl);
-		for (k = 0; k < ns; ++k) {
-			full[sidx[k]] = sbl[k] > 0? 2 : 3;
-			if (sbl[k] > 0) Ifull[sidx[k]] = sI[k];
+		for (m = 0; m < ns; ++m) {
+			full[sidx[m]] = sbl[m] > 0? 2 : 3;
+			if (sbl[m] > 0) Ifull[sidx[m]] = sI[m];
 		}
 	}
-	for (i = st; i < en; ++i) {
-		rb3_sai_t I = Ifull[i - st];
-		if (refmap_query_pre(b->km, p, &t->seq[i], &t->refmap[i], &I, &full[i - st])) {
+	for (k = 0; k < nc; ++k) {
+		rb3_sai_t I = Ifull[k];
+		i = ids[k];
+		if (refmap_query_pre(b->km, p, &t->seq[i], &t->refmap[i], &I, &full[k])) {
 			Iq[n] = I, lo[n] = I.x[0], hi[n] = I.x[0] + I.size, idx[n] = i;
 			pos[n] = Kmalloc(b->km, rb3_pos_t, L);
 			++n;
@@ -542,9 +546,9 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 		refmap_query_post(b->km, p, &t->seq[idx[j]], &t->refmap[idx[j]], &Iq[j], pos[j], np[j]);
 	RM_TADD(RM_T_POST, t0);
 	if (p->ed_gtab) { // --ed-stats/--ed-hist: independent of the placement above (as in worker_for_seq)
-		for (i = st; i < en; ++i) {
-			m_seq_t *s = &t->seq[i];
-			refmap_rst_t *r = &t->refmap[i];
+		for (k = 0; k < nc; ++k) {
+			m_seq_t *s = &t->seq[ids[k]];
+			refmap_rst_t *r = &t->refmap[ids[k]];
 			uint64_t h = (uint64_t)(p->opt->paired? s->id >> 1 : s->id) * 0x9E3779B97F4A7C15ULL;
 			r->ed = RB3_MALLOC(uint8_t, p->ed_gtab->n_gamete);
 			if (p->opt->ed_frac >= 1.0 || (double)(h >> 11) * (1.0 / 9007199254740992.0) < p->opt->ed_frac)
@@ -553,6 +557,82 @@ static void worker_for_refmap_chunk(void *data, long ci, int tid)
 		}
 		RM_TADD(RM_T_ED, t0);
 	}
+}
+
+/*
+ * Identical reads (amplicons, PCR duplicates): a read's refmap result depends on its sequence only
+ * (not on its name, number or neighbours), so within a batch each distinct sequence is placed once
+ * and the result is copied to the other reads with that sequence, in input order. Off with
+ * --ed-stats/--ed-hist (--ed-frac samples by read number), --walk-mode=per-assembly and --kmer;
+ * environment RB3_NO_DEDUP=1 turns it off (debug). The key is the read as given (before the
+ * conversion to nt6 and --trim-polya, which are the same for the same bytes).
+ */
+static inline uint64_t rm_seq_hash(const char *s, int64_t len)
+{
+	uint64_t h = (uint64_t)len * 0x9E3779B97F4A7C15ULL;
+	int64_t i;
+	for (i = 0; i + 8 <= len; i += 8) {
+		uint64_t w;
+		memcpy(&w, s + i, 8);
+		h = (h ^ w) * 0xff51afd7ed558ccdULL, h ^= h >> 32;
+	}
+	for (; i < len; ++i) h = (h ^ (uint8_t)s[i]) * 0xc4ceb9fe1a85ec53ULL;
+	return h ^ h >> 29;
+}
+
+// t->uidx: the first read of each distinct sequence; t->dup_of[i]: that read for read i (i itself if first)
+static void refmap_dedup(step_t *t)
+{
+	int32_t i, n = t->n_seq, nb = 1, *tab, nu = 0;
+	uint64_t *hv, mask;
+	while (nb < n * 2) nb <<= 1;
+	mask = nb - 1;
+	tab = RB3_MALLOC(int32_t, nb);
+	memset(tab, 0xff, nb * sizeof(int32_t));
+	hv = RB3_MALLOC(uint64_t, n);
+	t->dup_of = RB3_MALLOC(int32_t, n);
+	t->uidx = RB3_MALLOC(long, n);
+	for (i = 0; i < n; ++i) {
+		const m_seq_t *s = &t->seq[i];
+		uint64_t h = hv[i] = rm_seq_hash((const char*)s->seq, s->len), b = h & mask;
+		for (;;) {
+			int32_t j = tab[b];
+			if (j < 0) { tab[b] = i, t->dup_of[i] = i, t->uidx[nu++] = i; break; }
+			if (hv[j] == h && t->seq[j].len == s->len && memcmp(t->seq[j].seq, s->seq, s->len) == 0) { t->dup_of[i] = j; break; }
+			b = (b + 1) & mask;
+		}
+	}
+	t->n_uniq = nu;
+	free(tab); free(hv);
+}
+
+#define RB3_DUP_COPY(dst, src, type, n) do { if (src) { (dst) = RB3_MALLOC(type, (n) > 0? (n) : 1); memcpy((dst), (src), (n) * sizeof(type)); } } while (0)
+
+static void worker_for_refmap_dup(void *data, long i, int tid)
+{
+	step_t *t = (step_t*)data;
+	const pipeline_t *p = t->p;
+	m_seq_t *s = &t->seq[i];
+	const refmap_rst_t *a = &t->refmap[t->dup_of[i]];
+	refmap_rst_t *r = &t->refmap[i];
+	int32_t ng;
+	(void)tid;
+	if (t->dup_of[i] == i) return;
+	rb3_char2nt6(s->len, s->seq); // as for the first read: later steps (--paired rescue) read the sequence
+	if (p->opt->trim_polya > 0) m_trim_polya(s, p->opt->trim_polya);
+	*r = *a;
+	RB3_DUP_COPY(r->assemblies, a->assemblies, rb3_pos_t, a->n_asm_list);
+	ng = a->n_gametes > a->n_proj? a->n_gametes : a->n_proj; // --paired rescue rewrites up to n_proj gametes
+	if (a->gametes) {
+		r->gametes = RB3_MALLOC(int32_t, ng > 0? ng : 1);
+		memcpy(r->gametes, a->gametes, a->n_gametes * sizeof(int32_t));
+	}
+	RB3_DUP_COPY(r->proj_rsid, a->proj_rsid, int64_t, a->n_proj);
+	RB3_DUP_COPY(r->proj_pos, a->proj_pos, int64_t, a->n_proj);
+	RB3_DUP_COPY(r->proj_gid, a->proj_gid, int32_t, a->n_proj);
+	RB3_DUP_COPY(r->proj_strand, a->proj_strand, int8_t, a->n_proj);
+	if (a->cigar) r->cigar = rb3_strdup(a->cigar);
+	assert(a->ed == 0 && a->sub == 0);
 }
 
 static void worker_for_hapdiv(void *data, long i, int tid)
@@ -3421,8 +3501,17 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		else {
 			if (getenv("RB3_LOCATE_REPLAY") && strcmp(getenv("RB3_LOCATE_REPLAY"), "0") == 0) refmap_replay = 0;
 			if (getenv("RB3_SMEM_CHECK") && strcmp(getenv("RB3_SMEM_CHECK"), "0") != 0) refmap_smem_check = 1;
-			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && !getenv("RB3_NO_BATCH"))
-				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, (t->n_seq + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
+			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && !getenv("RB3_NO_BATCH")) {
+				int dedup = !p->ed_gtab && p->opt->walk_mode != RB3_WALK_PERASSEMBLY && !(getenv("RB3_NO_DEDUP") && strcmp(getenv("RB3_NO_DEDUP"), "0") != 0);
+				if (dedup) refmap_dedup(t);
+				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, ((t->uidx? t->n_uniq : t->n_seq) + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
+				if (dedup) {
+					if (t->n_uniq < t->n_seq) kt_for(p->opt->n_threads, worker_for_refmap_dup, in, t->n_seq);
+					if (rb3_verbose >= 3)
+						fprintf(stderr, "[M::%s] placed %d distinct sequences for %d reads\n", __func__, t->n_uniq, t->n_seq);
+					free(t->uidx); free(t->dup_of); t->uidx = 0, t->dup_of = 0;
+				}
+			}
 			else kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);
 		}
 		RM_TADD(RM_T_STEP1, t0);
