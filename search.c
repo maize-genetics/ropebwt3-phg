@@ -148,6 +148,7 @@ typedef struct {
 	int32_t min_core_len;        // EXACT/PLACED: min exact-match length (read length, or SMEM core on fallback)
 	int32_t filter_early;        // --filter-early: apply --min-core-len / --err-max-events before locating (single-end)
 	int8_t sorted_hits;          // --sorted-hits: locate by joint copy walking, hits in (sequence, position) order
+	int8_t no_tsv;               // --no-tsv: no per-read table on stdout (implies --filter-early)
 	int8_t filter_stats;         // append per-read filter features as extra TSV columns
 	// refmap --ed-stats / --ed-hist: per-read best edit distance to each assembly (off by default)
 	char *ed_stats_fn;     // --ed-stats: per-read (and per-pair) table; '.npy' suffix = uint8 matrix (NULL = off)
@@ -2068,8 +2069,10 @@ static void write_refmap(step_t *t)
 		int kmer = p->opt->kmer_len > 0;
 		if (r->n_sub > 0) { // per-assembly mode: one line per assembly (sub->assemblies borrows r->assemblies)
 			for (k = 0; k < r->n_sub; ++k) {
-				write_refmap1(&out, f, s, &r->sub[k], kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
-				fputs(out.s, stdout);
+				if (!p->opt->no_tsv) {
+					write_refmap1(&out, f, s, &r->sub[k], kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
+					fputs(out.s, stdout);
+				}
 				refmap_rst_accumulate(p->ps4g_acc, &r->sub[k]);
 				write_ps4g_read(p->ps4g_per_read_fp, f, s, &r->sub[k]);
 				refmap_count_hit(p, r->sub[k].status);
@@ -2077,13 +2080,15 @@ static void write_refmap(step_t *t)
 			}
 			free(r->sub);
 		} else {
-			write_refmap1(&out, f, s, r, kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
-			if (t->pe) { // --paired: one extra column, the pair class (MOVED = this mate was rescued)
-				const rb3_pe_res_t *e = &t->pe[j >> 1];
-				out.l--; // drop the newline
-				rb3_sprintf_lite(&out, "\t%s\n", e->cls == RB3_PE_RESC && e->rescued == (j & 1)? "MOVED" : rb3_pe_class_str[(int)e->cls]);
+			if (!p->opt->no_tsv) {
+				write_refmap1(&out, f, s, r, kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
+				if (t->pe) { // --paired: one extra column, the pair class (MOVED = this mate was rescued)
+					const rb3_pe_res_t *e = &t->pe[j >> 1];
+					out.l--; // drop the newline
+					rb3_sprintf_lite(&out, "\t%s\n", e->cls == RB3_PE_RESC && e->rescued == (j & 1)? "MOVED" : rb3_pe_class_str[(int)e->cls]);
+				}
+				fputs(out.s, stdout);
 			}
-			fputs(out.s, stdout);
 			if (t->pe == 0 || t->pe[j >> 1].cls == RB3_PE_DISC) { // single-end, or a discordant mate: its own event
 				refmap_rst_accumulate(p->ps4g_acc, r);
 				write_ps4g_read(p->ps4g_per_read_fp, f, s, r);
@@ -3626,6 +3631,7 @@ static ko_longopt_t long_options[] = {
 	{ "filter-early",        ko_no_argument,       497 },
 	{ "sorted-hits",         ko_no_argument,       498 },
 	{ "timing",              ko_no_argument,       499 },
+	{ "no-tsv",              ko_no_argument,       496 },
 	{ "filter-stats",        ko_no_argument,       398 },
 	{ "ed-stats",            ko_required_argument, 400 },
 	{ "ed-hist",             ko_required_argument, 401 },
@@ -3802,6 +3808,7 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 497) opt.filter_early = 1;
 		else if (c == 498) opt.sorted_hits = 1;
 		else if (c == 499) rm_timing = 1;
+		else if (c == 496) opt.no_tsv = 1, opt.filter_early = 1; // early rejection changes only the table's rows
 		else if (c == 398) opt.filter_stats = 1;
 		else if (c == 501) opt.flag |= RB3_MF_NO_KALLOC;
 		else if (c == 502) rb3_dbg_flag |= RB3_DBG_DAWG;
@@ -3946,6 +3953,8 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			                "                    ties (first reference copy, copy kept per assembly sequence): outputs\n"
 			                "                    differ slightly from the default (sampling-dependent) order\n");
 			fprintf(stderr, "  --timing          print the time spent per refmap stage on stderr at the end (no output change)\n");
+			fprintf(stderr, "  --no-tsv          do not write the per-read table to stdout (only --npy/--ps4g/... files);\n"
+			                "                    implies --filter-early, which leaves --npy/--ps4g unchanged\n");
 			fprintf(stderr, "  --filter-stats    append core_len,n_proj,n_chr_agree,spread,n_ref_hits,a_proj,a_agree,\n");
 			fprintf(stderr, "                    filter-reason columns to each output row\n");
 			fprintf(stderr, "  Edit-distance statistics (off by default; placement output is unchanged):\n");

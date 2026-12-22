@@ -1306,6 +1306,10 @@ check_eq "--filter-early: npy, sidecars and PS4G identical to the late filters" 
 check_eq "--filter-early: every differing TSV row is an early FILTERED l/e that was FILTERED (same reason) or UNPLACED" \
 	"$(paste -d '|' "$TMP/loc_def.tsv" "$TMP/loc_early.tsv" | awk -F'|' '$1 != $2 { na=split($1,a,"\t"); nb=split($2,b,"\t");
 		if (!(b[3]=="FILTERED" && (b[nb]=="l" || b[nb]=="e") && (a[3]=="UNPLACED" || (a[3]=="FILTERED" && a[na]==b[nb])))) bad++ } END{print bad+0}')" "0"
+# --no-tsv: nothing on stdout, npy/PS4G identical to the default (it implies --filter-early)
+loc_run notsv - -t2 --no-tsv "$PIDX" "$TMP/loc_mut.fa"
+check_eq "--no-tsv: empty stdout, npy, sidecars and PS4G identical to the default" \
+	"$(wc -c < "$TMP/loc_notsv.tsv" | tr -d ' ')/$(for f in npy npy.bins.tsv npy.gametes.tsv npy.layout.tsv; do cmp -s "$TMP/loc_mut.$f" "$TMP/loc_notsv.$f" || echo "$f"; done; diff <(grep -v '^#Command' "$TMP/loc_mut.ps4g") <(grep -v '^#Command' "$TMP/loc_notsv.ps4g") >/dev/null || echo ps4g)" "0/"
 "$RB" $LOC --min-core-len=101 --filter-early --ps4g="$TMP/loc_early101.ps4g" -t2 "$PIDX" "$TMP/loc_reads.fa" > "$TMP/loc_early101.tsv" 2>/dev/null
 "$RB" $LOC --min-core-len=101 --ps4g="$TMP/loc_late101.ps4g" -t2 "$PIDX" "$TMP/loc_reads.fa" > "$TMP/loc_late101.tsv" 2>/dev/null
 check_eq "--filter-early: 88 reads rejected early at --min-core-len=101" "$(awk -F'\t' '$3=="FILTERED" && $NF=="l"' "$TMP/loc_early101.tsv" | wc -l | tr -d ' ')" "88"
