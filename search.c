@@ -1208,20 +1208,49 @@ static void refmap_query_interval_batch(const rb3_fmi_t *f, int32_t n, const m_s
 
 // full: 0 for the usual call; else the whole-read search has been done already, *full >= 0 says whether
 // it matched and *Iq holds the interval.
+// Debug switch, environment RB3_SMEM_CHECK=1: compare rb3_fmd_smem_longest() with the longest from
+// rb3_fmd_smem_TG() for every read that needs the fallback; abort on a difference.
+static int refmap_smem_check = 0;
+static void refmap_smem_check1(void *km, const pipeline_t *p, const m_seq_t *s, int32_t bl, const rb3_sai_t *Iq, int32_t st, int32_t en)
+{
+	rb3_sai_v mem = {0,0,0};
+	rb3_sai_t I0 = {{0,0},0,0};
+	size_t bi;
+	int32_t b0 = 0, s0 = 0, e0 = 0;
+	rb3_fmd_smem_TG(km, &p->fmi, s->len, s->seq, &mem, 1, p->opt->min_len);
+	for (bi = 0; bi < mem.n; ++bi) {
+		int32_t a = mem.a[bi].info>>32, b = (int32_t)mem.a[bi].info;
+		if (b - a > b0) b0 = b - a, I0 = mem.a[bi], s0 = a, e0 = b;
+	}
+	kfree(km, mem.a);
+	if (b0 != bl || (bl > 0 && (s0 != st || e0 != en || I0.x[0] != Iq->x[0] || I0.x[1] != Iq->x[1] || I0.size != Iq->size || I0.info != Iq->info))) {
+		fprintf(stderr, "ERROR: RB3_SMEM_CHECK: read %s: longest SMEM %d [%d,%d) vs %d [%d,%d)\n", s->name? s->name : "?", bl, st, en, b0, s0, e0);
+		abort();
+	}
+}
+
 static int refmap_core(void *km, const pipeline_t *p, const m_seq_t *s, rb3_sai_t *Iq, int32_t *st, int32_t *en, const int8_t *full)
 {
 	const rb3_fmi_t *f = &p->fmi;
 	if (!(full? *full : refmap_query_interval(f, s->len, s->seq, Iq)) || Iq->size == 0) {
-		// no end-to-end match (e.g. a sequencing error): fall back to the longest exact core (SMEM)
-		rb3_sai_v mem = {0,0,0};
-		size_t bi;
+		// no end-to-end match (e.g. a sequencing error): fall back to the longest exact core (SMEM),
+		// the first one on ties. rb3_fmd_smem_longest() finds it without listing the shorter SMEMs.
 		int32_t bestlen = 0;
-		rb3_fmd_smem_TG(km, f, s->len, s->seq, &mem, 1, p->opt->min_len);
-		for (bi = 0; bi < mem.n; ++bi) {
-			int32_t a = mem.a[bi].info>>32, b = (int32_t)mem.a[bi].info;
-			if (b - a > bestlen) bestlen = b - a, *Iq = mem.a[bi], *st = a, *en = b;
+		if (p->opt->min_len >= 1) {
+			int64_t a = 0, b = 0;
+			bestlen = (int32_t)rb3_fmd_smem_longest(f, s->len, s->seq, p->opt->min_len, Iq, &a, &b);
+			if (bestlen > 0) *st = (int32_t)a, *en = (int32_t)b;
+			if (refmap_smem_check) refmap_smem_check1(km, p, s, bestlen, Iq, *st, *en);
+		} else {
+			rb3_sai_v mem = {0,0,0};
+			size_t bi;
+			rb3_fmd_smem_TG(km, f, s->len, s->seq, &mem, 1, p->opt->min_len);
+			for (bi = 0; bi < mem.n; ++bi) {
+				int32_t a = mem.a[bi].info>>32, b = (int32_t)mem.a[bi].info;
+				if (b - a > bestlen) bestlen = b - a, *Iq = mem.a[bi], *st = a, *en = b;
+			}
+			kfree(km, mem.a);
 		}
-		kfree(km, mem.a);
 		if (bestlen == 0 || Iq->size == 0) return 0; // nothing of the query occurs in any genome
 	} else *st = 0, *en = s->len;
 	return 1;
@@ -3370,6 +3399,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			kt_for(p->opt->n_threads, worker_for_hapdiv, in, t->n_hapdiv);
 		else {
 			if (getenv("RB3_LOCATE_REPLAY") && strcmp(getenv("RB3_LOCATE_REPLAY"), "0") == 0) refmap_replay = 0;
+			if (getenv("RB3_SMEM_CHECK") && strcmp(getenv("RB3_SMEM_CHECK"), "0") != 0) refmap_smem_check = 1;
 			if (p->opt->algo == RB3_SA_REFMAP && p->opt->kmer_len <= 0 && !getenv("RB3_NO_BATCH"))
 				kt_for(p->opt->n_threads, worker_for_refmap_chunk, in, (t->n_seq + RB3_RM_CHUNK - 1) / RB3_RM_CHUNK);
 			else kt_for(p->opt->n_threads, worker_for_seq, in, t->n_seq);

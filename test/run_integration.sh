@@ -1240,6 +1240,14 @@ loc_run def - -t2 "$PIDX" "$TMP/loc_reads.fa"; check_eq "locate: default run exi
 loc_run perread RB3_NO_BATCH=1 -t2 "$PIDX" "$TMP/loc_reads.fa"
 loc_run walk RB3_LOCATE_REPLAY=0 -t2 "$PIDX" "$TMP/loc_reads.fa"
 loc_run chk RB3_LOCATE_CHECK=1 -t2 "$PIDX" "$TMP/loc_reads.fa"; check_eq "locate: RB3_LOCATE_CHECK=1 (replay == rb3_ssa_multi for every read) exits 0" "$?" "0"
+# reads without an end-to-end match take the longest-SMEM fallback: put 1-3 substitutions into most reads
+awk '/^>/{print; n++; next} {s=$0; if (n%4) {m=n%3+1; for(k=1;k<=m;k++){p=int(length(s)*k/(m+1))+n%7; b=substr(s,p,1); c=(b=="A")?"C":(b=="C")?"G":(b=="G")?"T":"A"; s=substr(s,1,p-1) c substr(s,p+1)}} print s}' "$TMP/loc_reads.fa" > "$TMP/loc_mut.fa"
+loc_run mut - -t2 "$PIDX" "$TMP/loc_mut.fa"
+loc_run mutchk "RB3_SMEM_CHECK=1" -t2 "$PIDX" "$TMP/loc_mut.fa"
+check_eq "SMEM fallback: RB3_SMEM_CHECK=1 (longest SMEM == longest from rb3_fmd_smem_TG) exits 0, same output" "$?/$(loc_same mut mutchk)" "0/same"
+check_eq "SMEM fallback: most mutated reads have no end-to-end match" "$(awk -F'\t' '$3!="UNPLACED" && $3!="MULTI" && $(NF-7) < $2' "$TMP/loc_mut.tsv" | wc -l | awk '{print ($1>30)}')" "1"
+loc_run mutpr RB3_NO_BATCH=1 -t2 "$PIDX" "$TMP/loc_mut.fa"
+check_eq "locate: mutated reads, default == read-by-read" "$(loc_same mut mutpr)" "same"
 loc_run t1 - -t1 "$PIDX" "$TMP/loc_reads.fa"
 loc_run t5 - -t5 -K 3000 "$PIDX" "$TMP/loc_reads.fa"
 check_eq "locate: default == read-by-read rb3_ssa_multi (RB3_NO_BATCH=1)" "$(loc_same def perread)" "same"
@@ -1248,7 +1256,7 @@ check_eq "locate: default identical for -t1, -t2, -t5 -K 3000" "$(loc_same def t
 if [ -n "${SIM:-}" ] && [ -s "$SIM/p.fmd.ssa" ]; then # many copies, SA sampled 1/16: long joint walks
 	"$RB" extract -f "$SIM/ref_queries.tsv" "$SIM/p.fmd" > "$TMP/loc_sim.fa" 2>/dev/null
 	cat "$SIM/direct.fa" "$TMP/loc_sim.fa" > "$TMP/loc_sim_all.fa"
-	env RB3_LOCATE_CHECK=1 "$RB" refmap --ref-prefix=B73 --lift="$SIM/p.lift" --max-occ=-1 -l 19 -t2 "$SIM/p.fmd" "$TMP/loc_sim_all.fa" > "$TMP/loc_simchk.tsv" 2>"$TMP/loc_simchk.log"
+	env RB3_LOCATE_CHECK=1 RB3_SMEM_CHECK=1 "$RB" refmap --ref-prefix=B73 --lift="$SIM/p.lift" --max-occ=-1 -l 19 -t2 "$SIM/p.fmd" "$TMP/loc_sim_all.fa" > "$TMP/loc_simchk.tsv" 2>"$TMP/loc_simchk.log"
 	check_eq "locate: RB3_LOCATE_CHECK=1 on the simulated pangenome exits 0" "$?" "0"
 	env RB3_NO_BATCH=1 "$RB" refmap --ref-prefix=B73 --lift="$SIM/p.lift" --max-occ=-1 -l 19 -t2 "$SIM/p.fmd" "$TMP/loc_sim_all.fa" > "$TMP/loc_simpr.tsv" 2>/dev/null
 	check_eq "locate: simulated pangenome, default == read-by-read" "$(cmp -s "$TMP/loc_simchk.tsv" "$TMP/loc_simpr.tsv" && echo same)" "same"

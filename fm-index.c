@@ -517,6 +517,52 @@ int64_t rb3_fmd_smem1_TG(void *km, const rb3_fmi_t *f, int64_t min_occ, int64_t 
 	return i + 1;
 }
 
+/*
+ * The longest SMEM of length >= min_len (min_occ = 1), the first one on ties: the SMEM that picking
+ * the longest from rb3_fmd_smem_TG(..., 1, min_len) gives, without the others. It is the walk of
+ * rb3_fmd_smem1_TG() with min_len raised to (best length so far) + 1 after each SMEM found:
+ *  - a failed check of [x, x+L) (it does not occur from i on) rules out any match of length >= L
+ *    starting in [x, i], whatever L is, so the jump to i+1 stays valid when L grows;
+ *  - after an SMEM [x, j), the next SMEM starts after i where [i, j] does not occur, for any L;
+ *  - L only grows, and an SMEM must be strictly longer than the best to replace it, so the first
+ *    SMEM of the maximal length is found (all earlier SMEMs are shorter) and kept.
+ * Returns the length (0: none; then *ik is untouched); *ik, *st, *en: interval and read span.
+ */
+int64_t rb3_fmd_smem_longest(const rb3_fmi_t *f, int64_t len, const uint8_t *q, int64_t min_len, rb3_sai_t *best, int64_t *st, int64_t *en)
+{
+	int64_t x = 0, i, j, L = min_len, bl = 0;
+	rb3_sai_t ik, ok[6];
+	assert(min_len >= 1);
+	while (x < len) {
+		if (len - x < L) break;
+		rb3_fmd_set_intv(f, q[x + L - 1], &ik);
+		for (i = x + L - 2; i >= x; --i) { // backward extension
+			int c = q[i];
+			rb3_fmd_extend(f, &ik, ok, 1);
+			if (ok[c].size < 1) break;
+			ik = ok[c];
+		}
+		if (i >= x) { x = i + 1; continue; } // no MEM of length >= L starts in [x, i]
+		for (j = x + L; j < len; ++j) { // forward extension
+			int c = rb3_comp(q[j]);
+			rb3_fmd_extend(f, &ik, ok, 0);
+			if (ok[c].size < 1) break;
+			ik = ok[c];
+		}
+		*best = ik, best->info = (uint64_t)x<<32 | j, *st = x, *en = j, bl = j - x, L = bl + 1;
+		if (j == len) break;
+		rb3_fmd_set_intv(f, q[j], &ik);
+		for (i = j - 1; i > x; --i) { // backward extension again
+			int c = q[i];
+			rb3_fmd_extend(f, &ik, ok, 1);
+			if (ok[c].size < 1) break;
+			ik = ok[c];
+		}
+		x = i + 1;
+	}
+	return bl;
+}
+
 int64_t rb3_fmd_smem_TG(void *km, const rb3_fmi_t *f, int64_t len, const uint8_t *q, rb3_sai_v *mem, int64_t min_occ, int64_t min_len)
 {
 	int64_t x = 0;
