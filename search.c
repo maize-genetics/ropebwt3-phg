@@ -14,6 +14,7 @@
 #include "edstats.h"
 #include "khashl-km.h"
 #include <time.h>
+#include <pthread.h>
 
 /* --timing: time per refmap stage (summed over threads for the worker stages), printed at the end.
  * Wall-clock nanoseconds, measured per chunk of reads, so the cost is a few clock reads per chunk. */
@@ -3662,8 +3663,17 @@ static void usage_anchor_dist(const rb3_mopt_t *opt)
 	fprintf(stderr, "                    non-matching founder reads as diverged rather than deletion [%ld]\n", (long)opt->anchor_dist_thresh);
 }
 
+typedef struct { const char *fn; rb3_lift_t *lf; pthread_t tid; int started; } refmap_lift_pre_t;
+static void *refmap_lift_load_thread(void *data)
+{
+	refmap_lift_pre_t *a = (refmap_lift_pre_t*)data;
+	a->lf = rb3_lift_restore(a->fn);
+	return 0;
+}
+
 int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 {
+	refmap_lift_pre_t lift_pre = {0, 0, 0, 0};
 	int32_t c, j, is_line = 0, ret, load_flag = 0, no_ssa = 0, ref_gamete = -1; // --anchor-dist-npy: gamete index of the reference genome, -1 if unknown
 	rb3_mopt_t opt;
 	pipeline_t p;
@@ -4131,9 +4141,13 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		}
 	}
 
-	{
+	{ // the liftover file is read by its own thread while the index loads; the index arrays by -t threads
 		RM_TSTART(t0);
+		if (opt.lift_fn && (opt.algo == RB3_SA_REFMAP || opt.algo == RB3_SA_CHAIN))
+			lift_pre.fn = opt.lift_fn, lift_pre.started = pthread_create(&lift_pre.tid, 0, refmap_lift_load_thread, &lift_pre) == 0;
+		rld_n_load_threads = opt.n_threads > 1? opt.n_threads : 1;
 		ret = rb3_fmi_load_all(&p.fmi, argv[o.ind], load_flag);
+		rld_n_load_threads = 1;
 		RM_TADD(RM_T_LOAD, t0);
 	}
 	if (ret < 0) return 1;
@@ -4224,7 +4238,8 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			rb3_lift_set_local(lift_local_win_opt, lift_local_tol_opt);
 			rb3_lift_set_chain(lift_chain_nb_opt, lift_chain_interp_opt);
 			RM_TSTART(t0);
-			p.lift = rb3_lift_restore(opt.lift_fn);
+			if (lift_pre.started) pthread_join(lift_pre.tid, 0), lift_pre.started = 0, p.lift = lift_pre.lf;
+			else p.lift = rb3_lift_restore(opt.lift_fn);
 			RM_TADD(RM_T_LOAD, t0);
 			if (p.lift == 0) {
 				if (rb3_verbose >= 1) fprintf(stderr, "ERROR: failed to load liftover '%s'\n", opt.lift_fn);
@@ -4415,5 +4430,9 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 	free(p.is_ref);
 	rb3_lift_ridx_destroy(p.lift_ridx);
 	rb3_lift_destroy(p.lift);
+	if (lift_pre.started) { // read ahead but not used
+		pthread_join(lift_pre.tid, 0);
+		rb3_lift_destroy(lift_pre.lf);
+	}
 	return 0;
 }
