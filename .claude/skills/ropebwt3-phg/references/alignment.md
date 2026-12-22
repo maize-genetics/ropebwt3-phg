@@ -26,7 +26,8 @@ ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift=pan.k50_s200.lift -t 8 \
   means another assembly's name starts with the reference name (see troubleshooting).
 - Only need the matrix (GRITS)? Add `--no-tsv` and drop the `> sample.tsv`: no per-read table, filtered reads
   are rejected before they are located (6-27% less CPU), `--npy`/`--ps4g` byte-identical. Keep the table when
-  something reads it (per-read status, `--filter-stats`/`--err-stats` columns, read names).
+  something reads it (per-read status, `--filter-stats`/`--err-stats` columns, read names). Status counts
+  only: the log line `rows by status` has them.
 - Hit order: since Dec 2026 hits are ordered by (sequence, position); `--original-hit-order` reproduces
   earlier outputs byte for byte (`docs/refmap-speed.md`).
 - Memory and time: see the measured numbers in `building.md` (about 14-17 GB and ~20 min for a 1x maize

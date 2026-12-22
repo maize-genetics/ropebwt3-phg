@@ -39,7 +39,7 @@ assembly FASTAs ──asmqc-fa──▶ pass list ──build_index.sh──▶ 
 | Build an index from assemblies | `scripts/build_index.sh KEYFILE REF_NAME OUT_PREFIX THREADS` | `references/building.md` |
 | Add assemblies to an index | `scripts/add_assembly.sh OLD_PREFIX NEW_PREFIX REF_NAME KEYFILE THREADS` | `references/building.md` |
 | Check an index | `scripts/check_index.sh INDEX.fmd REF_NAME [LIFT]` | `references/building.md` |
-| Align reads (GRITS or otherwise) | `ropebwt3 refmap --ref-prefix=REF --max-occ=-1 --lift=LIFT ...` | `references/alignment.md` |
+| Align reads (GRITS or otherwise) | `ropebwt3 refmap --ref-prefix=REF --max-occ=-1 --lift=LIFT ...` (add `--no-tsv` when only the npy/PS4G is used) | `references/alignment.md` |
 | Get sequence out of an index | `ropebwt3 isa INDEX.fmd` once, then `ropebwt3 extract ...` | `references/alignment.md` |
 | Something failed or looks wrong | | `references/troubleshooting.md` |
 

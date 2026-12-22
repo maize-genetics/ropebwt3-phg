@@ -57,17 +57,22 @@ is gone (sorted = default, `--original-hit-order`).
 
 ## Measurements
 
-Measured 22 Dec 2026 on cbsubl02 (2 x 32-core AMD EPYC 9355, 2 NUMA nodes), index files in page cache, plain FASTQ/FASTA
+Measured 22 Dec 2026 on a shared server (2 x 32-core AMD EPYC 9355, 2 NUMA nodes), index files in page cache, plain FASTQ/FASTA
 input, standard GRITS refmap options (grape: `-M --bin-size=256 --filter-stats --err-stats` added). The machine was shared
 (load average 35-55 on 64 cores), so wall times are +-10%. CPU-s = user + sys at 16 threads, per million reads.
 
-| input (reads) | develop CPU-s/M | default CPU-s/M | `--no-tsv` | `--sorted-hits` | both | wall t8 dev -> default (s) | t16 | t32 |
-|---|---|---|---|---|---|---|---|---|
-| grape amplicon, simulated (252k, 44.7k distinct) | 815 | 95 | 74 | 84 | 66 | 26.1 -> 3.8 | 14.9 -> 2.4 | 9.1 -> 1.6 |
-| grape skim, real (1 M) | 919 | 359 | 285 | 320 | 265 | 120.6 -> 43.9 | 63.0 -> 24.2 | 35.3 -> 13.0 |
-| Tripsacum T086, real (500k) | 431 | 192 | 141 | 185 | 135 | 30.6 -> 12.5 | 17.7 -> 7.2 | 11.5 -> 4.4 |
-| maize 25-NAM, simulated OUT-HYB (1 M) | 674 | 267 | 238 | 254 | 223 | 89.0 -> 33.5 | 48.1 -> 18.2 | 27.0 -> 10.6 |
-| maize 88-line, same reads (1 M) | 1435 | 476 | 446 | 416 | 403 | 165.7 -> 60.8 | 111.0 -> 33.0 | 60.3 -> 20.1 |
+| input (reads) | develop CPU-s/M | default CPU-s/M | `--no-tsv` | `--original-hit-order` | wall t8 dev -> default (s) | t16 | t32 |
+|---|---|---|---|---|---|---|---|
+| grape amplicon, simulated (252k, 44.7k distinct) | 815 | 83 | 64 | 91 | 26.1 -> 3.3 | 14.9 -> 2.3 | 9.1 -> 1.7 |
+| grape skim, real (1 M) | 919 | 301 | 251 | 337 | 120.6 -> 38.6 | 63.0 -> 20.4 | 35.3 -> 11.7 |
+| Tripsacum T086, real (500k) | 431 | 189 | 135 | 198 | 30.6 -> 12.6 | 17.7 -> 7.3 | 11.5 -> 4.6 |
+| maize 25-NAM, simulated OUT-HYB (1 M) | 674 | 251 | 223 | 270 | 89.0 -> 32.7 | 48.1 -> 17.4 | 27.0 -> 10.2 |
+| maize 88-line, same reads (1 M) | 1435 | 436 | 407 | 488 | 165.7 -> 55.9 | 111.0 -> 31.0 | 60.3 -> 18.1 |
+
+(develop runs were measured at load 37-55, the new default at load 22-37; CPU-s are less sensitive to load than wall
+times.) Default vs develop output: reads changing status grape amplicon 0.107%, grape skim 0.240%, Tripsacum 0.099%,
+maize 25-NAM 0.020%, maize 88 0.056%; PS4G rows only in the develop output 0.23 / 1.62 / 1.34 / 0.65 / 0.64%; npy rows
+9,292 -> 9,306, 545,138 -> 545,089, 140,878 -> 140,881, 556,363 -> 556,451, 629,260 -> 629,269; carrier sets unchanged.
 
 Time per stage of the default (thread-seconds, 16 threads; `--timing`): locate (SA walk) is 55-70% of the work
 (grape skim 253 of 355 s, maize 25-NAM 147 of 261, maize 88 313 of 459, Tripsacum 52 of 91), lift projection
@@ -84,16 +89,16 @@ below.
 Denser suffix-array sample, grape 61-haplotype index, 1 M real skim reads, 16 threads (measured; `ssa -s 6` took
 62 min with 8 threads, 12.5 GB RAM):
 
-| SSA | file | peak RSS | CPU-s (default) | locate thread-s | wall | `--sorted-hits` CPU-s |
+| SSA | file | peak RSS | CPU-s (`--original-hit-order`) | locate thread-s | wall | CPU-s (default) |
 |---|---|---|---|---|---|---|
 | `-s 8` (1/256, as built) | 1.9 GB | 10.8 GB | 342 | 242 | 23.3 s | 312 |
 | `-s 6` (1/64) | 7.5 GB | 16.4 GB | 151 | 50 | 11.3 s | 144 |
 
-A 4x denser sample costs 4x the SSA file (+5.6 GB here; maize 88: 12 -> ~49 GB, the `refmap-speed` README measured
-29 -> 65 GB RSS) and makes locate ~5x and the whole run ~2.3x faster. **The default output depends on the SSA
-sampling** (as in develop: hit order), so a run with another SSA gives slightly different default output (grape:
-0.17% of reads change status); `--sorted-hits` output is byte-identical across `-s`. `-s 7` was not measured
-(inferred: about halfway).
+A 4x denser sample costs 4x the SSA file (+5.6 GB here; maize 88: 12 -> ~49 GB inferred, the `refmap-speed` README
+measured 29 -> 65 GB RSS) and makes locate ~5x and the whole run ~2.2x faster. The default output is byte-identical
+for `-s 8` and `-s 6` (grape 1 M reads, measured), so a denser SSA is now a pure speed/memory choice; with
+`--original-hit-order` the output depends on the sampling (0.17% of reads differ between -s 8 and -s 6). `-s 7` was
+not measured (inferred: about halfway).
 
 ## Recommended settings
 
