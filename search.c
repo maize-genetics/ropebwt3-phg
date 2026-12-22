@@ -141,7 +141,7 @@ typedef struct {
 	int64_t exact_agree_dist;    // EXACT: distance (bp) for an assembly projection to count as agreeing
 	int32_t min_core_len;        // EXACT/PLACED: min exact-match length (read length, or SMEM core on fallback)
 	int32_t filter_early;        // --filter-early: apply --min-core-len / --err-max-events before locating (single-end)
-	int8_t sorted_hits;          // --sorted-hits: locate by joint copy walking, hits in (sequence, position) order
+	int8_t sorted_hits;          // 1 (default): hits in (sequence, position) order, joint copy walking; 0 (--original-hit-order): rb3_ssa_multi()'s order
 	int8_t no_tsv;               // --no-tsv: no per-read table on stdout (implies --filter-early)
 	int8_t filter_stats;         // append per-read filter features as extra TSV columns
 	// refmap --ed-stats / --ed-hist: per-read best edit distance to each assembly (off by default)
@@ -192,6 +192,7 @@ void rb3_mopt_init(rb3_mopt_t *opt)
 	opt->anchor_dist_thresh = 2000; // matches `ropebwt3 lift`'s default anchor stride (-s 2000)
 	opt->support_best = 0, opt->support_tol = 0, opt->support_win = 10000; // chain: default = intersection
 	opt->max_locate = RB3_RM_MAX_ASSEMBLY;
+	opt->sorted_hits = 1;
 	opt->pe_near_win = 100000; // lift projections are 2-20 kb noisy; the ~2.7 kb concordance window dropped true founders
 	opt->paired = 0, opt->pe_mean = 0.0, opt->pe_sd = 0.0; // single-end by default; insert size estimated per batch
 	opt->pe_slack = 2000;  // lift projections are typically within ~2kb (the --anchor-dist-thresh scale)
@@ -475,12 +476,13 @@ static void worker_for_seq(void *data, long i, int tid)
 }
 
 // refmap, whole-read path: RB3_RM_CHUNK reads at a time, so that the backward searches and the locate walks
-// of all of them take turns with prefetch (default rb3_ssa_multi_batch_joint: joint copy walking, then a replay
-// that gives the hits in rb3_ssa_multi()'s order; with --sorted-hits rb3_ssa_multi_set_batch, hits sorted).
+// of all of them take turns with prefetch (default rb3_ssa_multi_set_batch: joint copy walking, hits sorted by
+// (sequence, position); with --original-hit-order rb3_ssa_multi_batch_joint: joint copy walking, then a replay
+// that gives the hits in rb3_ssa_multi()'s order).
 // Each read gets the same hits, in the same order, as from refmap_query(), so every output is the same.
 // Debug switch: environment RB3_NO_BATCH=1, one read at a time (refmap_query()).
 #define RB3_RM_CHUNK 32
-// Debug switch, environment RB3_LOCATE_REPLAY=0: the original walk itself (rb3_ssa_multi_batch) instead of the joint
+// Debug switch (--original-hit-order), environment RB3_LOCATE_REPLAY=0: the original walk itself (rb3_ssa_multi_batch) instead of the joint
 // walk + replay (rb3_ssa_multi_batch_joint); both give the hits of rb3_ssa_multi() in its order.
 static int refmap_replay = 1;
 
@@ -3628,6 +3630,7 @@ static ko_longopt_t long_options[] = {
 	{ "min-core-len",        ko_required_argument, 397 },
 	{ "filter-early",        ko_no_argument,       497 },
 	{ "sorted-hits",         ko_no_argument,       498 },
+	{ "original-hit-order",  ko_no_argument,       495 },
 	{ "timing",              ko_no_argument,       499 },
 	{ "no-tsv",              ko_no_argument,       496 },
 	{ "filter-stats",        ko_no_argument,       398 },
@@ -3813,7 +3816,8 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 396) opt.exact_agree_dist = rb3_parse_num(o.arg);
 		else if (c == 397) opt.min_core_len = atoi(o.arg);
 		else if (c == 497) opt.filter_early = 1;
-		else if (c == 498) opt.sorted_hits = 1;
+		else if (c == 498) opt.sorted_hits = 1; // the default; kept so that older command lines still run
+		else if (c == 495) opt.sorted_hits = 0;
 		else if (c == 499) rm_timing = 1;
 		else if (c == 496) opt.no_tsv = 1, opt.filter_early = 1; // early rejection changes only the table's rows
 		else if (c == 398) opt.filter_stats = 1;
@@ -3955,10 +3959,11 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			                "                    --err-max-events BEFORE they are located and projected (faster). --ps4g/--npy\n"
 			                "                    are unchanged; such rows are FILTERED with no hit list, including reads that\n"
 			                "                    would otherwise have ended UNPLACED\n");
-			fprintf(stderr, "  --sorted-hits     locate all copies of a read together (joint copy walking, faster) with the\n"
-			                "                    hits in (sequence, position) order, independent of the SA sampling. Changes\n"
-			                "                    ties (first reference copy, copy kept per assembly sequence): outputs\n"
-			                "                    differ slightly from the default (sampling-dependent) order\n");
+			fprintf(stderr, "  --original-hit-order  hits in the order the SA sampling gives (refmap before Dec 2026, depends\n"
+			                "                    on `ssa -s`), to reproduce earlier outputs byte for byte. Default: hits in\n"
+			                "                    (sequence, position) order, independent of the SA sampling (ties: first\n"
+			                "                    reference copy, copy kept per assembly sequence, carrier order).\n"
+			                "                    --sorted-hits = the default (accepted for old command lines)\n");
 			fprintf(stderr, "  --timing          print the time spent per refmap stage on stderr at the end (no output change)\n");
 			fprintf(stderr, "  --no-tsv          do not write the per-read table to stdout (only --npy/--ps4g/... files);\n"
 			                "                    implies --filter-early, which leaves --npy/--ps4g unchanged\n");

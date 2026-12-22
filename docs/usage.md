@@ -262,8 +262,11 @@ Speed (see [refmap-speed.md](refmap-speed.md)):
 --no-tsv           no per-read table on stdout (only the --npy/--ps4g files); implies --filter-early
 --filter-early     single-end: reject reads failing --min-core-len/--err-max-events before
                    locating them; npy/PS4G unchanged, table rows of those reads lose their hits
---sorted-hits      joint copy walking with hits in (sequence, position) order: independent of
-                   the SA sampling, but tie-breaks (and so a few placements) differ from the default
+--original-hit-order  hits in the SA-sampling order of refmap before Dec 2026: reproduces earlier
+                   outputs byte for byte. The default orders hits by (sequence, position), so its output
+                   does not depend on `ssa -s`; ties (first reference copy, copy kept per assembly,
+                   carrier order) and so 0.02-0.24% of reads differ from the old order
+--sorted-hits      = the default (accepted for old command lines)
 --timing           time per stage on stderr (no output change)
 
 Deprecated (documented only for migrating old scripts):

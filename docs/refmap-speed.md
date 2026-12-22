@@ -1,17 +1,37 @@
 # `ropebwt3 refmap` speed: what is on by default, what is opt-in
 
 Branch `refmap-speed-integration` = `develop` + the `refmap-speed` work (buckler4, merged with its history) + the
-changes below. **With no new option, every output of every command is byte-identical to `develop`** (refmap TSV,
-npy and its sidecars, PS4G, mem/chain/sw output), for any thread count. Checked on real inputs: grape skim and
-amplicon reads (61-haplotype Vitis index), 1 M maize reads on the 25-NAM and 88-line indexes, Tripsacum (18
-haplotypes), at 1, 8 and 16 threads; and by `make test` (incl. valgrind runs of every new path).
+changes below.
 
-## On by default (output unchanged)
+## Output change: hits in (sequence, position) order by default
+
+**refmap's default output differs slightly from `develop`.** A read's located hits are now ordered by (sequence,
+position) instead of the order the suffix-array sampling gives. The SET of hits is the same; refmap breaks ties by hit
+order (first reference copy of an EXACT read, the copy kept per assembly sequence before lift projection, the order of
+the carrier list), so a few placements change:
+
+- 0.02-0.24% of reads change status (almost all FILTERED <-> PLACED, in both directions; no EXACT or MULTI read
+  changes), 0.6-1.6% of PS4G rows differ, carrier sets never change (measured on grape amplicon and skim, Tripsacum,
+  maize 25-NAM and 88-line inputs; table in the measurements below);
+- the output no longer depends on the SA sampling rate (`ssa -s`): byte-identical across `-s 8` and `-s 6`;
+- GRITS accuracy: 18 simulated maize samples at 0.1x (3 per class), whole-chromosome decode: class means within
+  +-0.023 pp SNP+RefCall and <= 0.002 pp gene-window per event, router call identical in all 18 (noise);
+- **read matrices (npy/PS4G) made before and after this change are not byte-identical**: checksums quoted in downstream
+  docs must be regenerated;
+- `--original-hit-order` gives the old order and reproduces `develop` byte for byte (TSV, npy + sidecars, PS4G) on all
+  five test inputs at 1, 8 and 16 threads, still with every speed-up below (joint walk + exact replay of the old order).
+
+What else follows refmap's hit order: `refmap --paired` (mate rescue picks among the hits; the insert-size estimate
+can change, e.g. the test fixture's P6 now pairs directly), `--ps4g-per-read`, `--ed-stats` is unaffected (own search).
+Unchanged at defaults: `mem`, `sw`, `chain` (they always sorted), `extract`, `asmqc`, `lift`, `build`, `ssa`.
+
+## On by default (output unchanged apart from the hit order above)
 
 | Change | Where | Why it is exact |
 |---|---|---|
 | Reads processed 32 at a time; whole-read backward search of the 32 in turns with prefetch | `worker_for_refmap_chunk`, `refmap_query_interval_batch` (from `refmap-speed`) | each read gets the same interval |
-| Locate: joint copy walking, then an exact **replay** of `rb3_ssa_multi()`'s hit order | `rb3_ssa_multi_batch_joint` (`ssa.c`) | the original loop runs unchanged (same heap, pops, splits, stop); each rank it asks for is answered from a record of the joint walk, which ranked every row the original visits. Debug check `RB3_LOCATE_CHECK=1` |
+| Locate: joint copy walking of all copies of a read, 32 reads in turns (from `refmap-speed`); hits sorted | `rb3_ssa_multi_set_batch` (`ssa.c`) | same hit set as `rb3_ssa_multi()` |
+| `--original-hit-order`: the joint walk, then an exact **replay** of `rb3_ssa_multi()`'s order | `rb3_ssa_multi_batch_joint` (`ssa.c`) | the original loop runs unchanged (same heap, pops, splits, stop); each rank it asks for is answered from a record of the joint walk, which ranked every row the original visits. Debug check `RB3_LOCATE_CHECK=1` |
 | Longest-SMEM fallback (reads without an end-to-end match) without listing shorter SMEMs, 32 reads in turns with prefetch | `rb3_fmd_smem_longest[_batch]` (`fm-index.c`) | same walk with the minimum length raised to best+1; first longest SMEM kept. Debug check `RB3_SMEM_CHECK=1` |
 | Identical reads placed once per batch, result copied | `refmap_dedup`, `worker_for_refmap_dup` | a read's result depends on its sequence only. Off with `--ed-stats`/`--ed-hist`, per-assembly walk, `--kmer` |
 | Lift: 16-kb bucket index per assembly sequence, quickselect median | `lift.c` (from `refmap-speed`) | same anchors searched, same median |
@@ -26,12 +46,14 @@ haplotypes), at 1, 8 and 16 threads; and by `make test` (incl. valgrind runs of 
 |---|---|---|
 | `--no-tsv` | no per-read table on stdout; implies `--filter-early`. npy, sidecars and PS4G byte-identical | 6-27% less CPU (GRITS runs only need the npy) |
 | `--filter-early` | single-end: reads failing `--min-core-len`/`--err-max-events` are rejected before locating. npy/PS4G identical; their table rows are FILTERED with no hit list (also those that would have been UNPLACED) | same as above, keeps the table |
-| `--sorted-hits` | hits ordered by (sequence, position), independent of `ssa -s`; tie-breaks change (first reference copy of an EXACT read, copy kept per assembly sequence, carrier order). 0.02-0.24% of reads change status, 0.2-1.6% of PS4G rows. GRITS accuracy on 18 simulated maize samples at 0.1x: no change beyond noise (mean +0.004 pp SNP+RefCall, +0.001 pp gene-window) | 4-13% less CPU (the default walks jointly too) |
+| `--original-hit-order` | the hit order of `develop` (SA-sampling dependent): byte-identical to `develop` | 4-13% more CPU than the default |
+| `--sorted-hits` | the default (accepted so that older command lines run) | - |
 | `--timing` | none (time per stage on stderr) | - |
 
 Debug environment switches (not options): `RB3_NO_BATCH=1` (read by read), `RB3_LOCATE_REPLAY=0` (original walk in
 turns instead of joint walk + replay), `RB3_NO_DEDUP=1`, `RB3_LOCATE_CHECK=1`, `RB3_SMEM_CHECK=1` (compare with the
-original algorithms, abort on a difference). `RB3_SSA_WALK` of the `refmap-speed` branch is gone (`--sorted-hits`).
+original algorithms, abort on a difference; with `--original-hit-order`). `RB3_SSA_WALK` of the `refmap-speed` branch
+is gone (sorted = default, `--original-hit-order`).
 
 ## Measurements
 

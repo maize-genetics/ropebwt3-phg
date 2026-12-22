@@ -1,9 +1,8 @@
 # refmap speed changes (branch `refmap-speed`)
 
-> **Integrated in branch `refmap-speed-integration`** (see [../refmap-speed.md](../refmap-speed.md)): the default
-> keeps the original hit order, so default output is byte-identical to `develop`; joint copy walking is still used by
-> default, with an exact replay of the original order (`rb3_ssa_multi_batch_joint`). Sorted hits are the opt-in
-> `--sorted-hits`; `RB3_SSA_WALK` is gone. The text below describes the `refmap-speed` branch as it was.
+> **Integrated in branch `refmap-speed-integration`** (see [../refmap-speed.md](../refmap-speed.md)): sorted hits are the
+> default there too; `--original-hit-order` (joint walk + an exact replay of the original order) replaces
+> `RB3_SSA_WALK=old` and reproduces `develop` byte for byte. The text below describes the `refmap-speed` branch as it was.
 
 Placement with `ropebwt3 refmap` is about 3 times faster on this branch with the same index files and the
 same memory (29 GB for maizegdb88, 88 assemblies), and 3 to 4 times with the new `--filter-early` option.
