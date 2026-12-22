@@ -24,9 +24,9 @@ haplotypes), at 1, 8 and 16 threads; and by `make test` (incl. valgrind runs of 
 
 | Option | Effect on output | Gain |
 |---|---|---|
-| `--no-tsv` | no per-read table on stdout; implies `--filter-early`. npy, sidecars and PS4G byte-identical | 10-20% CPU (GRITS runs only need the npy) |
+| `--no-tsv` | no per-read table on stdout; implies `--filter-early`. npy, sidecars and PS4G byte-identical | 6-27% less CPU (GRITS runs only need the npy) |
 | `--filter-early` | single-end: reads failing `--min-core-len`/`--err-max-events` are rejected before locating. npy/PS4G identical; their table rows are FILTERED with no hit list (also those that would have been UNPLACED) | same as above, keeps the table |
-| `--sorted-hits` | hits ordered by (sequence, position), independent of `ssa -s`; tie-breaks change (first reference copy of an EXACT read, copy kept per assembly sequence, carrier order). 0.02-0.24% of reads change status, 0.2-1.6% of PS4G rows. GRITS accuracy on 18 simulated maize samples at 0.1x: no change beyond noise (mean +0.004 pp SNP+RefCall, +0.001 pp gene-window) | 3-13% CPU (the default walks jointly too) |
+| `--sorted-hits` | hits ordered by (sequence, position), independent of `ssa -s`; tie-breaks change (first reference copy of an EXACT read, copy kept per assembly sequence, carrier order). 0.02-0.24% of reads change status, 0.2-1.6% of PS4G rows. GRITS accuracy on 18 simulated maize samples at 0.1x: no change beyond noise (mean +0.004 pp SNP+RefCall, +0.001 pp gene-window) | 4-13% less CPU (the default walks jointly too) |
 | `--timing` | none (time per stage on stderr) | - |
 
 Debug environment switches (not options): `RB3_NO_BATCH=1` (read by read), `RB3_LOCATE_REPLAY=0` (original walk in
