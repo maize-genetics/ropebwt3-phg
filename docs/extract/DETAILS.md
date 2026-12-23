@@ -1,7 +1,6 @@
 # `extract` and `isa`: technical details
 
-The README section [Extracting sequence by coordinate](../../README.md#extract) explains how to use
-`extract`. This page keeps the full technical description: exact coordinate rules, how entry points
+[extract.md](../extract.md) explains how to use `extract`. This page keeps the full technical description: exact coordinate rules, how entry points
 are chosen, how the B73-to-founder projection and end snapping work, the extra `--project-only`
 columns, and the measurements behind the defaults.
 

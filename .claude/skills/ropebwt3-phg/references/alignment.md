@@ -1,7 +1,8 @@
 # Aligning reads and reading sequence out of an index
 
-Full documentation: the repository's `README.md` (sections "Placing a query on a reference genome", "GRITS
-pipeline", "Extracting sequence by coordinate") and `docs/usage.md` (refmap guide, PS4G/npy, `--target-hits`).
+Full documentation in the repository: `docs/refmap.md` (refmap: statuses, PS4G/npy, paired-end, the GRITS option
+set, speed, every option), `docs/chain.md`, `docs/extract.md`, `docs/original-commands.md` (mem, sw and the other
+upstream commands) and `docs/usage.md` (toy walk-through, `--target-hits`).
 `ropebwt3 <command>` with no arguments prints every option.
 
 ## `refmap`: place reads on the reference through the pangenome
@@ -19,7 +20,7 @@ ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift=pan.k50_s200.lift -t 8 \
 - Needs `pan.fmd` with `pan.fmd.ssa` and `pan.fmd.len.gz` beside it, and a lift. `--lift` is required
   (the old `--walk` mode is deprecated).
 - Reads: FASTA or FASTQ, gzipped or not; several files are read one after another. For pairs, `--paired`
-  with `R1 R2` (or one interleaved file): each pair then counts once in the PS4G/npy (README, "Paired-end reads").
+  with `R1 R2` (or one interleaved file): each pair then counts once in the PS4G/npy (`docs/refmap.md`, "Paired-end reads").
 - `--max-occ=-1` drops reads that occur more times than there are assemblies (repeats); it is the main
   precision setting. The log says `auto --max-occ = N (distinct taxa)`.
 - The log also says `X of Y sequences marked as reference`: X should be the reference's contig count. More
@@ -51,7 +52,7 @@ One tab-separated line per read, no header:
 | 11 | insSize | implied inserted size in the carriers (approximate when only part of the read matched) |
 
 Options such as `--report-occ`, `--paired`, `--err-stats`, `--err-cigar` and `--filter-stats` append columns;
-each is described in `ropebwt3 refmap` and the README.
+each is described in `ropebwt3 refmap` and `docs/refmap.md`.
 
 ### Status values (as implemented in `search.c`)
 
@@ -85,8 +86,8 @@ Only EXACT and PLACED reads contribute to `--ps4g`, `--npy` and `--ps4g-per-read
 
 The GRITS founder-imputation model expects one specific refmap flag set, a lift built with `-k 50 -s 200`, and
 an index of exactly the founder panel it was trained on (same assemblies; for the published maize model,
-B73 plus the NAM founders). The flag set is documented in this repository's `README.md`, section "GRITS
-pipeline", step 4. To run GRITS itself, use the GRITS repository (https://github.com/maize-genetics/grits):
+B73 plus the NAM founders). The flag set is documented in this repository's `docs/refmap.md`, section "GRITS" (also
+in the README, section 3). To run GRITS itself, use the GRITS repository (https://github.com/maize-genetics/grits):
 its run guide `docs/run-sample.md` and its `grits-run-sample` skill (`scripts/align_sample.sh`) run this
 alignment with the flags the model was evaluated with, then the windowing and decoding. Prefer that script to
 typing the flags; if the two ever differ, the GRITS repository is the one that matches the model.
@@ -98,8 +99,7 @@ What those flags do, in plain language: `docs/grits-overview.md`. When only the 
 
 `chain` joins a read's exact matches across splice junctions and writes per-read PS4G rows anchored on the
 reference (`--ref-prefix` required; `--lift` adds breakpoint placement for sequence absent from the
-reference). Same `--ps4g` / `--npy` / `--anchor-dist-npy` outputs as refmap. See the README section "RNAseq:
-chaining and PAV placement" and `ropebwt3 chain` for its options.
+reference). Same `--ps4g` / `--npy` / `--anchor-dist-npy` outputs as refmap. See `docs/chain.md` and `ropebwt3 chain` for its options.
 
 ## Upstream search commands
 
@@ -129,7 +129,7 @@ ropebwt3 extract --lift=pan.k50_s200.lift --lift-k=50 --ref-prefix=B73 --project
 - Bad queries are reported on stderr and skipped, with exit status 1; failed lift translations are reported but
   do not change the exit status. With `--lift` the header says where the piece came from.
 - `--lift-k` must be the `-k` the lift was built with (default 100); it only matters for inverted regions.
-- README "Extracting sequence by coordinate" and `docs/extract/DETAILS.md` explain the translation and its
+- `docs/extract.md` and `docs/extract/DETAILS.md` explain the translation and its
   failure codes.
 
 `ropebwt3 get IDX N` (upstream) prints the N-th sequence of the BWT, counting both strands: contig i (0-based,

@@ -2,7 +2,7 @@
 
 > **This is a developer design note.** It records how the error-profile filter works internally, how it was tested and
 > what was measured, and it uses the code's own terms. To *use* the feature, read the plain-language
-> [GRITS overview](../grits-overview.md) and the README instead.
+> [GRITS overview](../grits-overview.md) and [refmap.md](../refmap.md) instead.
 
 **In short:** two optional filters that remove reads likely to be placed in the wrong spot.
 1. The **error filter** counts how many differences a read has against the genome it matched. Sequencing

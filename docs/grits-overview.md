@@ -144,5 +144,6 @@ held-out hybrids 11.2% → 7.9%).
 | Edit filter (counts) | `docs/err-profile/PLAN.md` |
 | Edit filter (no-clip, match fraction, CIGAR) | `docs/edit-match-frac/PLAN.md` |
 | Edit-distance statistics | `docs/ed-stats/PLAN.md` |
-| Extract and isa | README section "Extracting sequence by coordinate" |
-| Everything, as flags | README section "GRITS pipeline" |
+| Extract and isa | [extract.md](extract.md) |
+| Everything, as flags | [refmap.md](refmap.md#grits) (the GRITS set) and [refmap.md](refmap.md#all-options) (every option) |
+| Speed | [refmap-speed.md](refmap-speed.md) |

@@ -29,8 +29,8 @@ to the insertion breakpoints. It brackets the breakpoint and reports the inserte
 but it is slow, no longer the default, and will be removed. It is described below only
 so existing scripts can be migrated.
 
-For reads that should be filtered or paired (the GRITS pipeline), see the README sections
-"Placing a query on a reference genome" and "GRITS pipeline"; this guide covers the basics.
+For reads that should be filtered or paired (the GRITS pipeline), and for every option, see
+[refmap.md](refmap.md); this guide covers the basics.
 
 If the query *is* present in the reference, `refmap` reports its exact
 coordinates (`status = EXACT`) instead. A query occurring more than `--max-occ`
@@ -167,7 +167,7 @@ unrelated       120 UNPLACED    0 .                              .        .     
 | 12 | occ | *(only with `--report-occ`)* raw FM-index occurrence count, i.e. a "copy number" |
 
 Other options (`--paired`, `--err-stats`, `--err-cigar`, `--filter-stats`) append further
-columns; each is described with its option in the README.
+columns; each is described with its option in [refmap.md](refmap.md#the-per-read-table-standard-output).
 
 #### `--report-occ`: copy number, off by default
 
@@ -225,7 +225,7 @@ read_c  151  MULTI   0    .                         .        .      .         . 
 | `ONE_SIDE` | walk only: one flank anchored (the other diverges or is too far) — low precision; `--two-flank` or `--lift` avoids it |
 | `EXACT` | the query occurs in the reference itself; `cL`/`cR` are its coordinates |
 | `MULTI` | the query occurs more than `--max-occ` times (repeat/retro); deliberately not placed |
-| `FILTERED` | rejected by one of the optional read filters (off by default; see the README's GRITS pipeline section); adds nothing to `--ps4g`/`--npy` |
+| `FILTERED` | rejected by one of the optional read filters (off by default; see [refmap.md](refmap.md#grits)); adds nothing to `--ps4g`/`--npy` |
 | `UNPLACED` | the query is in no genome; the walk found no anchor within `--max-walk`; or `--lift` found no confident collinear projection (the NULL slot) |
 
 > **Microhomology.** With real sequence, the inserted bases often share a few
@@ -244,7 +244,7 @@ read_c  151  MULTI   0    .                         .        .      .         . 
 --lift-win=NUM     lift projection window                             [500000]
 --lift-mad=NUM     lift max residual MAD (bp) before returning NULL   [200000]
 --lift-local-win=NUM, --lift-chain-nb=INT, --lift-chain-interp
-                   more precise projection (the GRITS "PLACED fix"; see README)
+                   more precise projection (the GRITS "PLACED fix"; see refmap.md)
 --max-occ=N        drop queries/anchors occurring > N times (MULTI); N<0 = auto (#taxa); 0 = off [0]
 -l INT             min exact-match length: a read with no whole-read match is placed
                    by its longest exact match of at least INT bp                [31]
@@ -280,7 +280,7 @@ Deprecated (documented only for migrating old scripts):
 
 Paired-end input, the read filters, the edit-distance filter and statistics, and
 `--ps4g-per-read`/`--max-locate` are listed by `ropebwt3 refmap` with no arguments and
-explained in the README.
+explained in [refmap.md](refmap.md).
 
 ### `--lift`
 
@@ -294,7 +294,7 @@ repeat/retro reads are flagged `MULTI`.
 
 ### `--kmer` (deprecated)
 
-> **Deprecated.** Use `chain` for multi-seed agreement instead (see the README). Kept here
+> **Deprecated.** Use `chain` for multi-seed agreement instead (see [chain.md](chain.md)). Kept here
 > only for migrating old scripts.
 
 Real reads carry sequencing error, so a 150 bp read rarely matches the index
@@ -360,7 +360,7 @@ contributes the (up to 64) carrier samples used to place it. This is what lets
 the ML model see all haplotypes consistent with a read, not just the one the
 walk happened to report first.
 
-**PS4G (`--ps4g=FILE`).** Writes the [PS4G v2.0 format](../../phg_v2/docs/ps4g_specifications.md):
+**PS4G (`--ps4g=FILE`).** Writes the [PS4G v2.0 format](https://github.com/maize-genetics/phg_v2/blob/main/docs/ps4g_specifications.md):
 a `#gamete` header table (name, index, total supporting-read count) followed by
 `gameteSet  refContig  refPosBinned  count` rows, one per distinct set of
 gametes observed at a binned reference position (`refPosBinned = position /

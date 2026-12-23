@@ -82,5 +82,5 @@ times and memory from the logs, and when something fails, quote the error line a
   and `isa`/`extract`/`get`.
 - `references/troubleshooting.md`: failures seen in practice and how to fix them.
 
-The repository's `README.md` and `docs/` are the primary documentation; if this skill and the binary's own
+The repository's `README.md` and `docs/` (index: `docs/README.md`) are the primary documentation; if this skill and the binary's own
 usage text (`ropebwt3 <command>` with no arguments) disagree, trust the usage text and fix the skill.

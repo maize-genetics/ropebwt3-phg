@@ -2,7 +2,7 @@
 
 > **This is a developer design note.** It records how `--ed-stats` works internally, how it was tested and
 > what was measured, and it uses the code's own terms. To *use* the feature, read the plain-language
-> [GRITS overview](../grits-overview.md) and the README instead.
+> [GRITS overview](../grits-overview.md) and [refmap.md](../refmap.md) instead.
 
 **In short:** for each read, `--ed-stats` reports how many differences (mismatched, inserted or
 deleted bases) separate it from its closest copy in *each* genome of the index. `--ed-hist` summarises
