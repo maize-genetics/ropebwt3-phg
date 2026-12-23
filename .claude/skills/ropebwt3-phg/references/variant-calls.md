@@ -96,5 +96,6 @@ scripts/genic-prescreen/prescreen_from_fasta.sh -r REF.fa -n REF-NAME -l lines.t
   84%. Treat a flag as "be cautious here", not as proof of an error.
 - Report the numbers you measured, and say plainly that results outside maize are not validated.
 
-The full description is in the repository's `docs/asmqc-guide.md` and `scripts/genic-prescreen/README.md`; if this
+The full description is in the repository's `docs/variant-calls.md`, `docs/asmqc-guide.md` and
+`scripts/genic-prescreen/README.md`; if this
 file and the binary's usage text disagree, trust the usage text and fix the skill.

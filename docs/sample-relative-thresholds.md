@@ -1,5 +1,7 @@
 # Sample-number-relative thresholds (audit)
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](refmap.md) (all pages: [docs/README.md](README.md)).
+
 Several caps were hardcoded for a few-founder simulator and silently truncate on a
 real pangenome. They must scale with **N = number of samples/taxa** (distinct name
 prefix before `_`). **Key subtlety:** the FMD holds *both strands*, so a sequence

@@ -7,6 +7,50 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include "rld0.h"
+#include "kthread.h"
+
+/* Index loading with several threads (rld_n_load_threads, set by rb3_set_load_threads()): the large
+ * arrays of a file are read in pieces with pread() in parallel. Same bytes in the same places. */
+int rld_n_load_threads = 1;
+
+typedef struct { int fd; uint64_t off; uint8_t *dst; uint64_t len, piece; int err; } rld_pread_t;
+
+static void rld_pread_worker(void *data, long i, int tid)
+{
+	rld_pread_t *d = (rld_pread_t*)data;
+	uint64_t st = (uint64_t)i * d->piece, n = st + d->piece < d->len? d->piece : d->len - st, got = 0;
+	(void)tid;
+	while (got < n) {
+		ssize_t r = pread(d->fd, d->dst + st + got, n - got, (off_t)(d->off + st + got));
+		if (r <= 0) { d->err = 1; return; }
+		got += (uint64_t)r;
+	}
+}
+
+typedef struct { rld_t *e; int fd; uint64_t off; int err; } rld_blk_read_t;
+
+static void rld_blk_read_worker(void *data, long i, int tid) // one block z[i] of the BWT
+{
+	rld_blk_read_t *d = (rld_blk_read_t*)data;
+	uint64_t n_w = d->e->n_bytes / 8, st = (uint64_t)i * RLD_LSIZE, w = st + RLD_LSIZE < n_w? RLD_LSIZE : n_w - st, got = 0;
+	uint8_t *dst = (uint8_t*)d->e->z[i];
+	(void)tid;
+	while (got < w * 8) {
+		ssize_t r = pread(d->fd, dst + got, w * 8 - got, (off_t)(d->off + st * 8 + got));
+		if (r <= 0) { d->err = 1; return; }
+		got += (uint64_t)r;
+	}
+}
+
+// read len bytes at file offset off into dst, in pieces of 64 MB by n_threads threads; 0 on success
+int rld_pread_mt(int fd, uint64_t off, void *dst, uint64_t len, int n_threads)
+{
+	rld_pread_t d;
+	d.fd = fd, d.off = off, d.dst = (uint8_t*)dst, d.len = len, d.piece = 1ULL<<26, d.err = 0;
+	if (len == 0) return 0;
+	kt_for(n_threads > 0? n_threads : 1, rld_pread_worker, &d, (long)((len + d.piece - 1) / d.piece));
+	return d.err? -1 : 0;
+}
 #ifdef RLD_HAVE_BRE
 #include "bre.h"
 #endif
@@ -308,11 +352,27 @@ rld_t *rld_restore(const char *fn)
 		for (i = 1; i < e->n; ++i)
 			e->z[i] = RLD_CALLOC(uint64_t, RLD_LSIZE);
 	}
-	for (i = 0, k = e->n_bytes / 8; i < e->n - 1; ++i, k -= RLD_LSIZE)
-		fread(e->z[i], 8, RLD_LSIZE, fp);
-	fread(e->z[i], 8, k, fp);
-	e->frame = RLD_MALLOC(uint64_t, e->n_frames * e->asize1);
-	fread(e->frame, 8 * e->asize1, e->n_frames, fp);
+	if (rld_n_load_threads > 1 && fp != stdin) { // the blocks and the frame index by pread(), in parallel
+		uint64_t off = (uint64_t)ftello(fp);
+		int fd = fileno(fp), err = 0;
+		rld_blk_read_t d;
+		d.e = e, d.fd = fd, d.off = off, d.err = 0;
+		kt_for(rld_n_load_threads, rld_blk_read_worker, &d, e->n); // block i: words [i*LSIZE, min((i+1)*LSIZE, n_bytes/8))
+		err |= d.err;
+		off += e->n_bytes / 8 * 8;
+		e->frame = RLD_MALLOC(uint64_t, e->n_frames * e->asize1);
+		err |= rld_pread_mt(fd, off, e->frame, (uint64_t)e->n_frames * e->asize1 * 8, rld_n_load_threads);
+		if (err) {
+			fprintf(stderr, "ERROR: failed to read the BWT from \"%s\"\n", fn);
+			exit(1);
+		}
+	} else {
+		for (i = 0, k = e->n_bytes / 8; i < e->n - 1; ++i, k -= RLD_LSIZE)
+			fread(e->z[i], 8, RLD_LSIZE, fp);
+		fread(e->z[i], 8, k, fp);
+		e->frame = RLD_MALLOC(uint64_t, e->n_frames * e->asize1);
+		fread(e->frame, 8 * e->asize1, e->n_frames, fp);
+	}
 	fclose(fp);
 	n_blks = e->n_bytes * 8 / 64 / e->ssize + 1;
 	e->ibits = ilog2(e->mcnt[0] / n_blks) + RLD_IBITS_PLUS;

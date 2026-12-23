@@ -1,5 +1,7 @@
 # Paired-end reads in ropebwt3 — plan and phase-1 status
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](../refmap.md#paired-end-reads---paired) (all pages: [docs/README.md](../README.md)).
+
 ![workflow](plan_diagram.png)
 
 *Regenerate the diagram (`python3 docs/paired-end/plan_diagram.py`) whenever the stage list changes.*

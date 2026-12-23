@@ -24,6 +24,9 @@ ropebwt3 extract 2>&1 | grep -- '--lift-k'                              # projec
 
 A missing command or option means the checkout is older than the feature: update it and rebuild.
 
+Full documentation in the repository: `docs/build.md` (build, extend, check, every option, measured times) and
+`docs/lift.md`.
+
 ## What an index is
 
 | File | What it is | Made by |

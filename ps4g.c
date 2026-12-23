@@ -5,7 +5,11 @@
 #include "rb3priv.h"
 #include "ps4g.h"
 #include "kseq.h"
+#include "kthread.h"
 KSTREAM_INIT(gzFile, gzread, 16384)
+
+static int ps4g_n_threads = 1;
+void rb3_ps4g_set_threads(int n) { ps4g_n_threads = n > 0? n : 1; } // rb3_ps4g_npy_finalize: rows of the npy in parallel
 
 /*******************
  * gamete table    *
@@ -291,6 +295,61 @@ static int ev_cmp(const void *a, const void *b)
 
 typedef struct { int64_t ref_sid, bin; int32_t goff, glen, count; } row_t; // one unique (ref_sid,bin,gameteSet)
 
+// the npy matrix, NPY_ROW_BLK rows per task: rows are sorted by (ref_sid, bin), so within a block the
+// nearest-anchor search of each gamete continues from the previous row (rb3_lift_nearest_ref_hint)
+#define NPY_ROW_BLK 4096
+typedef struct {
+	const rb3_ps4g_acc_t *acc; const row_t *row; int64_t n_row, cols, label_off, n_g, anchor_thresh;
+	const rb3_lift_ridx_t *ridx; const rb3_bed_t *bed; int npy_binary; int32_t ref_gamete; int32_t *mat;
+} npy_fill_t;
+
+static void npy_fill_worker(void *data, long bi, int tid)
+{
+	const npy_fill_t *d = (const npy_fill_t*)data;
+	int64_t i, st = bi * NPY_ROW_BLK, en = st + NPY_ROW_BLK < d->n_row? st + NPY_ROW_BLK : d->n_row, cols = d->cols, n_g = d->n_g;
+	int64_t *hint = d->ridx? RB3_MALLOC(int64_t, n_g) : 0, cur_sid = -1;
+	int32_t *mat = d->mat;
+	(void)tid;
+	for (i = st; i < en; ++i) {
+		const row_t *rw = &d->row[i];
+		int32_t k, val = d->npy_binary? 1 : (int32_t)rw->count;
+		int32_t gA = -1, gB = -1;
+		int64_t pos = rw->bin * d->acc->bin_size;
+		const int32_t *gset = d->acc->garena + rw->goff; // sorted ascending (rb3_ps4g_acc_add)
+		int32_t m = rw->glen;
+		for (k = 0; k < m; ++k)
+			mat[i * cols + gset[k]] = val;
+		if (d->ridx) {
+			int32_t g;
+			if (rw->ref_sid != cur_sid) { // a new reference sequence: the searches start afresh
+				for (g = 0; g < n_g; ++g) hint[g] = -1;
+				cur_sid = rw->ref_sid;
+			}
+			for (g = 0; g < n_g; ++g) {
+				int in_set, lo = 0, hi = m;
+				int64_t dist; int8_t state;
+				while (lo < hi) { int32_t mid = (lo + hi) >> 1; if (gset[mid] < g) lo = mid + 1; else hi = mid; } // gset is sorted; binary search g
+				in_set = (lo < m && gset[lo] == g);
+				// The reference has no liftover anchors to itself, so distance is
+				// trivially 0 (never a "deletion") -- but state must still reflect
+				// whether THIS row's placement actually carries the reference gamete
+				// (in_set), not be hardcoded to match. A PLACED read lifted onto a
+				// reference coordinate via some OTHER assembly does not thereby
+				// match the reference's own sequence there; only a row that
+				// genuinely supports the reference gamete should read state=1.
+				dist = (g == d->ref_gamete) ? 0 : rb3_lift_nearest_ref_hint(d->ridx, g, rw->ref_sid, pos, &hint[g]);
+				state = rb3_lift_ternary_state(in_set, dist, d->anchor_thresh);
+				mat[i * cols + n_g + g] = state;
+				mat[i * cols + 2 * n_g + g] = (int32_t)dist;
+			}
+		}
+		if (d->bed) bed_lookup(d->bed, rw->ref_sid, pos, &gA, &gB); // diploid training labels, -1 if unlabeled
+		mat[i * cols + d->label_off] = gA;
+		mat[i * cols + d->label_off + 1] = gB;
+	}
+	free(hint);
+}
+
 static void write_npy_header(FILE *fp, int64_t rows, int64_t cols)
 {
 	char dict[256];
@@ -400,37 +459,11 @@ void rb3_ps4g_npy_finalize(rb3_ps4g_acc_t *acc, const rb3_gtab_t *gtab, const rb
 		FILE *fp;
 		char *aux_fn;
 
-		for (i = 0; i < n_row; ++i) {
-			int32_t k, val = npy_binary? 1 : (int32_t)row[i].count;
-			int32_t gA = -1, gB = -1;
-			int64_t pos = row[i].bin * acc->bin_size;
-			const int32_t *gset = acc->garena + row[i].goff; // sorted ascending (rb3_ps4g_acc_add)
-			int32_t m = row[i].glen;
-			for (k = 0; k < m; ++k)
-				mat[i * cols + gset[k]] = val;
-			if (ridx) {
-				int32_t g;
-				for (g = 0; g < n_g; ++g) {
-					int in_set, lo = 0, hi = m;
-					int64_t dist; int8_t state;
-					while (lo < hi) { int32_t mid = (lo + hi) >> 1; if (gset[mid] < g) lo = mid + 1; else hi = mid; } // gset is sorted; binary search g
-					in_set = (lo < m && gset[lo] == g);
-					// The reference has no liftover anchors to itself, so distance is
-					// trivially 0 (never a "deletion") -- but state must still reflect
-					// whether THIS row's placement actually carries the reference gamete
-					// (in_set), not be hardcoded to match. A PLACED read lifted onto a
-					// reference coordinate via some OTHER assembly does not thereby
-					// match the reference's own sequence there; only a row that
-					// genuinely supports the reference gamete should read state=1.
-					dist = (g == ref_gamete) ? 0 : rb3_lift_nearest_ref(ridx, g, row[i].ref_sid, pos);
-					state = rb3_lift_ternary_state(in_set, dist, anchor_thresh);
-					mat[i * cols + n_g + g] = state;
-					mat[i * cols + 2 * n_g + g] = (int32_t)dist;
-				}
-			}
-			if (bed) bed_lookup(bed, row[i].ref_sid, pos, &gA, &gB); // diploid training labels, -1 if unlabeled
-			mat[i * cols + label_off] = gA;
-			mat[i * cols + label_off + 1] = gB;
+		{ // one task per block of rows (see npy_fill_worker); row i is filled exactly as before, by one thread
+			npy_fill_t d;
+			d.acc = acc, d.row = row, d.n_row = n_row, d.cols = cols, d.label_off = label_off, d.n_g = n_g;
+			d.anchor_thresh = anchor_thresh, d.ridx = ridx, d.bed = bed, d.npy_binary = npy_binary, d.ref_gamete = ref_gamete, d.mat = mat;
+			if (n_row > 0) kt_for(ps4g_n_threads, npy_fill_worker, &d, (n_row + NPY_ROW_BLK - 1) / NPY_ROW_BLK);
 		}
 
 		fp = fopen(npy_fn, "wb");

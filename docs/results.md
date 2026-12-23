@@ -1,5 +1,7 @@
 # Results — `refmap`
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](refmap.md) (all pages: [docs/README.md](README.md)).
+
 Outputs from the synthetic locus in `docs/experiments.md` (seed 42), run on the
 optimized build (`make omp=0`). Columns:
 `qname  qlen  status  nCar  carriers  ref  strand  cL  cR  span  ins`.

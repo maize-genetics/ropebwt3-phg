@@ -77,6 +77,7 @@ void rb3_bed_destroy(rb3_bed_t *b);
 // distance 0, diverged (0) otherwise -- never deletion (-1). A
 // companion "<npy>.layout.tsv" sidecar recording the column layout is written
 // alongside the usual .bins.tsv/.gametes.tsv only when ridx is non-NULL.
+void rb3_ps4g_set_threads(int n); // threads for rb3_ps4g_npy_finalize (default 1); output does not depend on it
 void rb3_ps4g_npy_finalize(rb3_ps4g_acc_t *acc, const rb3_gtab_t *gtab, const rb3_sid_t *sid,
 							const rb3_bed_t *bed, int npy_binary,
 							const rb3_lift_ridx_t *ridx, int64_t anchor_thresh, int32_t ref_gamete,

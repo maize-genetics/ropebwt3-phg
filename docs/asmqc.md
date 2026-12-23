@@ -118,6 +118,31 @@ side by side. The ratio is stable across lines, so lines rank the same.
 Do not compare against PHG metrics files produced from other AnchorWave runs: a fresh AnchorWave run on
 B97 gives 22.4 M SNPs where an older metrics CSV for B97 gives 18.9 M.
 
+## Options
+
+`ropebwt3 asmqc --ref-prefix=STR [options] <idx.lift> <idx.fmd.len.gz>` (from `ropebwt3 asmqc` with no arguments).
+The `-k` and `-s` values are not stored in the `.lift`: pass the ones `ropebwt3 lift` was built with.
+
+| Option | Meaning [default] |
+|---|---|
+| `--ref-prefix=STR` | reference taxon [required] |
+| `-k INT` | anchor k-mer length [100] |
+| `-s NUM` | anchor stride on the reference [2000] |
+| `-t INT` | threads [4] |
+| `-h INT` | chaining look-back in anchors [50] |
+| `-n INT` | minimum anchors per chain [3] |
+| `--block-diag NUM` | maximum \|assembly gap − reference gap\| between anchors of one block [10000] |
+| `--max-gap NUM` | maximum gap between blocks of a syntenic chain [3000000] |
+| `--max-gap-off NUM` | the same, for chains to other chromosomes / scaffolds [1000000] |
+| `--min-span NUM` | minimum reference span of a kept chain [1000] |
+| `--chains FILE` | also write every kept chain |
+| `--tight-gap NUM` / `--tight-diag NUM` | collinear-interval limits for the divergence estimate [1000 / 20] |
+
+`asmqc` prints the same option list as `asmqc-fa`; `--variants`, `--gvcf` and `--homology*` only act in
+`asmqc-fa` / `asmqc-idx`. Their full table, with the `asmqc-fa` defaults (`-s 200`, `-t 8`), is in
+[variant-calls.md](variant-calls.md#options). On an 88-assembly maize index, `asmqc` over the lift of all 87
+non-reference assemblies took 7 s (build log).
+
 ## Experimental options (off by default)
 
 Each was tested on Oh43 chr10 against AnchorWave and left off because it did not help; enabled by

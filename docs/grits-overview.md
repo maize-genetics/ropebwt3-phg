@@ -116,6 +116,9 @@ ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 -l 19 --lift=idx.k50s200.lift -t 1
   idx.fmd reads.fq > out.tsv
 ```
 
+GRITS reads only `out.npy`: when nothing uses the per-read table, add `--no-tsv` and drop `> out.tsv` (same npy and
+PS4G, 6-27% less CPU; see [refmap-speed.md](refmap-speed.md)). The log line `rows by status` still gives the read counts.
+
 The four lines of options are: the base settings and outputs; the placement fix (section 1); the preset E read
 filters (section 4); the edit filter (section 3). On simulated maize lines outside the reference panel, this command cut
 the GRITS model's SNP error at 1x coverage by about 20-30% compared with before these changes (for example
@@ -141,5 +144,6 @@ held-out hybrids 11.2% → 7.9%).
 | Edit filter (counts) | `docs/err-profile/PLAN.md` |
 | Edit filter (no-clip, match fraction, CIGAR) | `docs/edit-match-frac/PLAN.md` |
 | Edit-distance statistics | `docs/ed-stats/PLAN.md` |
-| Extract and isa | README section "Extracting sequence by coordinate" |
-| Everything, as flags | README section "GRITS pipeline" |
+| Extract and isa | [extract.md](extract.md) |
+| Everything, as flags | [refmap.md](refmap.md#grits) (the GRITS set) and [refmap.md](refmap.md#all-options) (every option) |
+| Speed | [refmap-speed.md](refmap-speed.md) |

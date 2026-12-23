@@ -1,5 +1,7 @@
 # Handoff — `refmap`
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](refmap.md) (all pages: [docs/README.md](README.md)).
+
 Status: **implemented, tested, builds clean, ASAN-clean.** Merged to `master`
 and published at `maize-genetics/ropebwt3-phg` (a fork of `lh3/ropebwt3`).
 
