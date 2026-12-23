@@ -1,5 +1,7 @@
 # refmap edit mode: no free read ends, match_frac, extended CIGAR
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](../refmap.md#grits) (all pages: [docs/README.md](../README.md)).
+
 ![workflow](plan_diagram.png)
 
 *Hand-authored `plan_diagram.svg` (grey = reused, green = new, purple = modified); regenerate with

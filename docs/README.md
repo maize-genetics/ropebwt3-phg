@@ -12,9 +12,8 @@ Start with the repository [README](../README.md). The pages below go into depth;
 | | [variant-calls.md](variant-calls.md) | SNP/indel gVCFs with `asmqc-fa --gvcf` and `asmqc-idx`, the SNP-run screen, options, accuracy against AnchorWave, cost |
 | | [asmqc-guide.md](asmqc-guide.md) | assembly QC user guide: what it reports, quick start, reading the output, the gVCF format, review workflow, FAQ |
 | | [asmqc.md](asmqc.md) | assembly QC technical reference: method, every column, `asmqc` options, agreement with AnchorWave, experimental switches |
-| 3. Read alignment | [refmap.md](refmap.md) | `refmap`: statuses, output table, PS4G/npy, paired-end, the GRITS option set and what it is worth, speed, accuracy, every option, deprecated modes |
+| 3. Read alignment | [refmap.md](refmap.md) | `refmap`: walk-through on the toy pangenome in [examples/](examples/), statuses, output table, PS4G/npy, paired-end, the GRITS option set and what it is worth, speed, accuracy, every option, deprecated modes |
 | | [grits-overview.md](grits-overview.md) | plain-language summary of the options added for GRITS |
-| | [usage.md](usage.md) | `refmap` walk-through on the toy pangenome in [examples/](examples/) (`sh docs/examples/run.sh`), PS4G/npy, `--target-hits` |
 | | [refmap-speed.md](refmap-speed.md) | refmap speed: hit order, what is on by default, `--no-tsv`, measurements, denser suffix array |
 | | [chain.md](chain.md) | `chain` for RNA-seq: colinear chaining, PAV breakpoint anchoring, ternary block, paired-end, every option |
 | 4. Original commands | [original-commands.md](original-commands.md) | options of `mem`, `sw`, `hapdiv`, `suffix`, `kount`, `get`, `fa2kmer`; paired-end `mem` and `sw` |
@@ -26,10 +25,12 @@ Scripts with their own documentation: [../scripts/genic-prescreen/README.md](../
 [../.claude/skills/ropebwt3-phg/SKILL.md](../.claude/skills/ropebwt3-phg/SKILL.md) (index build, check and extension
 scripts).
 
-## Design notes and measurements (for developers)
+## Design notes and history (background only)
 
-These record how a feature was built, tested and measured, in the code's own terms. They are kept as written at the
-time; where they disagree with the pages above or with `ropebwt3 <command>`, the latter are current.
+The pages in this section and the next are **working notes and history**, not user documentation. They record how a
+feature was planned, built, tested and measured, in the code's own terms, and are kept as written at the time for
+background. Each carries a banner saying so. Option names, defaults and outputs may have changed since: where they
+disagree with the pages above or with `ropebwt3 <command>`, the pages above and the usage text are current.
 
 | Page | Topic |
 |---|---|
@@ -40,7 +41,7 @@ time; where they disagree with the pages above or with `ropebwt3 <command>`, the
 | [refmap-speed/README.md](refmap-speed/README.md) | the original refmap speed branch (now integrated, see refmap-speed.md) |
 | [sample-relative-thresholds.md](sample-relative-thresholds.md) | caps that scale with the number of assemblies |
 
-## History of `refmap` (first version)
+## History of `refmap` (first version, background only)
 
 | Page | Topic |
 |---|---|

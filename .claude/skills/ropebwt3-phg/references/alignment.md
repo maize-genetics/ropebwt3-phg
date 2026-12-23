@@ -2,7 +2,7 @@
 
 Full documentation in the repository: `docs/refmap.md` (refmap: statuses, PS4G/npy, paired-end, the GRITS option
 set, speed, every option), `docs/chain.md`, `docs/extract.md`, `docs/original-commands.md` (mem, sw and the other
-upstream commands) and `docs/usage.md` (toy walk-through, `--target-hits`).
+upstream commands); the toy walk-through and `--target-hits` are in `docs/refmap.md` too.
 `ropebwt3 <command>` with no arguments prints every option.
 
 ## `refmap`: place reads on the reference through the pangenome

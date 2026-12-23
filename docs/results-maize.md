@@ -1,5 +1,7 @@
 # Results — `refmap` maize-pangenome benchmark
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](refmap.md) (all pages: [docs/README.md](README.md)).
+
 Measured runs of the benchmark in [`benchmark-maize.md`](benchmark-maize.md):
 4 NAM founders (B73 ref + B97/Ki3/CML247), one FMD index, **100,000** 150 bp
 reads (25k/line, seed 7), `-t 20`. The scoreboards accumulate one row per variant

@@ -7,10 +7,10 @@ the reference through the lift file. Plain `mem` and `sw` cannot do this, becaus
 in the other genomes.
 
 For GRITS founder imputation, `refmap` writes the read-by-founder matrices the model reads (`--npy`, `--ps4g`). A
-small runnable walk-through with a toy pangenome is in [usage.md](usage.md); the plain-language summary of the
-GRITS options is [grits-overview.md](grits-overview.md).
+small runnable example with a toy pangenome is in [Walk-through](#walk-through-a-toy-pangenome); the plain-language
+summary of the GRITS options is [grits-overview.md](grits-overview.md).
 
-Contents: [Quick start](#quick-start) · [How a read is placed](#how-a-read-is-placed) ·
+Contents: [Quick start](#quick-start) · [Walk-through](#walk-through-a-toy-pangenome) · [How a read is placed](#how-a-read-is-placed) ·
 [Per-read table](#the-per-read-table-standard-output) · [PS4G and npy](#ps4g-and-npy-output) ·
 [Paired-end](#paired-end-reads---paired) · [GRITS](#grits) · [Speed](#speed-and-memory) ·
 [Accuracy](#accuracy) · [All options](#all-options) · [Deprecated](#deprecated)
@@ -32,6 +32,78 @@ ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift=pan.k50_s200.lift -t 16 \
 - At the end the log gives the read counts: `rows by status: N EXACT, N PLACED, N MULTI, N FILTERED, N UNPLACED,
   N ONE_SIDE` (also with `--no-tsv`).
 - Only need the matrices? Add `--no-tsv` and drop `> sample.tsv` (see [Speed](#speed-and-memory)).
+
+## Walk-through: a toy pangenome
+
+[`docs/examples/`](examples/) holds a tiny pangenome where the truth is known. From the repository root, after
+`make`:
+
+```sh
+sh docs/examples/run.sh
+```
+
+**Inputs.** [`pangenome.fa`](examples/pangenome.fa) has seven sequences: the reference `B73_chr1` (= flank `A` +
+flank `B`, 600 bp) and six carriers (`Mo17_chr1`, `CML247_chr1`, `Ki3_chr1`, `Oh43_chr1`, `Tx303_chr1`,
+`B97_chr1`), each = `A` + a 500 bp insertion + `B`. `Ki3_chr1` has a SNP inside the insertion.
+[`queries.fa`](examples/queries.fa) has five queries:
+
+| Query | What it is |
+|---|---|
+| `ins_query` | 150 bp from the middle of the insertion; absent from the reference |
+| `ins_query_rc` | its reverse complement |
+| `ref_query` | spans the `A`\|`B` junction; present in the reference (positions 250-400) |
+| `ins_query_1snp` | `ins_query` with one mismatch (no end-to-end match in any carrier) |
+| `unrelated` | random sequence, in no genome |
+
+The truth: the insertion sits at the `A`|`B` junction, reference coordinate 300, and is 500 bp long.
+
+**What the script runs:**
+
+```sh
+ropebwt3 build -d -o docs/examples/pangenome.fmd docs/examples/pangenome.fa         # 1. BWT
+ropebwt3 ssa -s8 -o docs/examples/pangenome.fmd.ssa docs/examples/pangenome.fmd      # 2. suffix array
+seqtk comp docs/examples/pangenome.fa | cut -f1,2 | gzip > docs/examples/pangenome.fmd.len.gz   # 3. names (the script uses awk)
+# 4. the lift; the toy needs a small k and stride (real genomes: see lift.md)
+ropebwt3 lift --ref-prefix=B73 -k 31 -s 10 -o docs/examples/pangenome.lift docs/examples/pangenome.fmd docs/examples/pangenome.fa
+ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift docs/examples/pangenome.lift docs/examples/pangenome.fmd docs/examples/queries.fa
+# 5. DEPRECATED, for comparison only: the old flank walk
+ropebwt3 refmap --ref-prefix=B73 --walk docs/examples/pangenome.fmd docs/examples/queries.fa
+```
+
+**Output of step 4 (`--lift`)**, carrier lists shortened:
+
+```
+ins_query       150  PLACED    6  Mo17_chr1:+,CML247_chr1:+,...  B73_chr1  +  500  500  0    0
+ins_query_rc    150  PLACED    6  Mo17_chr1:-,CML247_chr1:-,...  B73_chr1  +  500  500  0    0
+ref_query       150  EXACT     0  .                              B73_chr1  +  250  400  150  0
+ins_query_1snp  150  PLACED    6  Mo17_chr1:+,CML247_chr1:+,...  B73_chr1  +  500  500  0    0
+unrelated       120  UNPLACED  0  .                              .         .  .    .    .    .
+```
+
+**Output of step 5 (`--walk`)**, which on a toy this small shows the breakpoint exactly:
+
+```
+ins_query       150  PLACED    6  Mo17_chr1:+,CML247_chr1:+,...  B73_chr1  +  300  300  0    500
+ins_query_rc    150  PLACED    6  Mo17_chr1:-,CML247_chr1:-,...  B73_chr1  -  300  300  0    500
+ref_query       150  EXACT     0  .                              B73_chr1  +  250  400  150  0
+ins_query_1snp  150  PLACED    6  Mo17_chr1:+,CML247_chr1:+,...  B73_chr1  +  300  300  0    575
+unrelated       120  UNPLACED  0  .                              .         .  .    .    .    .
+```
+
+How to read it:
+
+- **`ins_query`** is absent from B73 but found in all six carriers, so it is `PLACED`. The walk puts it at the
+  junction (300) with `span` 0 (a clean insertion point) and `insSize` 500 (the true insertion length). The lift
+  gives one approximate coordinate (`cL = cR`, `insSize` 0): it is built for whole genomes, and on 1,100 bp its
+  window is far larger than the sequences, so treat the toy's lift result as illustrative only.
+- **`ins_query_rc`** gives the same locus; coordinates are strand-aware.
+- **`ref_query`** is in the reference: `EXACT`, with its own coordinates 250-400.
+- **`ins_query_1snp`** matches no carrier end to end, yet is placed through its longest exact core. Its
+  `insSize` (575 in the walk) is then approximate; the location is right.
+- **`unrelated`** is in no genome: `UNPLACED`.
+
+The full captured output, with a column legend and the walk's other modes, is in
+[`examples/refmap.out`](examples/refmap.out).
 
 ## How a read is placed
 
@@ -75,14 +147,31 @@ One tab-separated line per read, no header (unless `--no-tsv`):
 | 5 | carriers | those assemblies with strand, or `.` |
 | 6 | refName | reference contig, full name (e.g. `B73_chr1`), or `.` |
 | 7 | strand | `+` / `-` on the reference |
-| 8-9 | cL, cR | reference coordinates bracketing the read (EXACT: its start and end; PLACED: the projected point, often cL = cR) |
-| 10 | span | cR − cL |
+| 8-9 | cL, cR | reference coordinates bracketing the read (EXACT: its start and end; PLACED: the projected point, often cL = cR; walk: the left and right breakpoints) |
+| 10 | span | cR − cL (0 = a clean insertion point) |
 | 11 | insSize | implied inserted size in the carriers |
 
 Extra trailing columns, in the order the options add them: `--report-occ` (the pangenome-wide FM-index occurrence
 count, a copy-number signal), `--paired` (pair class), `--err-stats` (events, reference span, filter reason; plus
 `match_frac` in edit mode), `--err-cigar` (extended CIGAR), `--filter-stats` (core_len, n_proj, n_chr_agree,
 spread, n_ref_hits, a_proj, a_agree, filter reason).
+
+**Microhomology.** With real sequence the inserted bases often share a few bases with the flanks, so `cL` and
+`cR` can differ by a few bp. That reflects real breakpoint ambiguity, not an error.
+
+**`--report-occ` (copy number).** The extra column is the exact number of places the read's sequence occurs in the
+whole pangenome (reference plus every assembly), before any `--max-occ` or carrier cap. It is the same FM-index
+interval size that drives the `MULTI` cutoff. It is pangenome-wide, not per genome: a locus conserved in many
+founders reports a larger count. A single-copy locus present in one assembly reports 1, and an inverted or
+palindromic repeat reports more, which is real signal. For `MULTI` rows it is the count that caused the rejection;
+in `--kmer` mode it is always 0.
+
+```
+$ ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift=pan.lift --report-occ pan.fmd reads.fq
+read_a  151  PLACED  11   Oh43_chr2:+,CML52_chr2:+,...  B73_chr2  +  207852601  207852601  0    0  11
+read_b  151  EXACT   0    .                             B73_chr7  +  143503881  143504032  151  0  6
+read_c  151  MULTI   0    .                             .         .  .          .          .    .  91
+```
 
 ## PS4G and npy output
 
@@ -103,9 +192,51 @@ spread, n_ref_hits, a_proj, a_agree, filter reason).
   (`-1` = no anchor on this reference sequence), before the two label columns. A non-matching founder within
   `--anchor-dist-thresh` bp (2000) of an anchor is diverged, farther is a deletion. The reference's own column
   always has distance 0, so it is never a deletion. `F.layout.tsv` records the exact column ranges.
-- `--target-hits=NUM` stops after NUM PLACED/EXACT records, to bound a training sample without reading the whole
-  read set. It stops after at least NUM, often a few batches more (1,000,000 requested gave 1,889,145 on a maize run at
-  the default `-K`); a smaller `-K` gives a closer bound. See [usage.md §8](usage.md#8-bounding-the-sample-size---target-hits).
+
+**Gametes.** Every sequence belongs to a *gamete*: the name up to the first `_` (`B73_chr1` -> `B73`), the same rule
+used for the `--max-occ=-1` count. Gametes are numbered 0..N-1 in sorted name order, so indices are stable across
+runs on the same index; the table is the `#gamete` block of the PS4G file and `<npy>.gametes.tsv`.
+
+**Which gametes a read supports.** An EXACT read is reported at one reference position, but every assembly whose
+sequence contains the read (the reference included) is recorded as a gamete at that position. A PLACED read
+contributes its carriers. So the model sees all haplotypes consistent with a read, not only the first one found.
+
+**PS4G.** [PS4G v2.0](https://github.com/maize-genetics/phg_v2/blob/main/docs/ps4g_specifications.md): the
+`#gamete` table (name, index, total supporting reads), then one `gameteSet refContig refPosBinned count` row per
+distinct set of gametes seen in a bin. `refContig` is the contig part of the reference name (`B73_chr1` -> `chr1`),
+split at the first `_`, so `--ref-prefix=B73` and `--ref-prefix=B73_` give the same `chr1`. This lets `refmap`
+feed the PHG imputation pipeline directly instead of going through `mem` -> BED -> `phg convert-bed-to-ps4g`.
+
+**npy.** A standard `.npy` v1.0 file (`numpy.load`, no other dependency) of int32, shape `(rows, gametes + 2)`
+(`3·gametes + 2` with `--anchor-dist-npy`). **A row is one PS4G data row**, one `(contig, bin, gameteSet)`
+observation, not one row per bin. Two gamete sets seen in the same bin get two rows; they are never summed, because
+that would lose which gametes were supported by the same reads. Column *g* is filled only for gametes in the row's
+set: the read count, or 1 with `--npy-binary`. The last two columns are the diploid training labels (gamete index
+of each parent copy, -1 if unlabelled). `<npy>.bins.tsv` gives `row contig bin` (bin start = bin · `--bin-size`; a
+`(contig, bin)` pair can repeat), `<npy>.gametes.tsv` gives `gameteIndex sampleName`.
+
+**Training labels (`--label-bed`).** A BED with sample names as label columns: `chrom start end sampleA [sampleB]`.
+`chrom` matches the stripped reference contig name (as in the PS4G/npy output) or, failing that, a full sequence
+name. One label column means homozygous (both label columns get the same index); a second gives the other parent.
+Bins whose start falls in no region get -1 in both columns and are for inference, not training.
+
+```
+# labels.bed
+chr1   0          20000000   B73  Oh43
+chr1   20000000   40000000   B97
+```
+
+### Bounding the sample size (`--target-hits`)
+
+`--target-hits=NUM` stops reading once `refmap` has written NUM PLACED or EXACT records (the only ones the matrices
+use), so a training sample does not need the whole read set. Records of other statuses seen before the cutoff are
+still reported. The output has **at least** NUM such records and usually more: reading, placing and writing run as
+overlapping batches, so a batch or two can already be committed before the count is seen. With the default `-K`
+(100 Mb of bases per batch) the overshoot is a few batches: on the 25-founder maize index with 16 M reads,
+`--target-hits=1000000 -t 20` stopped at 1,889,145 PLACED + EXACT records. A smaller `-K` gives a tighter bound at
+some cost in speed. If the input runs out first, `refmap` finishes normally (exit 0) and prints `WARNING:
+--target-hits=NUM requested but the input was exhausted after only M PLACED/EXACT records`. The count is cumulative
+over several input files.
 
 ## Paired-end reads (`--paired`)
 
@@ -348,3 +479,15 @@ Superseded and to be removed; listed only so old scripts can be migrated. **Do n
 |---|---|---|
 | `--walk`, `--max-walk=NUM` [5000], `--walk-mode=consensus\|strict\|per-assembly`, `--two-flank`, `--max-bracket=NUM` [0] | flank walking: walk outward through the assemblies until each flank reaches shared sequence; slow (~15x slower than `--lift`) and less precise. `refmap` requires an explicit `--lift` or `--walk` | `--lift` |
 | `--kmer=INT`, `--kmer-step=INT` [15], `--min-agree=INT` [2], `--kmer-cluster=NUM` [2000] | place a read by agreement of its k-mers; no PS4G/npy output | `chain` ([chain.md](chain.md)) |
+
+**`--walk` details.** `--walk-mode` decides what happens when carriers disagree inside a flank: `consensus`
+(default) follows the base most carriers have, so one divergent carrier does not derail the walk; `strict` stops at
+the first disagreement (in the toy example the Ki3 SNP makes `ins_query` `ONE_SIDE`, only `cR` reported);
+`per-assembly` walks each carrier separately and prints one line per carrier. `--max-walk` caps how far each flank
+walks: a read inside an insertion longer than the cap stays `UNPLACED`. `ONE_SIDE` (only one flank anchored) has low
+precision; `--two-flank` drops it. Examples of each mode are in [examples/refmap.out](examples/refmap.out).
+
+**`--kmer` details.** The read is tiled into k-mers (for example `--kmer 75`, with `--lift`), each is projected,
+and the read is placed only where `--min-agree` k-mers agree within `--kmer-cluster` bp. A k-mer containing a
+sequencing error has no exact match and does not vote. It adds four columns: `nVote`, `agree`, `second` (k-mers at
+the runner-up locus) and a calibrated `MAPQ`.

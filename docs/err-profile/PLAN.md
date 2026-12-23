@@ -1,5 +1,7 @@
 # refmap error-profile filter and reference-span cap
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](../refmap.md#grits) (all pages: [docs/README.md](../README.md)).
+
 > **This is a developer design note.** It records how the error-profile filter works internally, how it was tested and
 > what was measured, and it uses the code's own terms. To *use* the feature, read the plain-language
 > [GRITS overview](../grits-overview.md) and [refmap.md](../refmap.md) instead.

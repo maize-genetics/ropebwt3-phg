@@ -1,5 +1,7 @@
 # Benchmark — `refmap` at maize-pangenome scale
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](refmap.md) (all pages: [docs/README.md](README.md)).
+
 The synthetic locus in [`experiments.md`](experiments.md) proves correctness on a
 known breakpoint. This benchmark measures **sensitivity** and **speed** on real
 data: four NAM maize founders indexed together, with 100k synthetic-but-grounded

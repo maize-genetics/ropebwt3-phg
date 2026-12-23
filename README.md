@@ -89,7 +89,7 @@ sequence that it calls deleted ([docs/asmqc.md](docs/asmqc.md#agreement-with-anc
 through the lift), and writes the read-by-founder matrices for GRITS (`--npy`, `--ps4g`). The full page, with
 every option, paired-end mode, the GRITS option set, speed and accuracy: [docs/refmap.md](docs/refmap.md). A
 plain-language summary of the GRITS options: [docs/grits-overview.md](docs/grits-overview.md); a walk-through
-with a toy pangenome: [docs/usage.md](docs/usage.md).
+with a toy pangenome: [docs/refmap.md](docs/refmap.md#walk-through-a-toy-pangenome).
 
 ```sh
 # general use

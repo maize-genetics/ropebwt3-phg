@@ -1,5 +1,7 @@
 # refmap speed changes (branch `refmap-speed`)
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap-speed.md](../refmap-speed.md) (all pages: [docs/README.md](../README.md)).
+
 > **Integrated in branch `refmap-speed-integration`** (see [../refmap-speed.md](../refmap-speed.md)): sorted hits are the
 > default there too; `--original-hit-order` (joint walk + an exact replay of the original order) replaces
 > `RB3_SSA_WALK=old` and reproduces `develop` byte for byte. The text below describes the `refmap-speed` branch as it was.

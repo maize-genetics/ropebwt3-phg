@@ -1,5 +1,7 @@
 # Plan — `refmap`: place a query on a reference genome within a pangenome
 
+> **Design note / history:** kept for background; it may be out of date. The current documentation is [docs/refmap.md](refmap.md) (all pages: [docs/README.md](README.md)).
+
 ## Context / motivation
 
 ropebwt3 indexes many genomes of a species together in one BWT/FM-index. For a
