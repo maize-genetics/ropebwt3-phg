@@ -49,7 +49,7 @@ typedef struct {
 } ext_query_t;
 
 typedef struct {
-	int32_t n_threads, line_width, clamp, project_only, use_mmap, min_support, lift_k;
+	int32_t n_threads, line_width, clamp, project_only, use_mmap, min_support, lift_k, lift_k_set;
 	int32_t snap, snap_flank;
 	int64_t snap_r1, snap_r2;
 	rb3_snap_opt_t sopt;
@@ -814,7 +814,7 @@ int main_extract(int argc, char *argv[])
 		else if (c == 408) opt.local_tol = rb3_parse_num(o.arg);
 		else if (c == 409) opt.min_support = atoi(o.arg);
 		else if (c == 410) opt.clamp = 1;
-		else if (c == 411) opt.lift_k = atoi(o.arg);
+		else if (c == 411) opt.lift_k = atoi(o.arg), opt.lift_k_set = 1;
 		else if (c == 412) opt.snap = 1;
 		else if (c == 413) opt.snap = 0;
 		else if (c == 414) opt.snap_flank = atoi(o.arg);
@@ -907,14 +907,21 @@ int main_extract(int argc, char *argv[])
 	if (opt.lift_fn) {
 		t_load = rb3_realtime();
 		rb3_lift_set_local(opt.local_win, opt.local_tol);
-		ctx.lift = rb3_lift_restore(opt.lift_fn);
+		ctx.lift = rb3_lift_restore_mmap(opt.lift_fn, opt.use_mmap);
 		if (ctx.lift == 0) { fprintf(stderr, "ERROR: failed to load liftover '%s'\n", opt.lift_fn); ret = 1; goto end_extract; }
 		if (rb3_lift_n_seq(ctx.lift) != ctx.sid->n_seq) {
 			fprintf(stderr, "ERROR: liftover covers %ld sequences, .len.gz lists %ld\n", (long)rb3_lift_n_seq(ctx.lift), (long)ctx.sid->n_seq);
 			ret = 1; goto end_extract;
 		}
+		if (rb3_lift_seq_hash(ctx.lift) != 0 && rb3_lift_seq_hash(ctx.lift) != rb3_sid_hash(ctx.sid))
+			fprintf(stderr, "[W::%s] liftover sequence checksum does not match .len.gz; verify they come from the same index build\n", __func__);
+		if (rb3_lift_k(ctx.lift) > 0) {
+			if (!opt.lift_k_set) opt.lift_k = rb3_lift_k(ctx.lift);
+			else if (opt.lift_k != rb3_lift_k(ctx.lift))
+				fprintf(stderr, "[W::%s] --lift-k=%d differs from lift file metadata k=%d\n", __func__, opt.lift_k, rb3_lift_k(ctx.lift));
+		}
 		ctx.gtab = rb3_gtab_build(ctx.sid);
-		ctx.ridx = rb3_lift_ridx_build(ctx.lift, ctx.gtab->sid2g, ctx.gtab->n_gamete);
+		ctx.ridx = rb3_lift_ridx_build_mt(ctx.lift, ctx.gtab->sid2g, ctx.gtab->n_gamete, opt.n_threads);
 		if (opt.to_asm && rb3_gtab_find(ctx.gtab, opt.to_asm) < 0) {
 			fprintf(stderr, "ERROR: --to '%s' is not an assembly in the index\n", opt.to_asm);
 			ret = 1; goto end_extract;

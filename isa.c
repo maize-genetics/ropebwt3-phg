@@ -111,8 +111,9 @@ rb3_isa_t *rb3_isa_from_ssa_file(const char *fn, int64_t n_seq, const int32_t *l
 	rb3_isa_t *isa;
 
 	if ((fp = fopen(fn, "rb")) == 0) return 0;
-	if (fread(magic, 1, 4, fp) != 4 || strncmp(magic, "SSA\1", 4) != 0
+	if (fread(magic, 1, 4, fp) != 4 || strncmp(magic, "SSA", 3) != 0 || (magic[3] != 1 && magic[3] != 2)
 		|| fread(&ss, 4, 1, fp) != 1 || fread(&ms, 4, 1, fp) != 1
+		|| (magic[3] == 2 && fseeko(fp, 4, SEEK_CUR) != 0)
 		|| fread(&m, 8, 1, fp) != 1 || fread(&n_ssa, 8, 1, fp) != 1
 		|| fseeko(fp, (off_t)m * 8, SEEK_CUR) != 0) {
 		fclose(fp);

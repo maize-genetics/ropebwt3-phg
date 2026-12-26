@@ -33,6 +33,9 @@ typedef struct {
 	int64_t m, n_ssa; // m: number of sequences/sentinels; n_ssa: size of the ssa[] array below
 	uint64_t *r2i; // rank -> index, of size m; when you reach a sentinel via backward search, r2i[] tells you the sequence ID in [0,m)
 	uint64_t *ssa; // sampled suffix array; of size n_ssa
+	void *mmap_base; // non-NULL if r2i/ssa are mmap'd
+	size_t mmap_len;
+	int mmap_fd;
 } rb3_ssa_t;
 
 typedef struct {
@@ -84,7 +87,9 @@ void rb3_ssa_multi_set_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa,
 int64_t rb3_ssa_multi_ref(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_t lo, int64_t hi, const uint8_t *is_ref, int64_t max_sa, int64_t max_scan, rb3_pos_t *sa);
 void rb3_ssa_destroy(rb3_ssa_t *sa);
 int rb3_ssa_dump(const rb3_ssa_t *sa, const char *fn);
+int rb3_ssa_dump_v1(const rb3_ssa_t *sa, const char *fn);
 rb3_ssa_t *rb3_ssa_restore(const char *fn);
+rb3_ssa_t *rb3_ssa_restore_mmap(const char *fn, int use_mmap);
 rb3_ssa_t *rb3_ssa_gen(const rb3_fmi_t *f, int ssa_shift, int n_threads);
 
 int rb3_fmi_load_all(rb3_fmi_t *f, const char *fn, int32_t load_flag);

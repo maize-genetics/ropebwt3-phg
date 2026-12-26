@@ -1,6 +1,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "rb3priv.h"
 #include "fm-index.h"
 #include "kalloc.h"
@@ -83,7 +87,13 @@ rb3_ssa_t *rb3_ssa_gen(const rb3_fmi_t *f, int ssa_shift, int n_threads)
 void rb3_ssa_destroy(rb3_ssa_t *sa)
 {
 	if (sa == 0) return;
-	free(sa->r2i); free(sa->ssa); free(sa);
+	if (sa->mmap_base) {
+		munmap(sa->mmap_base, sa->mmap_len);
+		if (sa->mmap_fd >= 0) close(sa->mmap_fd);
+	} else {
+		free(sa->r2i); free(sa->ssa);
+	}
+	free(sa);
 }
 
 /**************
@@ -860,7 +870,7 @@ end_ssa_multi_ref:
  * ssa I/O *
  ***********/
 
-int rb3_ssa_dump(const rb3_ssa_t *sa, const char *fn)
+int rb3_ssa_dump_v1(const rb3_ssa_t *sa, const char *fn)
 {
 	uint32_t y;
 	FILE *fp;
@@ -877,38 +887,97 @@ int rb3_ssa_dump(const rb3_ssa_t *sa, const char *fn)
 	return 0;
 }
 
-rb3_ssa_t *rb3_ssa_restore(const char *fn)
+// SSA\2: 32-byte header so r2i[] and ssa[] start on 8-byte boundaries for zero-copy mmap.
+int rb3_ssa_dump(const rb3_ssa_t *sa, const char *fn)
+{
+	uint32_t y;
+	FILE *fp;
+	fp = fn && strcmp(fn, "-")? fopen(fn, "wb") : fdopen(1, "wb");
+	if (fp == 0) return -1;
+	fwrite("SSA\2", 1, 4, fp);
+	y = sa->ss; fwrite(&y, 4, 1, fp);
+	y = sa->ms; fwrite(&y, 4, 1, fp);
+	y = 0;      fwrite(&y, 4, 1, fp); // flags
+	fwrite(&sa->m, 8, 1, fp);
+	fwrite(&sa->n_ssa, 8, 1, fp);
+	fwrite(sa->r2i, 8, sa->m, fp);
+	fwrite(sa->ssa, 8, sa->n_ssa, fp);
+	fclose(fp);
+	return 0;
+}
+
+rb3_ssa_t *rb3_ssa_restore_mmap(const char *fn, int use_mmap)
 {
 	FILE *fp;
-	uint32_t y;
+	uint32_t y, flags = 0;
 	char magic[4];
+	int ver;
 	rb3_ssa_t *sa;
 
 	fp = fn && strcmp(fn, "-")? fopen(fn, "rb") : fdopen(0, "rb");
 	if (fp == 0) return 0;
-	fread(magic, 1, 4, fp);
-	if (strncmp(magic, "SSA\1", 4) != 0) return 0; // wrong magic
+	if (fread(magic, 1, 4, fp) != 4 || strncmp(magic, "SSA", 3) != 0 || (magic[3] != 1 && magic[3] != 2)) {
+		if (fn && strcmp(fn, "-")) fclose(fp);
+		return 0;
+	}
+	ver = magic[3];
 	sa = RB3_CALLOC(rb3_ssa_t, 1);
-	fread(&y, 4, 1, fp); sa->ss = y;
-	fread(&y, 4, 1, fp); sa->ms = y;
-	fread(&sa->m, 8, 1, fp);
-	fread(&sa->n_ssa, 8, 1, fp);
+	sa->mmap_fd = -1;
+	if (fread(&y, 4, 1, fp) != 1) { free(sa); fclose(fp); return 0; }
+	sa->ss = y;
+	if (fread(&y, 4, 1, fp) != 1) { free(sa); fclose(fp); return 0; }
+	sa->ms = y;
+	if (ver == 2 && fread(&flags, 4, 1, fp) != 1) { free(sa); fclose(fp); return 0; }
+	(void)flags;
+	if (fread(&sa->m, 8, 1, fp) != 1 || fread(&sa->n_ssa, 8, 1, fp) != 1) { free(sa); fclose(fp); return 0; }
+	if (ver == 2 && use_mmap && fp != stdin && fn && strcmp(fn, "-")) {
+		int fd;
+		struct stat st;
+		size_t hdr = 32, need = hdr + (size_t)sa->m * 8 + (size_t)sa->n_ssa * 8;
+		fclose(fp);
+		fd = open(fn, O_RDONLY);
+		if (fd >= 0 && fstat(fd, &st) == 0 && (size_t)st.st_size >= need) {
+			void *mem = mmap(0, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+			if (mem != MAP_FAILED) {
+				sa->mmap_base = mem, sa->mmap_len = (size_t)st.st_size, sa->mmap_fd = fd;
+				sa->r2i = (uint64_t*)((char*)mem + hdr);
+				sa->ssa = (uint64_t*)((char*)mem + hdr + (size_t)sa->m * 8);
+				return sa;
+			}
+		}
+		if (fd >= 0) close(fd);
+		fp = fopen(fn, "rb");
+		if (fp == 0 || fseeko(fp, (off_t)hdr, SEEK_SET) != 0) {
+			if (fp) fclose(fp);
+			free(sa);
+			return 0;
+		}
+	}
 	sa->r2i = RB3_CALLOC(uint64_t, sa->m);
 	sa->ssa = RB3_CALLOC(uint64_t, sa->n_ssa);
 	if (sa->ssa == 0 || sa->r2i == 0) {
 		free(sa->r2i); free(sa->ssa); free(sa);
+		fclose(fp);
 		return 0;
 	}
-	fread(sa->r2i, 8, sa->m, fp);
+	if (fread(sa->r2i, 8, (size_t)sa->m, fp) != (size_t)sa->m) {
+		free(sa->r2i); free(sa->ssa); free(sa); fclose(fp);
+		return 0;
+	}
 	if (rld_n_load_threads > 1 && fp != stdin && fn && strcmp(fn, "-")) { // the large array by pread(), in parallel (rld0.c)
 		if (rld_pread_mt(fileno(fp), (uint64_t)ftello(fp), sa->ssa, (uint64_t)sa->n_ssa * 8, rld_n_load_threads) < 0) {
 			free(sa->r2i); free(sa->ssa); free(sa); fclose(fp);
 			return 0;
 		}
-	} else fread(sa->ssa, 8, sa->n_ssa, fp);
+	} else if (fread(sa->ssa, 8, (size_t)sa->n_ssa, fp) != (size_t)sa->n_ssa) {
+		free(sa->r2i); free(sa->ssa); free(sa); fclose(fp);
+		return 0;
+	}
 	fclose(fp);
 	return sa;
 }
+
+rb3_ssa_t *rb3_ssa_restore(const char *fn) { return rb3_ssa_restore_mmap(fn, 0); }
 
 /*******************
  * main() function *
@@ -916,16 +985,18 @@ rb3_ssa_t *rb3_ssa_restore(const char *fn)
 
 int main_ssa(int argc, char *argv[])
 {
-	int c, n_threads = 4, ssa_shift = 8;
+	int c, n_threads = 4, ssa_shift = 8, v1 = 0;
 	rb3_ssa_t *sa;
 	rb3_fmi_t f;
 	char *fn = 0;
 	ketopt_t o = KETOPT_INIT;
+	static ko_longopt_t lopts[] = { { "v1", ko_no_argument, 301 }, { 0, 0, 0 } };
 
-	while ((c = ketopt(&o, argc, argv, 1, "t:s:o:", 0)) >= 0) {
+	while ((c = ketopt(&o, argc, argv, 1, "t:s:o:", lopts)) >= 0) {
 		if (c == 't') n_threads = atoi(o.arg);
 		else if (c == 's') ssa_shift = atoi(o.arg);
 		else if (c == 'o') fn = o.arg;
+		else if (c == 301) v1 = 1;
 	}
 	if (argc == o.ind) {
 		fprintf(stderr, "Usage: ropebwt3 ssa [options] <in.fmd>\n");
@@ -933,6 +1004,7 @@ int main_ssa(int argc, char *argv[])
 		fprintf(stderr, "  -t INT     number of threads [%d]\n", n_threads);
 		fprintf(stderr, "  -s INT     sample rate one SA per 2**INT bases [%d]\n", ssa_shift);
 		fprintf(stderr, "  -o FILE    output to file [stdout]\n");
+		fprintf(stderr, "  --v1       write legacy SSA\\1 format (not mmap-aligned)\n");
 		return 1;
 	}
 	rb3_fmi_restore(&f, argv[o.ind], 0);
@@ -942,7 +1014,8 @@ int main_ssa(int argc, char *argv[])
 	}
 	sa = rb3_ssa_gen(&f, ssa_shift, n_threads);
 
-	rb3_ssa_dump(sa, fn);
+	if (v1) rb3_ssa_dump_v1(sa, fn);
+	else rb3_ssa_dump(sa, fn);
 	rb3_fmi_free(&f);
 	rb3_ssa_destroy(sa);
 	return 0;

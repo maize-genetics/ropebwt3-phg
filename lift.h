@@ -2,21 +2,28 @@
 #define RB3_LIFT_H
 
 #include <stdint.h>
+#include "io.h" // for rb3_sid_t
 
 // The assembly->reference coordinate liftover (the "second SSA"). Built by
 // `ropebwt3 lift`, consulted by `refmap --lift`. See lift.c for the method.
 typedef struct rb3_lift_s rb3_lift_t;
 
-typedef struct {          // one liftover point (flat build array + per-seq arrays)
-	int64_t cpos;         // assembly forward-strand start
-	int64_t rpos;         // reference forward-strand start
+typedef struct {          // one liftover point (16 bytes; compact, 8-byte aligned for mmap)
+	uint32_t cpos;        // assembly forward-strand start
+	uint32_t rpos;        // reference forward-strand start
 	int32_t csid;         // assembly sequence index (in [0,n_seq))
 	int32_t rsid;         // reference sequence index
 } rb3_liftpt_t;
 
+uint64_t rb3_sid_hash(const rb3_sid_t *sid);
 rb3_lift_t *rb3_lift_restore(const char *fn);
+rb3_lift_t *rb3_lift_restore_mmap(const char *fn, int use_mmap);
 void rb3_lift_destroy(rb3_lift_t *lf);
 int64_t rb3_lift_n_seq(const rb3_lift_t *lf);
+int32_t rb3_lift_k(const rb3_lift_t *lf);           // 0 if loaded from legacy LIFT\1
+int32_t rb3_lift_stride(const rb3_lift_t *lf);      // 0 if loaded from legacy LIFT\1
+uint64_t rb3_lift_seq_hash(const rb3_lift_t *lf);   // 0 if loaded from legacy LIFT\1
+const char *rb3_lift_ref_prefix(const rb3_lift_t *lf); // NULL if legacy LIFT\1
 
 // Read-only view of the liftover points of assembly sequence csid, sorted by cpos.
 // Sets *n to the count; returns NULL (and *n=0) for an out-of-range csid.

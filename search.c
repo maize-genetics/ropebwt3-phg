@@ -145,6 +145,8 @@ typedef struct {
 	int32_t filter_early;        // --filter-early: apply --min-core-len / --err-max-events before locating (single-end)
 	int8_t sorted_hits;          // 1 (default): hits in (sequence, position) order, joint copy walking; 0 (--original-hit-order): rb3_ssa_multi()'s order
 	int8_t no_tsv;               // --no-tsv: no per-read table on stdout (implies --filter-early)
+	int8_t header;               // --header: print tab-separated column header line for refmap/chain stdout
+	int8_t paf;                  // --paf: refmap outputs standard 12-column PAF for EXACT/PLACED reads
 	int8_t filter_stats;         // append per-read filter features as extra TSV columns
 	// refmap --ed-stats / --ed-hist: per-read best edit distance to each assembly (off by default)
 	char *ed_stats_fn;     // --ed-stats: per-read (and per-pair) table; '.npy' suffix = uint8 matrix (NULL = off)
@@ -2069,6 +2071,50 @@ static void refmap_ed_finish(pipeline_t *p)
 	rb3_gtab_destroy(p->ed_gtab);
 }
 
+static void write_refmap_header(const rb3_mopt_t *o, int err_edit)
+{
+	printf("qname\tqlen\tstatus\tnCarrier\tcarriers\trefName\trefStrand\tcL\tcR\trefSpan\tinsSize");
+	if (o->kmer_len > 0) printf("\tnVote\tagree\tsecond\tmapq");
+	if (o->report_occ) printf("\tocc");
+	if (o->err_stats) {
+		printf("\tnEv\tspan\tfilt");
+		if (err_edit) printf("\tmatchFrac");
+	}
+	if (o->err_cigar) printf("\tcigar");
+	if (o->filter_stats) printf("\tcoreLen\tnLproj\tnChrAgree\tspread\tnRefHits\taProj\taAgree\tfFilt");
+	if (o->paired) printf("\tpeClass");
+	putchar('\n');
+}
+
+static void write_refmap_paf(kstring_t *out, const rb3_fmi_t *f, const m_seq_t *s, const refmap_rst_t *r)
+{
+	static const char *status_str[6] = { "UNPLACED", "PLACED", "ONE_SIDE", "EXACT", "MULTI", "FILTERED" };
+	int64_t rlen, st, en, n_match, aln_len;
+	int32_t k;
+	if (r->ref_sid < 0 || (r->status != RB3_RM_EXACT && r->status != RB3_RM_PLACED)) return;
+	rlen = f->sid->len[r->ref_sid];
+	st = r->cL >= 0? r->cL : 0;
+	en = r->cR >= st? r->cR : st;
+	n_match = r->status == RB3_RM_EXACT? r->qlen : (r->n_eq >= 0? r->n_eq : (r->core_len > 0? r->core_len : r->qlen));
+	aln_len = (en > st)? (en - st > r->qlen? en - st : r->qlen) : r->qlen;
+	out->l = 0;
+	write_name(out, s);
+	rb3_sprintf_lite(out, "\t%d\t0\t%d\t%c\t%s\t%ld\t%ld\t%ld\t%ld\t%ld\t%d\tst:Z:%s\tnc:i:%d",
+					 r->qlen, r->qlen, "+-"[r->strand & 1], f->sid->name[r->ref_sid], (long)rlen,
+					 (long)st, (long)en, (long)n_match, (long)aln_len, r->mapq > 0? r->mapq : (r->status == RB3_RM_EXACT? 60 : 30),
+					 status_str[(int)r->status], r->n_assembly);
+	if (r->n_asm_list > 0) {
+		rb3_sprintf_lite(out, "\tas:Z:");
+		for (k = 0; k < r->n_asm_list; ++k) {
+			int64_t sid = r->assemblies[k].sid;
+			rb3_sprintf_lite(out, "%s%s:%c", k? "," : "", f->sid->name[sid>>1], "+-"[sid&1]);
+		}
+	}
+	if (r->occ > 0) rb3_sprintf_lite(out, "\toc:i:%ld", (long)r->occ);
+	if (r->cigar) rb3_sprintf_lite(out, "\tcg:Z:%s", r->cigar);
+	rb3_sprintf_lite(out, "\n");
+}
+
 static void write_refmap(step_t *t)
 {
 	const pipeline_t *p = t->p;
@@ -2082,8 +2128,9 @@ static void write_refmap(step_t *t)
 		if (r->n_sub > 0) { // per-assembly mode: one line per assembly (sub->assemblies borrows r->assemblies)
 			for (k = 0; k < r->n_sub; ++k) {
 				if (!p->opt->no_tsv) {
-					write_refmap1(&out, f, s, &r->sub[k], kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
-					fputs(out.s, stdout);
+					if (p->opt->paf) write_refmap_paf(&out, f, s, &r->sub[k]);
+					else write_refmap1(&out, f, s, &r->sub[k], kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
+					if (out.l > 0) fputs(out.s, stdout);
 				}
 				refmap_rst_accumulate(p->ps4g_acc, &r->sub[k]);
 				write_ps4g_read(p->ps4g_per_read_fp, f, s, &r->sub[k]);
@@ -2093,13 +2140,18 @@ static void write_refmap(step_t *t)
 			free(r->sub);
 		} else {
 			if (!p->opt->no_tsv) {
-				write_refmap1(&out, f, s, r, kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
-				if (t->pe) { // --paired: one extra column, the pair class (MOVED = this mate was rescued)
-					const rb3_pe_res_t *e = &t->pe[j >> 1];
-					out.l--; // drop the newline
-					rb3_sprintf_lite(&out, "\t%s\n", e->cls == RB3_PE_RESC && e->rescued == (j & 1)? "MOVED" : rb3_pe_class_str[(int)e->cls]);
+				if (p->opt->paf) {
+					write_refmap_paf(&out, f, s, r);
+					if (out.l > 0) fputs(out.s, stdout);
+				} else {
+					write_refmap1(&out, f, s, r, kmer, p->opt->report_occ, p->opt->err_stats, p->err_edit, p->opt->err_cigar, p->opt->filter_stats);
+					if (t->pe) { // --paired: one extra column, the pair class (MOVED = this mate was rescued)
+						const rb3_pe_res_t *e = &t->pe[j >> 1];
+						out.l--; // drop the newline
+						rb3_sprintf_lite(&out, "\t%s\n", e->cls == RB3_PE_RESC && e->rescued == (j & 1)? "MOVED" : rb3_pe_class_str[(int)e->cls]);
+					}
+					fputs(out.s, stdout);
 				}
-				fputs(out.s, stdout);
 			}
 			if (t->pe == 0 || t->pe[j >> 1].cls == RB3_PE_DISC) { // single-end, or a discordant mate: its own event
 				refmap_rst_accumulate(p->ps4g_acc, r);
@@ -3641,6 +3693,9 @@ static ko_longopt_t long_options[] = {
 	{ "exact-agree-dist",    ko_required_argument, 396 },
 	{ "min-core-len",        ko_required_argument, 397 },
 	{ "filter-early",        ko_no_argument,       497 },
+	{ "header",              ko_no_argument,       490 },
+	{ "paf",                 ko_no_argument,       491 },
+	{ "preset",              ko_required_argument, 492 },
 	{ "sorted-hits",         ko_no_argument,       498 },
 	{ "original-hit-order",  ko_no_argument,       495 },
 	{ "timing",              ko_no_argument,       499 },
@@ -3675,17 +3730,17 @@ static void usage_anchor_dist(const rb3_mopt_t *opt)
 	fprintf(stderr, "                    non-matching founder reads as diverged rather than deletion [%ld]\n", (long)opt->anchor_dist_thresh);
 }
 
-typedef struct { const char *fn; rb3_lift_t *lf; pthread_t tid; int started; } refmap_lift_pre_t;
+typedef struct { const char *fn; int use_mmap; rb3_lift_t *lf; pthread_t tid; int started; } refmap_lift_pre_t;
 static void *refmap_lift_load_thread(void *data)
 {
 	refmap_lift_pre_t *a = (refmap_lift_pre_t*)data;
-	a->lf = rb3_lift_restore(a->fn);
+	a->lf = rb3_lift_restore_mmap(a->fn, a->use_mmap);
 	return 0;
 }
 
 int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 {
-	refmap_lift_pre_t lift_pre = {0, 0, 0, 0};
+	refmap_lift_pre_t lift_pre = {0, 0, 0, 0, 0};
 	int32_t c, j, is_line = 0, ret, load_flag = 0, no_ssa = 0, ref_gamete = -1; // --anchor-dist-npy: gamete index of the reference genome, -1 if unknown
 	rb3_mopt_t opt;
 	pipeline_t p;
@@ -3828,6 +3883,29 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 396) opt.exact_agree_dist = rb3_parse_num(o.arg);
 		else if (c == 397) opt.min_core_len = atoi(o.arg);
 		else if (c == 497) opt.filter_early = 1;
+		else if (c == 490) opt.header = 1;
+		else if (c == 491) opt.paf = 1;
+		else if (c == 492) {
+			if (strcmp(o.arg, "grits") == 0) {
+				opt.max_occ = -1;
+				opt.min_len = 19;
+				opt.anchor_dist_npy = 1;
+				opt.anchor_dist_thresh = 2000;
+				lift_local_win_opt = 20000;
+				lift_chain_nb_opt = 3;
+				lift_chain_interp_opt = 1;
+				opt.placed_min_chr_agree = 1.0;
+				opt.exact_min_asm_agree = 1.0;
+				opt.exact_max_ref_hits = 1;
+				opt.placed_max_spread = 1000000;
+				opt.min_core_len = 100;
+				opt.err_noclip = 1;
+				opt.err_max_ev = 1;
+			} else {
+				fprintf(stderr, "ERROR: unknown --preset '%s' (supported: grits)\n", o.arg);
+				return 1;
+			}
+		}
 		else if (c == 498) opt.sorted_hits = 1; // the default; kept so that older command lines still run
 		else if (c == 495) opt.sorted_hits = 0;
 		else if (c == 499) rm_timing = 1;
@@ -3916,6 +3994,10 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			fprintf(stderr, "  --bin-size=NUM    PS4G/npy reference position bin size in bp [%ld]\n", (long)opt.bin_size);
 			fprintf(stderr, "  --npy-binary      npy: write presence (1) instead of read counts\n");
 			fprintf(stderr, "  --target-hits=NUM stop once NUM PLACED/EXACT records are written (0 = off, read everything) [%ld]\n", (long)opt.target_hits);
+			fprintf(stderr, "  --no-tsv          suppress per-read table on stdout (implies --filter-early)\n");
+			fprintf(stderr, "  --header          print column header line for TSV output\n");
+			fprintf(stderr, "  --paf             emit standard 12-column PAF for EXACT/PLACED reads\n");
+			fprintf(stderr, "  --preset=STR      apply recommended option bundle (grits); later flags override\n");
 			fprintf(stderr, "  --report-occ      append the raw FM-index interval size (occurrence count) as an extra\n");
 			fprintf(stderr, "                    trailing column (0 = off, opt-in; pangenome-wide -- counts exact matches\n");
 			fprintf(stderr, "                    to the reference + all assemblies together, not per-genome; 0 for --kmer mode)\n");
@@ -4158,7 +4240,8 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 	{ // the liftover file is read by its own thread while the index loads; the index arrays by -t threads
 		RM_TSTART(t0);
 		if (opt.lift_fn && (opt.algo == RB3_SA_REFMAP || opt.algo == RB3_SA_CHAIN))
-			lift_pre.fn = opt.lift_fn, lift_pre.started = pthread_create(&lift_pre.tid, 0, refmap_lift_load_thread, &lift_pre) == 0;
+			lift_pre.fn = opt.lift_fn, lift_pre.use_mmap = (load_flag & RB3_LOAD_MMAP) != 0,
+			lift_pre.started = pthread_create(&lift_pre.tid, 0, refmap_lift_load_thread, &lift_pre) == 0;
 		rld_n_load_threads = opt.n_threads > 1? opt.n_threads : 1;
 		ret = rb3_fmi_load_all(&p.fmi, argv[o.ind], load_flag);
 		rld_n_load_threads = 1;
@@ -4257,13 +4340,15 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 			rb3_lift_set_chain(lift_chain_nb_opt, lift_chain_interp_opt);
 			RM_TSTART(t0);
 			if (lift_pre.started) pthread_join(lift_pre.tid, 0), lift_pre.started = 0, p.lift = lift_pre.lf;
-			else p.lift = rb3_lift_restore(opt.lift_fn);
+			else p.lift = rb3_lift_restore_mmap(opt.lift_fn, load_flag & RB3_LOAD_MMAP);
 			RM_TADD(RM_T_LOAD, t0);
 			if (p.lift == 0) {
 				if (rb3_verbose >= 1) fprintf(stderr, "ERROR: failed to load liftover '%s'\n", opt.lift_fn);
 				free(p.is_ref);
 				return 1;
 			}
+			if (rb3_lift_seq_hash(p.lift) != 0 && rb3_lift_seq_hash(p.lift) != rb3_sid_hash(p.fmi.sid))
+				fprintf(stderr, "[W::%s] liftover sequence checksum does not match .len.gz; verify they come from the same index build\n", __func__);
 			if (rb3_verbose >= 3)
 				fprintf(stderr, "[M::%s] loaded liftover over %ld sequences\n", __func__, (long)rb3_lift_n_seq(p.lift));
 		}
@@ -4370,7 +4455,18 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		}
 		if (opt.ed_hist_fn) p.ed_hist = rb3_edhist_init(p.ed_gtab->n_gamete, opt.ed_cap);
 	}
+	if (opt.err_max_ev != -1 || opt.err_hist_fn || opt.err_stats || opt.err_noclip || opt.err_clip_rej || opt.err_cigar || opt.min_match_frac > 0.0)
+		p.err_on = 1;
 	p.err_edit = (opt.err_noclip || opt.err_clip_rej || opt.err_cigar || opt.min_match_frac > 0.0);
+	if (opt.header && !opt.no_tsv && !opt.paf) {
+		if (opt.algo == RB3_SA_REFMAP) write_refmap_header(&opt, p.err_edit);
+		else if (opt.algo == RB3_SA_CHAIN) {
+			printf("qname\trefContig\trefPos\tgameteSet");
+			if (opt.lift_fn) printf("\tpavClass");
+			if (opt.paired) printf("\tpeClass");
+			putchar('\n');
+		}
+	}
 	p.err_on = (opt.err_max_ev != -1 || opt.err_hist_fn || opt.err_stats || p.err_edit);
 	p.err_cut = opt.err_max_ev >= 0? opt.err_max_ev : -1;
 	memset(p.err_nfilt, 0, sizeof(p.err_nfilt));

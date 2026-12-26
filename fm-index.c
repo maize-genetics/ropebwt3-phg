@@ -743,7 +743,7 @@ int rb3_fmi_load_all(rb3_fmi_t *f, const char *fn, int32_t load_flag)
 		strcat(strcpy(buf, fn), ".ssa");
 		if ((fp = fopen(buf, "r")) != 0) {
 			fclose(fp);
-			f->ssa = rb3_ssa_restore(buf);
+			f->ssa = rb3_ssa_restore_mmap(buf, load_flag&RB3_LOAD_MMAP);
 			if (f->ssa == 0) {
 				if (rb3_verbose >= 1)
 					fprintf(stderr, "ERROR: failed to load sampled suffix array from file \"%s\"\n", buf);

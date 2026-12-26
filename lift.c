@@ -22,6 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "fm-index.h"
 #include "io.h"
 #include "rb3priv.h"
@@ -35,11 +39,32 @@ struct rb3_lift_s {
 	int64_t *off;         // off[sid]..off[sid+1] is the point range for assembly sid
 	rb3_liftpt_t *pt;     // all points, sorted by (csid, cpos)
 	int64_t n_pt;
+	int32_t k, stride;    // LIFT\2 metadata (0 for LIFT\1)
+	uint64_t seq_hash;    // LIFT\2 sequence table checksum (0 for LIFT\1)
+	char *ref_prefix;     // LIFT\2 reference prefix (NULL for LIFT\1)
+	void *mmap_base;      // non-NULL if off/pt are mmap'd
+	size_t mmap_len;
+	int mmap_fd;
 	// bucket index, built at load: for assembly sid, bk[bk_off[sid] + b] is the first point with
 	// cpos >= b << LIFT_BK_BITS (b in [0, n]) and bk[bk_off[sid] + n + 1 - 1] ... the last entry is off[sid+1].
 	// A binary search for a position then starts inside one bucket instead of the whole sequence.
 	int64_t *bk, *bk_off;
 };
+
+uint64_t rb3_sid_hash(const rb3_sid_t *sid)
+{
+	uint64_t h = 14695981039346656037ULL;
+	int64_t i;
+	const unsigned char *p;
+	if (sid == 0) return 0;
+	for (i = 0; i < sid->n_seq; ++i) {
+		uint32_t len = (uint32_t)sid->len[i];
+		for (p = (const unsigned char*)sid->name[i]; *p; ++p) { h ^= *p; h *= 1099511628211ULL; }
+		h ^= 0xff; h *= 1099511628211ULL;
+		h ^= len; h *= 1099511628211ULL;
+	}
+	return h? h : 1;
+}
 
 #define LIFT_BK_BITS 14
 
@@ -162,9 +187,9 @@ static void lift_worker(void *data, long bi, int tid)
 				if (b->is_ref[sx]) continue;
 				Kgrow(0, rb3_liftpt_t, b->buf[tid], b->bn[tid], b->bm[tid]);
 				b->buf[tid][b->bn[tid]].csid = (int32_t)sx;
-				b->buf[tid][b->bn[tid]].cpos = lift_fwd(f->sid, sid, pos[m][r].pos, k);
+				b->buf[tid][b->bn[tid]].cpos = (uint32_t)lift_fwd(f->sid, sid, pos[m][r].pos, k);
 				b->buf[tid][b->bn[tid]].rsid = (int32_t)ref_sid;
-				b->buf[tid][b->bn[tid]].rpos = ref_pos;
+				b->buf[tid][b->bn[tid]].rpos = (uint32_t)ref_pos;
 				b->bn[tid]++;
 			}
 		}
@@ -212,45 +237,176 @@ static rb3_lift_t *lift_builder_finalize(lift_builder_t *b)
 void rb3_lift_destroy(rb3_lift_t *lf)
 {
 	if (lf == 0) return;
-	free(lf->pt); free(lf->off); free(lf->bk); free(lf->bk_off); free(lf);
+	if (lf->mmap_base) {
+		munmap(lf->mmap_base, lf->mmap_len);
+		if (lf->mmap_fd >= 0) close(lf->mmap_fd);
+	} else {
+		free(lf->pt);
+		free(lf->off);
+	}
+	free(lf->ref_prefix);
+	free(lf->bk); free(lf->bk_off); free(lf);
 }
 
 /* ---- serialize --------------------------------------------------------- */
 
+// LIFT\2: 8-byte aligned header + 16-byte rb3_liftpt_t records (33% smaller than LIFT\1, zero-copy mmap).
+// Layout:
+//   magic[8]        = "LIFT\2\0\0\0"
+//   n_seq, n_pt     = int64_t[2]
+//   k, stride       = int32_t[2]
+//   ref_prefix_len  = int32_t
+//   flags           = int32_t (0)
+//   seq_hash        = uint64_t
+//   ref_prefix_pad  = zero-padded to 8-byte boundary
+//   off[n_seq + 1]  = int64_t[]
+//   pt[n_pt]        = rb3_liftpt_t[] (16 bytes each)
 int rb3_lift_dump(const rb3_lift_t *lf, const char *fn)
 {
 	FILE *fp = fn && strcmp(fn, "-")? fopen(fn, "wb") : stdout;
+	char magic[8] = { 'L', 'I', 'F', 'T', 2, 0, 0, 0 };
+	int32_t hdr32[4];
+	int32_t plen = lf->ref_prefix? (int32_t)strlen(lf->ref_prefix) : 0;
+	int32_t ppad = (plen + 7) & ~7;
+	uint64_t sh = lf->seq_hash;
 	if (fp == 0) return -1;
-	fwrite("LIFT\1", 1, 5, fp);
+	hdr32[0] = lf->k, hdr32[1] = lf->stride, hdr32[2] = plen, hdr32[3] = 0;
+	fwrite(magic, 1, 8, fp);
 	fwrite(&lf->n_seq, 8, 1, fp);
 	fwrite(&lf->n_pt, 8, 1, fp);
-	fwrite(lf->off, 8, lf->n_seq + 1, fp);
-	fwrite(lf->pt, sizeof(rb3_liftpt_t), lf->n_pt, fp);
+	fwrite(hdr32, 4, 4, fp);
+	fwrite(&sh, 8, 1, fp);
+	if (ppad > 0) {
+		char *pbuf = RB3_CALLOC(char, ppad);
+		if (plen > 0) memcpy(pbuf, lf->ref_prefix, (size_t)plen);
+		fwrite(pbuf, 1, (size_t)ppad, fp);
+		free(pbuf);
+	}
+	fwrite(lf->off, 8, (size_t)(lf->n_seq + 1), fp);
+	fwrite(lf->pt, sizeof(rb3_liftpt_t), (size_t)lf->n_pt, fp);
 	if (fp != stdout) fclose(fp);
 	return 0;
 }
 
-rb3_lift_t *rb3_lift_restore(const char *fn)
+typedef struct { int64_t cpos, rpos; int32_t csid, rsid; } liftpt_v1_t;
+
+rb3_lift_t *rb3_lift_restore_mmap(const char *fn, int use_mmap)
 {
 	FILE *fp = fn && strcmp(fn, "-")? fopen(fn, "rb") : stdin;
-	char magic[5];
+	char magic[8];
 	rb3_lift_t *lf;
 	if (fp == 0) return 0;
-	if (fread(magic, 1, 5, fp) != 5 || strncmp(magic, "LIFT\1", 5) != 0) { if (fp != stdin) fclose(fp); return 0; }
-	lf = RB3_CALLOC(rb3_lift_t, 1);
-	if (fread(&lf->n_seq, 8, 1, fp) != 1 || fread(&lf->n_pt, 8, 1, fp) != 1) { free(lf); if (fp != stdin) fclose(fp); return 0; }
-	lf->off = RB3_MALLOC(int64_t, lf->n_seq + 1);
-	lf->pt = RB3_MALLOC(rb3_liftpt_t, lf->n_pt);
-	if (fread(lf->off, 8, lf->n_seq + 1, fp) != (size_t)(lf->n_seq + 1) ||
-		fread(lf->pt, sizeof(rb3_liftpt_t), lf->n_pt, fp) != (size_t)lf->n_pt) {
-		rb3_lift_destroy(lf); if (fp != stdin) fclose(fp); return 0;
+	if (fread(magic, 1, 5, fp) != 5 || strncmp(magic, "LIFT", 4) != 0) {
+		if (fp != stdin) fclose(fp);
+		return 0;
 	}
+	lf = RB3_CALLOC(rb3_lift_t, 1);
+	lf->mmap_fd = -1;
+	if (magic[4] == 1) { // legacy LIFT\1 (24-byte records)
+		int64_t rem, i;
+		const int64_t CH = 65536;
+		liftpt_v1_t *buf;
+		if (fread(&lf->n_seq, 8, 1, fp) != 1 || fread(&lf->n_pt, 8, 1, fp) != 1) {
+			free(lf); if (fp != stdin) fclose(fp); return 0;
+		}
+		lf->off = RB3_MALLOC(int64_t, lf->n_seq + 1);
+		lf->pt = RB3_MALLOC(rb3_liftpt_t, lf->n_pt > 0? lf->n_pt : 1);
+		if (fread(lf->off, 8, (size_t)(lf->n_seq + 1), fp) != (size_t)(lf->n_seq + 1)) {
+			rb3_lift_destroy(lf); if (fp != stdin) fclose(fp); return 0;
+		}
+		buf = RB3_MALLOC(liftpt_v1_t, CH);
+		for (i = 0, rem = lf->n_pt; rem > 0; ) {
+			size_t ask = rem < CH? (size_t)rem : (size_t)CH, got, j;
+			got = fread(buf, sizeof(liftpt_v1_t), ask, fp);
+			if (got != ask) { free(buf); rb3_lift_destroy(lf); if (fp != stdin) fclose(fp); return 0; }
+			for (j = 0; j < got; ++j, ++i) {
+				lf->pt[i].cpos = (uint32_t)buf[j].cpos;
+				lf->pt[i].rpos = (uint32_t)buf[j].rpos;
+				lf->pt[i].csid = buf[j].csid;
+				lf->pt[i].rsid = buf[j].rsid;
+			}
+			rem -= (int64_t)got;
+		}
+		free(buf);
+		if (fp != stdin) fclose(fp);
+		lift_bucket_index(lf);
+		return lf;
+	} else if (magic[4] == 2) { // LIFT\2 (16-byte records, 8-byte aligned for mmap)
+		int32_t hdr32[4], ppad;
+		size_t data_off;
+		if (fread(magic + 5, 1, 3, fp) != 3 ||
+			fread(&lf->n_seq, 8, 1, fp) != 1 || fread(&lf->n_pt, 8, 1, fp) != 1 ||
+			fread(hdr32, 4, 4, fp) != 4 || fread(&lf->seq_hash, 8, 1, fp) != 1) {
+			free(lf); if (fp != stdin) fclose(fp); return 0;
+		}
+		lf->k = hdr32[0], lf->stride = hdr32[1];
+		ppad = (hdr32[2] + 7) & ~7;
+		if (hdr32[2] < 0 || hdr32[2] > 4096) { free(lf); if (fp != stdin) fclose(fp); return 0; }
+		if (ppad > 0) {
+			char *pbuf = RB3_CALLOC(char, ppad + 1);
+			if (fread(pbuf, 1, (size_t)ppad, fp) != (size_t)ppad) {
+				free(pbuf); free(lf); if (fp != stdin) fclose(fp); return 0;
+			}
+			if (hdr32[2] > 0) {
+				pbuf[hdr32[2]] = 0;
+				lf->ref_prefix = pbuf;
+			} else free(pbuf);
+		}
+		data_off = 48 + (size_t)ppad;
+		if (use_mmap && fp != stdin && fn && strcmp(fn, "-")) {
+			int fd;
+			struct stat st;
+			size_t need = data_off + (size_t)(lf->n_seq + 1) * 8 + (size_t)lf->n_pt * sizeof(rb3_liftpt_t);
+			fclose(fp);
+			fd = open(fn, O_RDONLY);
+			if (fd >= 0 && fstat(fd, &st) == 0 && (size_t)st.st_size >= need) {
+				void *mem = mmap(0, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+				if (mem != MAP_FAILED) {
+					lf->mmap_base = mem, lf->mmap_len = (size_t)st.st_size, lf->mmap_fd = fd;
+					lf->off = (int64_t*)((char*)mem + data_off);
+					lf->pt = (rb3_liftpt_t*)((char*)mem + data_off + (size_t)(lf->n_seq + 1) * 8);
+					lift_bucket_index(lf);
+					return lf;
+				}
+			}
+			if (fd >= 0) close(fd);
+			fp = fopen(fn, "rb");
+			if (fp == 0 || fseeko(fp, (off_t)data_off, SEEK_SET) != 0) {
+				if (fp) fclose(fp);
+				rb3_lift_destroy(lf);
+				return 0;
+			}
+		}
+		lf->off = RB3_MALLOC(int64_t, lf->n_seq + 1);
+		lf->pt = RB3_MALLOC(rb3_liftpt_t, lf->n_pt > 0? lf->n_pt : 1);
+		if (fread(lf->off, 8, (size_t)(lf->n_seq + 1), fp) != (size_t)(lf->n_seq + 1)) {
+			rb3_lift_destroy(lf); if (fp != stdin) fclose(fp); return 0;
+		}
+		if (lf->n_pt > 0) {
+			if (rld_n_load_threads > 1 && fp != stdin && fn && strcmp(fn, "-")) {
+				if (rld_pread_mt(fileno(fp), (uint64_t)ftello(fp), lf->pt, (uint64_t)lf->n_pt * sizeof(rb3_liftpt_t), rld_n_load_threads) < 0) {
+					rb3_lift_destroy(lf); fclose(fp); return 0;
+				}
+			} else if (fread(lf->pt, sizeof(rb3_liftpt_t), (size_t)lf->n_pt, fp) != (size_t)lf->n_pt) {
+				rb3_lift_destroy(lf); if (fp != stdin) fclose(fp); return 0;
+			}
+		}
+		if (fp != stdin) fclose(fp);
+		lift_bucket_index(lf);
+		return lf;
+	}
+	free(lf);
 	if (fp != stdin) fclose(fp);
-	lift_bucket_index(lf);
-	return lf;
+	return 0;
 }
 
+rb3_lift_t *rb3_lift_restore(const char *fn) { return rb3_lift_restore_mmap(fn, 0); }
+
 int64_t rb3_lift_n_seq(const rb3_lift_t *lf) { return lf ? lf->n_seq : 0; }
+int32_t rb3_lift_k(const rb3_lift_t *lf) { return lf ? lf->k : 0; }
+int32_t rb3_lift_stride(const rb3_lift_t *lf) { return lf ? lf->stride : 0; }
+uint64_t rb3_lift_seq_hash(const rb3_lift_t *lf) { return lf ? lf->seq_hash : 0; }
+const char *rb3_lift_ref_prefix(const rb3_lift_t *lf) { return lf ? lf->ref_prefix : 0; }
 
 const rb3_liftpt_t *rb3_lift_seq_points(const rb3_lift_t *lf, int64_t csid, int64_t *n)
 {
@@ -909,6 +1065,7 @@ int main_lift(int argc, char *argv[])
 		rb3_seq_close(fp);
 	}
 	lf = lift_builder_finalize(bld);
+	lf->k = k, lf->stride = stride, lf->seq_hash = rb3_sid_hash(f.sid), lf->ref_prefix = rb3_strdup(ref_prefix);
 	rb3_lift_dump(lf, out);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s] wrote liftover: %ld points over %ld sequences to %s\n",

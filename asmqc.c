@@ -2028,7 +2028,7 @@ int main_asmqc(int argc, char *argv[])
 	ketopt_t o = KETOPT_INIT;
 	qc_opt_t opt;
 	char *ref_prefix = 0;
-	int32_t c, n_threads = 4, ret;
+	int32_t c, n_threads = 4, ret, k_set = 0, s_set = 0;
 	int64_t sx;
 	rb3_lift_t *lf;
 	rb3_sid_t *sid;
@@ -2036,16 +2036,21 @@ int main_asmqc(int argc, char *argv[])
 	int64_t *sn;
 
 	qc_opt_init(&opt);
-	while ((c = ketopt(&o, argc, argv, 1, "k:s:t:h:n:", qc_long_options)) >= 0)
+	while ((c = ketopt(&o, argc, argv, 1, "k:s:t:h:n:", qc_long_options)) >= 0) {
+		if (c == 'k') k_set = 1;
+		else if (c == 's') s_set = 1;
 		qc_opt_parse1(&opt, c, o.arg, &n_threads, &ref_prefix);
+	}
 	if (argc - o.ind < 2 || ref_prefix == 0) {
 		fprintf(stderr, "Usage: ropebwt3 asmqc --ref-prefix=STR [options] <idx.lift> <idx.fmd.len.gz>\n");
-		fprintf(stderr, "Options (k and stride are NOT stored in the .lift; pass the values used by `ropebwt3 lift`):\n");
+		fprintf(stderr, "Options (LIFT\\2 stores k and stride; pass -k/-s explicitly for legacy LIFT\\1):\n");
 		qc_opt_usage(&opt, n_threads);
 		return 1;
 	}
-	lf = rb3_lift_restore(argv[o.ind]);
+	lf = rb3_lift_restore_mmap(argv[o.ind], 1);
 	if (lf == 0) { fprintf(stderr, "ERROR: failed to read liftover map '%s'\n", argv[o.ind]); return 1; }
+	if (!k_set && rb3_lift_k(lf) > 0) opt.k = rb3_lift_k(lf);
+	if (!s_set && rb3_lift_stride(lf) > 0) opt.stride = rb3_lift_stride(lf);
 	sid = rb3_sid_read(argv[o.ind + 1]);
 	if (sid == 0) { fprintf(stderr, "ERROR: failed to read sequence list '%s'\n", argv[o.ind + 1]); return 1; }
 	if (sid->n_seq != rb3_lift_n_seq(lf)) {
@@ -2092,17 +2097,25 @@ typedef struct {
 } qf_seqs_t;
 
 typedef struct {
+	int32_t sidx;
+	int64_t st, en;
+} qf_tile_t;
+
+typedef struct {
 	int32_t k;
 	uint64_t bk1, binv;   // B^(k-1), B^-1 (mod 2^64)
 	uint64_t mask;
-	int32_t *slot;        // open-addressing table of anchor indices, -1 = empty
+	uint64_t *slot;       // tagged open-addressing table: (upper32(h)<<32)|idx, UINT64_MAX = empty
 	qf_anc_t *a;
 	int64_t n;
 	const qf_seqs_t *ref; // reference sequences (rsid = index in ref)
 	const qf_seqs_t *cur; // sequences being scanned
+	const qf_tile_t *tiles;
 	int32_t csid_off;     // combined-space index of cur->seq[0]
 	int is_ref_scan;
 } qf_tab_t;
+
+#define QF_TILE 8000000LL
 
 static uint64_t qf_hash_fwd(const uint8_t *s, int32_t k)
 {
@@ -2112,22 +2125,24 @@ static uint64_t qf_hash_fwd(const uint8_t *s, int32_t k)
 	return h;
 }
 
-static inline int32_t qf_find(const qf_tab_t *T, uint64_t h, int64_t from)
-{ // next anchor with hash h, starting at probe slot `from`; returns slot or -1
+static inline int64_t qf_find(const qf_tab_t *T, uint64_t h, int64_t from)
+{ // next anchor with hash h, starting at probe slot `from`; returns slot or -1.
+  // 32-bit hash tag packed in upper half of slot eliminates >99.99999% of miss DRAM fetches into T->a.
 	int64_t x;
+	uint64_t tag = h >> 32;
 	for (x = from & T->mask;; x = (x + 1) & T->mask) {
-		int32_t e = T->slot[x];
-		if (e < 0) return -1;
-		if (T->a[e].h == h) return (int32_t)x;
+		uint64_t e = T->slot[x];
+		if (e == UINT64_MAX) return -1;
+		if ((e >> 32) == tag && T->a[(uint32_t)e].h == h) return x;
 	}
 }
 
 static void qf_hit(qf_tab_t *T, int32_t sidx, const uint8_t *s, int64_t st, uint64_t h, int is_rc)
 {
 	int64_t x = (int64_t)(h ^ (h >> 29));
-	int32_t sl;
+	int64_t sl;
 	for (sl = qf_find(T, h, x); sl >= 0; sl = qf_find(T, h, sl + 1)) {
-		qf_anc_t *e = &T->a[T->slot[sl]];
+		qf_anc_t *e = &T->a[(uint32_t)T->slot[sl]];
 		const uint8_t *r = T->ref->seq[e->rsid] + e->rpos;
 		int32_t j, k = T->k, ok = 1;
 		if (!is_rc) { for (j = 0; j < k; ++j) if (s[st + j] != r[j]) { ok = 0; break; } }
@@ -2138,15 +2153,16 @@ static void qf_hit(qf_tab_t *T, int32_t sidx, const uint8_t *s, int64_t st, uint
 	}
 }
 
-static void qf_scan_worker(void *data, long sidx, int tid)
+static void qf_scan_worker(void *data, long tidx, int tid)
 {
 	qf_tab_t *T = (qf_tab_t*)data;
+	int32_t sidx = T->tiles[tidx].sidx;
 	const uint8_t *s = T->cur->seq[sidx];
-	int64_t i, len = T->cur->len[sidx];
+	int64_t i, st = T->tiles[tidx].st, en = T->tiles[tidx].en;
 	int32_t k = T->k, l = 0;
 	uint64_t h = 0, hr = 0, p = 1;
 	(void)tid;
-	for (i = 0; i < len; ++i) {
+	for (i = st; i < en; ++i) {
 		uint8_t c = s[i];
 		if (c < 1 || c > 4) { l = 0, h = hr = 0, p = 1; continue; }
 		if (l < k) {
@@ -2159,16 +2175,35 @@ static void qf_scan_worker(void *data, long sidx, int tid)
 			hr = (hr - (uint64_t)(5 - o)) * T->binv + (uint64_t)(5 - c) * T->bk1;
 		}
 		if (l == k) {
-			qf_hit(T, (int32_t)sidx, s, i - k + 1, h, 0);
-			qf_hit(T, (int32_t)sidx, s, i - k + 1, hr, 1);
+			qf_hit(T, sidx, s, i - k + 1, h, 0);
+			qf_hit(T, sidx, s, i - k + 1, hr, 1);
 		}
 	}
 }
 
 static void qf_scan(qf_tab_t *T, const qf_seqs_t *ss, int32_t csid_off, int is_ref, int n_threads)
 {
-	T->cur = ss, T->csid_off = csid_off, T->is_ref_scan = is_ref;
-	kt_for(n_threads, qf_scan_worker, T, ss->n);
+	int32_t s;
+	int64_t nt = 0, mt = 0;
+	qf_tile_t *tiles = 0;
+	for (s = 0; s < ss->n; ++s) {
+		int64_t len = ss->len[s], p;
+		if (len < T->k) continue;
+		for (p = 0; p + T->k <= len; p += QF_TILE) {
+			int64_t en = p + QF_TILE + T->k - 1;
+			if (en > len) en = len;
+			if (nt == mt) {
+				mt = mt? mt << 1 : 64;
+				tiles = (qf_tile_t*)realloc(tiles, (size_t)mt * sizeof(qf_tile_t));
+			}
+			tiles[nt].sidx = s, tiles[nt].st = p, tiles[nt].en = en;
+			++nt;
+		}
+	}
+	T->cur = ss, T->tiles = tiles, T->csid_off = csid_off, T->is_ref_scan = is_ref;
+	if (nt > 0) kt_for(n_threads, qf_scan_worker, T, nt);
+	free(tiles);
+	T->tiles = 0;
 }
 
 static void qf_build_table(qf_tab_t *T, const qf_seqs_t *ref, int32_t k, int32_t stride)
@@ -2191,12 +2226,12 @@ static void qf_build_table(qf_tab_t *T, const qf_seqs_t *ref, int32_t k, int32_t
 	}
 	while (cap < T->n * 2) cap <<= 1;
 	T->mask = cap - 1;
-	T->slot = (int32_t*)malloc(cap * sizeof(int32_t));
-	for (i = 0; i < cap; ++i) T->slot[i] = -1;
+	T->slot = (uint64_t*)malloc((size_t)cap * sizeof(uint64_t));
+	for (i = 0; i < cap; ++i) T->slot[i] = UINT64_MAX;
 	for (i = 0; i < T->n; ++i) {
 		uint64_t h = T->a[i].h;
-		for (x = (h ^ (h >> 29)) & T->mask; T->slot[x] >= 0; x = (x + 1) & T->mask) {}
-		T->slot[x] = (int32_t)i;
+		for (x = (h ^ (h >> 29)) & T->mask; T->slot[x] != UINT64_MAX; x = (x + 1) & T->mask) {}
+		T->slot[x] = ((h >> 32) << 32) | (uint32_t)i;
 	}
 	for (x = 1, i = 0; i < k - 1; ++i) x *= QF_B;
 	T->bk1 = x;
@@ -2299,7 +2334,7 @@ static int qf_process(const qc_opt_t *opt, qf_tab_t *T, const qf_seqs_t *ref, ui
 		for (i = 0; i < T->n; ++i)
 			if (T->a[i].rocc == 1 && T->a[i].cocc == 1) {
 				rb3_liftpt_t *p = &pt[fill[T->a[i].csid]++];
-				p->cpos = T->a[i].cpos, p->rpos = T->a[i].rpos, p->csid = T->a[i].csid, p->rsid = T->a[i].rsid;
+				p->cpos = (uint32_t)T->a[i].cpos, p->rpos = (uint32_t)T->a[i].rpos, p->csid = T->a[i].csid, p->rsid = T->a[i].rsid;
 			}
 		free(fill);
 	}
