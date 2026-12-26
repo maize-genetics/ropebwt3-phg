@@ -21,16 +21,20 @@ rb3_gtab_t *rb3_gtab_build(const rb3_sid_t *sid);
 void rb3_gtab_destroy(rb3_gtab_t *g);
 int32_t rb3_gtab_find(const rb3_gtab_t *g, const char *name); // -1 if absent
 
-// accumulator: one event per contributing read (EXACT or PLACED), recording the
-// reference sequence + position it was binned at and the set of gametes it supports.
+// accumulator: online-aggregated table of unique (ref_sid, bin, gameteSet) rows
+// contributing to PS4G/npy output, plus a growable arena of sorted gamete IDs
+// indexed by 64-bit offsets (no int32 overflow at large panel/read counts).
 typedef struct {
 	int64_t bin_size;
-	int64_t *ev_ref_sid, *ev_bin; // parallel arrays, one entry per event
-	int32_t *ev_goff, *ev_glen;   // offset/length into garena for this event's gamete list
-	int32_t *ev_w;                // event weight (reads it stands for; 1 unless rb3_ps4g_acc_add_w)
+	int64_t *ev_ref_sid, *ev_bin; // parallel arrays, one entry per unique row
+	int64_t *ev_goff;             // 64-bit offset into garena for this row's gamete list
+	int32_t *ev_glen;             // length of gamete list
+	int64_t *ev_w;                // accumulated read count (weight) for this row
 	int64_t n_ev, m_ev;
 	int32_t *garena;
 	int64_t n_garena, m_garena;
+	int64_t *ht_slot, ht_cap;     // open-addressing hash table -> row index, -1 = empty
+	uint64_t *ht_hash;            // cached 64-bit hash per slot for fast comparison
 } rb3_ps4g_acc_t;
 
 rb3_ps4g_acc_t *rb3_ps4g_acc_init(int64_t bin_size);

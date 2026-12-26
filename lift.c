@@ -114,54 +114,74 @@ static lift_builder_t *lift_builder_init(const rb3_fmi_t *f, const uint8_t *is_r
 	return b;
 }
 
-// Process one anchor (index i = anchor number within the current sequence).
-static void lift_worker(void *data, long i, int tid)
+#define LIFT_BATCH 64
+
+// Process a batch of anchors (index bi*LIFT_BATCH .. min((bi+1)*LIFT_BATCH, n_anchor)).
+// Uses dynamic allocation up to b->max_occ (no 64-assembly cap!) and joint copy walking.
+static void lift_worker(void *data, long bi, int tid)
 {
 	lift_builder_t *b = (lift_builder_t*)data;
 	const rb3_fmi_t *f = b->f;
 	void *km = b->km[tid];
-	int32_t k = b->k, j, bad = 0;
-	const uint8_t *q = b->seq + (int64_t)i * b->stride;
-	rb3_sai_t ik, ok[RB3_ASIZE];
-	rb3_pos_t pos[64];
-	int64_t np, r, nref = 0, ref_sid = -1, ref_pos = -1, cap = b->max_occ < 64? b->max_occ : 64;
-	if (q[k-1] < 1 || q[k-1] > 4) return;
-	rb3_fmd_set_intv(f, q[k-1], &ik);
-	if (ik.size == 0) return;
-	for (j = k - 2; j >= 0; --j) {
-		if (q[j] < 1 || q[j] > 4) { bad = 1; break; }
-		rb3_fmd_extend(f, &ik, ok, 1);
-		if (ok[q[j]].size == 0) { bad = 1; break; }
-		ik = ok[q[j]];
+	int32_t k = b->k, nb = 0, m;
+	int64_t n_anchor = (b->seq_len - k) / b->stride + 1;
+	int64_t st = (int64_t)bi * LIFT_BATCH, en = st + LIFT_BATCH < n_anchor? st + LIFT_BATCH : n_anchor, i;
+	int64_t lo[LIFT_BATCH], hi[LIFT_BATCH], np[LIFT_BATCH];
+	rb3_pos_t *pos[LIFT_BATCH];
+	int64_t cap = b->max_occ;
+	if (cap < 1) return;
+	for (i = st; i < en; ++i) {
+		int32_t j, bad = 0;
+		const uint8_t *q = b->seq + i * b->stride;
+		rb3_sai_t ik, ok[RB3_ASIZE];
+		if (q[k-1] < 1 || q[k-1] > 4) continue;
+		rb3_fmd_set_intv(f, q[k-1], &ik);
+		if (ik.size == 0) continue;
+		for (j = k - 2; j >= 0; --j) {
+			if (q[j] < 1 || q[j] > 4) { bad = 1; break; }
+			rb3_fmd_extend(f, &ik, ok, 1);
+			if (ok[q[j]].size == 0) { bad = 1; break; }
+			ik = ok[q[j]];
+		}
+		if (bad || ik.size < 1 || ik.size > cap) continue;
+		lo[nb] = ik.x[0], hi[nb] = ik.x[0] + ik.size;
+		pos[nb] = Kmalloc(km, rb3_pos_t, cap);
+		++nb;
 	}
-	if (bad || ik.size < 1 || ik.size > b->max_occ) return;
-	np = rb3_ssa_multi(km, f, f->ssa, ik.x[0], ik.x[0] + ik.size, cap, pos);
-	for (r = 0; r < np; ++r) {           // require exactly one reference occurrence
-		int64_t sid = pos[r].sid, sx = sid >> 1;
-		if (b->is_ref[sx]) ref_sid = sx, ref_pos = lift_fwd(f->sid, sid, pos[r].pos, k), ++nref;
-	}
-	if (nref != 1) return;
-	for (r = 0; r < np; ++r) {           // pair each assembly hit with the reference hit
-		int64_t sid = pos[r].sid, sx = sid >> 1;
-		if (b->is_ref[sx]) continue;
-		Kgrow(0, rb3_liftpt_t, b->buf[tid], b->bn[tid], b->bm[tid]);
-		b->buf[tid][b->bn[tid]].csid = (int32_t)sx;
-		b->buf[tid][b->bn[tid]].cpos = lift_fwd(f->sid, sid, pos[r].pos, k);
-		b->buf[tid][b->bn[tid]].rsid = (int32_t)ref_sid;
-		b->buf[tid][b->bn[tid]].rpos = ref_pos;
-		b->bn[tid]++;
+	if (nb == 0) return;
+	rb3_ssa_multi_set_batch(km, f, f->ssa, nb, lo, hi, cap, pos, np);
+	for (m = 0; m < nb; ++m) {
+		int64_t r, nref = 0, ref_sid = -1, ref_pos = -1;
+		for (r = 0; r < np[m]; ++r) {           // require exactly one reference occurrence
+			int64_t sid = pos[m][r].sid, sx = sid >> 1;
+			if (b->is_ref[sx]) ref_sid = sx, ref_pos = lift_fwd(f->sid, sid, pos[m][r].pos, k), ++nref;
+		}
+		if (nref == 1) {
+			for (r = 0; r < np[m]; ++r) {       // pair each assembly hit with the reference hit
+				int64_t sid = pos[m][r].sid, sx = sid >> 1;
+				if (b->is_ref[sx]) continue;
+				Kgrow(0, rb3_liftpt_t, b->buf[tid], b->bn[tid], b->bm[tid]);
+				b->buf[tid][b->bn[tid]].csid = (int32_t)sx;
+				b->buf[tid][b->bn[tid]].cpos = lift_fwd(f->sid, sid, pos[m][r].pos, k);
+				b->buf[tid][b->bn[tid]].rsid = (int32_t)ref_sid;
+				b->buf[tid][b->bn[tid]].rpos = ref_pos;
+				b->bn[tid]++;
+			}
+		}
+		kfree(km, pos[m]);
 	}
 }
 
 // Add one sequence (already nt6-encoded): fan its anchors across the threads.
 static void lift_builder_add(lift_builder_t *b, int64_t len, const uint8_t *s)
 {
-	int64_t n_anchor;
+	int64_t n_anchor, n_batch;
 	if (len < b->k) return;
 	n_anchor = (len - b->k) / b->stride + 1;
+	n_batch = (n_anchor + LIFT_BATCH - 1) / LIFT_BATCH;
 	b->n_kmer += n_anchor;
 	b->seq = s, b->seq_len = len;
-	kt_for(b->n_threads, lift_worker, b, n_anchor);
+	kt_for(b->n_threads, lift_worker, b, n_batch);
 }
 
 static rb3_lift_t *lift_builder_finalize(lift_builder_t *b)
@@ -400,7 +420,8 @@ static int lift_project_chain_win(const lift_view_t *v, void *km, int64_t cpos, 
 {
 	int64_t lo = v->lo, hi = v->hi, a, b, n, i, k, l, r, best_key = -1, best_n = 0;
 	int8_t *sg;
-	int64_t vals[256], cnts[256]; int nv = 0, u;
+	int64_t vals_stk[256], cnts_stk[256], *vals = vals_stk, *cnts = cnts_stk;
+	int nv = 0, mv = 256, u;
 	l = lo, r = hi; lv_narrow(v, cpos - W, &l, &r); while (l < r) { int64_t m = (l + r) >> 1; if (lv_key(v, m) < cpos - W) l = m + 1; else r = m; } a = l;
 	l = a, r = hi; lv_narrow(v, cpos + W, &l, &r); while (l < r) { int64_t m = (l + r) >> 1; if (lv_key(v, m) <= cpos + W) l = m + 1; else r = m; } b = l;
 	n = b - a;
@@ -418,10 +439,21 @@ static int lift_project_chain_win(const lift_view_t *v, void *km, int64_t cpos, 
 		if (sg[i] == 0) continue;
 		key = lv_vsid(v, a + i) * 2 + (sg[i] > 0);
 		for (u = 0; u < nv; ++u) if (vals[u] == key) { f = u; break; }
-		if (f < 0) { if (nv < 256) vals[nv] = key, cnts[nv++] = 1; }
+		if (f < 0) {
+			if (nv == mv) {
+				int nmv = mv << 1;
+				int64_t *nvp = Kmalloc(km, int64_t, nmv), *ncp = Kmalloc(km, int64_t, nmv);
+				memcpy(nvp, vals, (size_t)nv * sizeof(int64_t));
+				memcpy(ncp, cnts, (size_t)nv * sizeof(int64_t));
+				if (vals != vals_stk) { kfree(km, vals); kfree(km, cnts); }
+				vals = nvp, cnts = ncp, mv = nmv;
+			}
+			vals[nv] = key, cnts[nv++] = 1;
+		}
 		else ++cnts[f];
 	}
 	for (u = 0; u < nv; ++u) if (cnts[u] > best_n) best_n = cnts[u], best_key = vals[u];
+	if (vals != vals_stk) { kfree(km, vals); kfree(km, cnts); }
 	if (best_n < 2) { kfree(km, sg); return 0; }
 	{
 		int64_t L = -1, R = -1;
@@ -517,14 +549,26 @@ static int lift_project_core(const lift_view_t *v, void *km, int64_t cpos,
 	// occurrence, identical to the previous O(n^2) scan so refmap output is unchanged.
 	best_rsid = -1, best_n = 0;
 	{
-		int64_t vals[256], cnts[256]; int nv = 0, u;
+		int64_t vals_stk[256], cnts_stk[256], *vals = vals_stk, *cnts = cnts_stk;
+		int nv = 0, mv = 256, u;
 		for (i = a; i < b; ++i) {
 			int64_t rs = lv_vsid(v, i), f = -1;
 			for (u = 0; u < nv; ++u) if (vals[u] == rs) { f = u; break; }
-			if (f < 0) { if (nv < 256) { vals[nv] = rs; cnts[nv] = 1; ++nv; } } // >256 distinct: degenerate, drop
+			if (f < 0) {
+				if (nv == mv) {
+					int nmv = mv << 1;
+					int64_t *nvp = Kmalloc(km, int64_t, nmv), *ncp = Kmalloc(km, int64_t, nmv);
+					memcpy(nvp, vals, (size_t)nv * sizeof(int64_t));
+					memcpy(ncp, cnts, (size_t)nv * sizeof(int64_t));
+					if (vals != vals_stk) { kfree(km, vals); kfree(km, cnts); }
+					vals = nvp, cnts = ncp, mv = nmv;
+				}
+				vals[nv] = rs, cnts[nv++] = 1;
+			}
 			else ++cnts[f];
 		}
 		for (u = 0; u < nv; ++u) if (cnts[u] > best_n) best_n = cnts[u], best_rsid = vals[u];
+		if (vals != vals_stk) { kfree(km, vals); kfree(km, cnts); }
 	}
 	(void)cnt;
 	if (best_n < min_support) return 0;
@@ -782,6 +826,32 @@ int8_t rb3_lift_ternary_state(int in_gameteset, int64_t dist, int64_t thresh)
 	return -1;
 }
 
+static int lift_strp_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const*)a, *(char *const*)b);
+}
+
+static int64_t lift_count_taxa(const rb3_sid_t *sid)
+{
+	int64_t j, n_s = sid->n_seq, n_taxa = 0;
+	char **pre;
+	if (n_s <= 0) return 0;
+	pre = RB3_MALLOC(char*, n_s);
+	for (j = 0; j < n_s; ++j) {
+		const char *nm = sid->name[j], *us = strchr(nm, '_');
+		int32_t pl = us? (int32_t)(us - nm) : (int32_t)strlen(nm);
+		pre[j] = RB3_MALLOC(char, pl + 1);
+		memcpy(pre[j], nm, pl);
+		pre[j][pl] = 0;
+	}
+	qsort(pre, (size_t)n_s, sizeof(char*), lift_strp_cmp);
+	for (j = 0; j < n_s; ++j)
+		if (j == 0 || strcmp(pre[j], pre[j - 1]) != 0) ++n_taxa;
+	for (j = 0; j < n_s; ++j) free(pre[j]);
+	free(pre);
+	return n_taxa;
+}
+
 /* ---- the `lift` subcommand (build + dump) ------------------------------ */
 
 int main_lift(int argc, char *argv[])
@@ -820,17 +890,8 @@ int main_lift(int argc, char *argv[])
 	for (j = 0; j < f.sid->n_seq; ++j)
 		if (strncmp(f.sid->name[j], ref_prefix, plen) == 0) is_ref[j] = 1, ++n_ref;
 	if (n_ref == 0) { fprintf(stderr, "ERROR: no sequence starts with '%s'\n", ref_prefix); return 1; }
-	if (max_occ < 0) { // auto = number of distinct taxa (name prefixes before '_')
-		for (j = 0; j < f.sid->n_seq; ++j) {
-			const char *nm = f.sid->name[j], *us = strchr(nm, '_');
-			int32_t pl = us? (int32_t)(us - nm) : (int32_t)strlen(nm), dup = 0, t;
-			for (t = 0; t < j; ++t) {
-				const char *n2 = f.sid->name[t], *u2 = strchr(n2, '_');
-				int32_t l2 = u2? (int32_t)(u2 - n2) : (int32_t)strlen(n2);
-				if (l2 == pl && strncmp(n2, nm, pl) == 0) { dup = 1; break; }
-			}
-			if (!dup) ++n_taxa;
-		}
+	if (max_occ < 0) { // auto = number of distinct taxa (name prefixes before '_'), O(N log N)
+		n_taxa = lift_count_taxa(f.sid);
 		max_occ = n_taxa;
 	}
 	if (rb3_verbose >= 3)

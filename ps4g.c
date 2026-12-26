@@ -116,36 +116,91 @@ void rb3_ps4g_acc_add(rb3_ps4g_acc_t *acc, int64_t ref_sid, int64_t pos, const i
 	rb3_ps4g_acc_add_w(acc, ref_sid, pos, gametes, n_gametes, 1);
 }
 
+static inline uint64_t ps4g_mix64(uint64_t x)
+{
+	x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+	x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+static uint64_t ps4g_row_hash(int64_t ref_sid, int64_t bin, const int32_t *g, int32_t m)
+{
+	uint64_t h = ps4g_mix64((uint64_t)ref_sid ^ ps4g_mix64((uint64_t)bin ^ ((uint64_t)m << 32)));
+	int32_t i;
+	for (i = 0; i < m; ++i)
+		h = ps4g_mix64(h ^ ((uint64_t)(uint32_t)g[i] + 0x9e3779b97f4a7c15ULL));
+	return h;
+}
+
+static void ps4g_ht_rehash(rb3_ps4g_acc_t *acc, int64_t new_cap)
+{
+	int64_t *slot = RB3_MALLOC(int64_t, new_cap);
+	uint64_t *hv = RB3_MALLOC(uint64_t, new_cap);
+	int64_t i, mask = new_cap - 1;
+	memset(slot, 0xff, (size_t)new_cap * sizeof(int64_t));
+	for (i = 0; i < acc->n_ev; ++i) {
+		uint64_t h = ps4g_row_hash(acc->ev_ref_sid[i], acc->ev_bin[i], acc->garena + acc->ev_goff[i], acc->ev_glen[i]);
+		int64_t p = (int64_t)(h & (uint64_t)mask);
+		while (slot[p] >= 0) p = (p + 1) & mask;
+		slot[p] = i, hv[p] = h;
+	}
+	free(acc->ht_slot); free(acc->ht_hash);
+	acc->ht_slot = slot, acc->ht_hash = hv, acc->ht_cap = new_cap;
+}
+
 void rb3_ps4g_acc_add_w(rb3_ps4g_acc_t *acc, int64_t ref_sid, int64_t pos, const int32_t *gametes, int32_t n_gametes, int32_t weight)
 {
-	int32_t tmp[256], n, m, i;
-	int64_t bin, ei, gi;
+	int32_t tmp_stk[256], *tmp, m, i;
+	int64_t bin, ei, gi, mask, p, w;
+	uint64_t h;
 	if (ref_sid < 0 || n_gametes <= 0) return;
-	n = n_gametes < 256? n_gametes : 256;
-	memcpy(tmp, gametes, n * sizeof(int32_t));
-	qsort(tmp, n, sizeof(int32_t), rb3_i32_cmp);
+	tmp = n_gametes <= 256? tmp_stk : RB3_MALLOC(int32_t, n_gametes);
+	memcpy(tmp, gametes, (size_t)n_gametes * sizeof(int32_t));
+	qsort(tmp, (size_t)n_gametes, sizeof(int32_t), rb3_i32_cmp);
 	m = 0;
-	for (i = 0; i < n; ++i)
+	for (i = 0; i < n_gametes; ++i)
 		if (i == 0 || tmp[i] != tmp[m-1]) tmp[m++] = tmp[i];
 	bin = pos / acc->bin_size;
+	w = weight > 0? weight : 1;
+
+	if (acc->ht_cap == 0) ps4g_ht_rehash(acc, 1024);
+	else if ((acc->n_ev + 1) * 10 >= acc->ht_cap * 7) ps4g_ht_rehash(acc, acc->ht_cap << 1);
+
+	h = ps4g_row_hash(ref_sid, bin, tmp, m);
+	mask = acc->ht_cap - 1;
+	for (p = (int64_t)(h & (uint64_t)mask); acc->ht_slot[p] >= 0; p = (p + 1) & mask) {
+		int64_t idx = acc->ht_slot[p];
+		if (acc->ht_hash[p] == h && acc->ev_ref_sid[idx] == ref_sid && acc->ev_bin[idx] == bin &&
+			acc->ev_glen[idx] == m && memcmp(acc->garena + acc->ev_goff[idx], tmp, (size_t)m * sizeof(int32_t)) == 0) {
+			acc->ev_w[idx] += w;
+			if (tmp != tmp_stk) free(tmp);
+			return;
+		}
+	}
 
 	ei = acc->n_ev;
-	RB3_GROW(int64_t, acc->ev_ref_sid, ei, acc->m_ev);
-	acc->ev_bin  = RB3_REALLOC(int64_t, acc->ev_bin,  acc->m_ev);
-	acc->ev_goff = RB3_REALLOC(int32_t, acc->ev_goff, acc->m_ev);
-	acc->ev_glen = RB3_REALLOC(int32_t, acc->ev_glen, acc->m_ev);
-	acc->ev_w    = RB3_REALLOC(int32_t, acc->ev_w,    acc->m_ev);
-	acc->ev_w[ei] = weight > 0? weight : 1;
+	if (ei >= acc->m_ev) {
+		acc->m_ev = acc->m_ev? acc->m_ev << 1 : 256;
+		acc->ev_ref_sid = RB3_REALLOC(int64_t, acc->ev_ref_sid, acc->m_ev);
+		acc->ev_bin     = RB3_REALLOC(int64_t, acc->ev_bin,     acc->m_ev);
+		acc->ev_goff    = RB3_REALLOC(int64_t, acc->ev_goff,    acc->m_ev);
+		acc->ev_glen    = RB3_REALLOC(int32_t, acc->ev_glen,    acc->m_ev);
+		acc->ev_w       = RB3_REALLOC(int64_t, acc->ev_w,       acc->m_ev);
+	}
+	acc->ev_w[ei] = w;
 	acc->ev_ref_sid[ei] = ref_sid;
 	acc->ev_bin[ei] = bin;
-	acc->ev_goff[ei] = (int32_t)acc->n_garena;
+	acc->ev_goff[ei] = acc->n_garena;
 	acc->ev_glen[ei] = m;
 	acc->n_ev = ei + 1;
+	acc->ht_slot[p] = ei;
+	acc->ht_hash[p] = h;
 
 	gi = acc->n_garena;
 	RB3_GROW(int32_t, acc->garena, gi + m - 1, acc->m_garena);
-	memcpy(acc->garena + gi, tmp, m * sizeof(int32_t));
+	memcpy(acc->garena + gi, tmp, (size_t)m * sizeof(int32_t));
 	acc->n_garena += m;
+	if (tmp != tmp_stk) free(tmp);
 }
 
 void rb3_ps4g_acc_destroy(rb3_ps4g_acc_t *acc)
@@ -153,7 +208,7 @@ void rb3_ps4g_acc_destroy(rb3_ps4g_acc_t *acc)
 	if (acc == 0) return;
 	free(acc->ev_ref_sid); free(acc->ev_bin);
 	free(acc->ev_goff); free(acc->ev_glen); free(acc->ev_w);
-	free(acc->garena);
+	free(acc->garena); free(acc->ht_slot); free(acc->ht_hash);
 	free(acc);
 }
 
@@ -275,7 +330,7 @@ static int bed_lookup(const rb3_bed_t *bed, int64_t ref_sid, int64_t pos, int32_
  * finalize: sort + write PS4G / npy *
  *******************/
 
-typedef struct { int64_t ref_sid, bin; int32_t goff, glen, w; } ev_t;
+typedef struct { int64_t ref_sid, bin, goff, w; int32_t glen; } ev_t;
 
 static const int32_t *g_sort_arena; // scratch for ev_cmp during the single-threaded finalize sort
 
@@ -293,13 +348,15 @@ static int ev_cmp(const void *a, const void *b)
 	return 0;
 }
 
-typedef struct { int64_t ref_sid, bin; int32_t goff, glen, count; } row_t; // one unique (ref_sid,bin,gameteSet)
+typedef struct { int64_t ref_sid, bin, goff, count; int32_t glen; } row_t; // one unique (ref_sid,bin,gameteSet)
 
 // the npy matrix, NPY_ROW_BLK rows per task: rows are sorted by (ref_sid, bin), so within a block the
-// nearest-anchor search of each gamete continues from the previous row (rb3_lift_nearest_ref_hint)
-#define NPY_ROW_BLK 4096
+// nearest-anchor search of each gamete continues from the previous row (rb3_lift_nearest_ref_hint).
+// Streaming writes fill NPY_TASK_PER_BUF * NPY_ROW_BLK rows at a time to avoid holding the whole matrix in RAM.
+#define NPY_ROW_BLK 1024
+#define NPY_WRITE_ROWS 8192
 typedef struct {
-	const rb3_ps4g_acc_t *acc; const row_t *row; int64_t n_row, cols, label_off, n_g, anchor_thresh;
+	const rb3_ps4g_acc_t *acc; const row_t *row; int64_t row_off, n_row, cols, label_off, n_g, anchor_thresh;
 	const rb3_lift_ridx_t *ridx; const rb3_bed_t *bed; int npy_binary; int32_t ref_gamete; int32_t *mat;
 } npy_fill_t;
 
@@ -311,7 +368,7 @@ static void npy_fill_worker(void *data, long bi, int tid)
 	int32_t *mat = d->mat;
 	(void)tid;
 	for (i = st; i < en; ++i) {
-		const row_t *rw = &d->row[i];
+		const row_t *rw = &d->row[d->row_off + i];
 		int32_t k, val = d->npy_binary? 1 : (int32_t)rw->count;
 		int32_t gA = -1, gB = -1;
 		int64_t pos = rw->bin * d->acc->bin_size;
@@ -455,23 +512,26 @@ void rb3_ps4g_npy_finalize(rb3_ps4g_acc_t *acc, const rb3_gtab_t *gtab, const rb
 		int64_t n_g = gtab->n_gamete;
 		int64_t cols = ridx? 3 * n_g + 2 : n_g + 2;
 		int64_t label_off = ridx? 3 * n_g : n_g;
-		int32_t *mat = RB3_CALLOC(int32_t, n_row * cols);
+		int64_t chunk_cap = n_row < NPY_WRITE_ROWS? n_row : NPY_WRITE_ROWS;
+		int32_t *mat = RB3_MALLOC(int32_t, chunk_cap > 0? chunk_cap * cols : 1);
 		FILE *fp;
 		char *aux_fn;
-
-		{ // one task per block of rows (see npy_fill_worker); row i is filled exactly as before, by one thread
-			npy_fill_t d;
-			d.acc = acc, d.row = row, d.n_row = n_row, d.cols = cols, d.label_off = label_off, d.n_g = n_g;
-			d.anchor_thresh = anchor_thresh, d.ridx = ridx, d.bed = bed, d.npy_binary = npy_binary, d.ref_gamete = ref_gamete, d.mat = mat;
-			if (n_row > 0) kt_for(ps4g_n_threads, npy_fill_worker, &d, (n_row + NPY_ROW_BLK - 1) / NPY_ROW_BLK);
-		}
 
 		fp = fopen(npy_fn, "wb");
 		if (fp == 0) {
 			if (rb3_verbose >= 1) fprintf(stderr, "ERROR: failed to write numpy file '%s'\n", npy_fn);
 		} else {
+			int64_t roff;
 			write_npy_header(fp, n_row, cols);
-			fwrite(mat, sizeof(int32_t), n_row * cols, fp);
+			for (roff = 0; roff < n_row; roff += chunk_cap) {
+				int64_t nb = n_row - roff < chunk_cap? n_row - roff : chunk_cap;
+				npy_fill_t d;
+				memset(mat, 0, (size_t)(nb * cols) * sizeof(int32_t));
+				d.acc = acc, d.row = row, d.row_off = roff, d.n_row = nb, d.cols = cols, d.label_off = label_off, d.n_g = n_g;
+				d.anchor_thresh = anchor_thresh, d.ridx = ridx, d.bed = bed, d.npy_binary = npy_binary, d.ref_gamete = ref_gamete, d.mat = mat;
+				kt_for(ps4g_n_threads, npy_fill_worker, &d, (nb + NPY_ROW_BLK - 1) / NPY_ROW_BLK);
+				fwrite(mat, sizeof(int32_t), (size_t)(nb * cols), fp);
+			}
 			fclose(fp);
 		}
 

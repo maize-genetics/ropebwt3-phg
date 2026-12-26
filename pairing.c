@@ -71,16 +71,17 @@ static inline int64_t i64_abs(int64_t x) { return x < 0? -x : x; }
 // Projections of mate b lying on the anchor's contig within max_dist of it; median of them.
 static int32_t pe_near_proj(const rb3_pe_mate_t *a, const rb3_pe_mate_t *b, int64_t max_dist, int64_t *med)
 {
-	int64_t v[64];
+	int64_t v_stk[64], *v = b->n_proj <= 64? v_stk : (int64_t*)malloc((size_t)b->n_proj * sizeof(int64_t));
 	int32_t i, j, n = 0, tot = 0;
 	for (i = 0; i < b->n_proj; ++i) {
 		if (b->proj_rsid[i] != a->rsid || i64_abs(b->proj_pos[i] - a->pos) > max_dist) continue;
 		++tot;
-		if (n < 64) v[n++] = b->proj_pos[i];
+		v[n++] = b->proj_pos[i];
 	}
-	if (n == 0) return 0;
+	if (n == 0) { if (v != v_stk) free(v); return 0; }
 	for (i = 1; i < n; ++i) { int64_t x = v[i]; for (j = i - 1; j >= 0 && v[j] > x; --j) v[j+1] = v[j]; v[j+1] = x; }
 	*med = v[n >> 1];
+	if (v != v_stk) free(v);
 	return tot;
 }
 

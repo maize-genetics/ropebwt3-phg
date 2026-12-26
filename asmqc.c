@@ -1691,11 +1691,11 @@ static void qc_chain_group(const qc_ctx_t *q, qc_acc_t *a, int32_t csid, int32_t
 			for (z2 = 0; z2 < qb->n_v; ++z2) {
 				const qa_var_t *w = &qb->v[z2];
 				if (w->type == QA_VSNP)
-					fprintf(qc_var_fp, "%s\t%s\t%ld\tSNP\t%c\t%c\n", q->sid->name[csid], q->sid->name[rsid], (long)w->pos + 1, nt[w->r < 6? w->r : 5], nt[w->a < 6? w->a : 5]);
+					fprintf(qc_var_fp, "%s\t%s\t%ld\tSNP\t%c\t%c\t.\n", q->sid->name[csid], q->sid->name[rsid], (long)w->pos + 1, nt[w->r < 6? w->r : 5], nt[w->a < 6? w->a : 5]);
 				else if (w->type == QA_VREP)
 					fprintf(qc_var_fp, "%s\t%s\t%ld\tREP\t%ld\t%ld\t%d\n", q->sid->name[csid], q->sid->name[rsid], (long)w->pos + 1, (long)w->rlen, (long)w->alen, w->r);
 				else
-					fprintf(qc_var_fp, "%s\t%s\t%ld\t%s\t%ld\t%ld\n", q->sid->name[csid], q->sid->name[rsid], (long)w->pos + 1, w->type == QA_VDEL? "DEL" : "INS", (long)w->rlen, (long)w->alen);
+					fprintf(qc_var_fp, "%s\t%s\t%ld\t%s\t%ld\t%ld\t.\n", q->sid->name[csid], q->sid->name[rsid], (long)w->pos + 1, w->type == QA_VDEL? "DEL" : "INS", (long)w->rlen, (long)w->alen);
 			}
 			pthread_mutex_unlock(&qc_chain_lock);
 			qb->n_v = 0;
@@ -1985,7 +1985,7 @@ static int qc_opt_parse1(qc_opt_t *opt, int c, const char *arg, int *n_threads, 
 	else if (c == 310) {
 		qc_var_fp = fopen(arg, "w");
 		if (qc_var_fp == 0) { fprintf(stderr, "ERROR: cannot write '%s'\n", arg); exit(1); }
-		fprintf(qc_var_fp, "#asm_seq\tref_seq\tpos(1-based)\ttype\tref|ref_len\talt|asm_len\n");
+		fprintf(qc_var_fp, "#asm_seq\tref_seq\tpos(1-based)\ttype\tref|ref_len\talt|asm_len\textra\n");
 	}
 	else if (c == 311) qc_gvcf_dir = (char*)arg;
 	else if (c == 312) qa_homo_on = 1;

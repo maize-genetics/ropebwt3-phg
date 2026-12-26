@@ -108,7 +108,9 @@ typedef struct {
 	int8_t paired;         // --paired: reads are mate pairs (two files R1/R2, or one interleaved file); 0 = single-end
 	double pe_mean, pe_sd; // --pe-isize=MEAN,SD: fixed insert-size distribution (pe_mean <= 0: estimate per batch)
 	int64_t pe_slack;      // --pe-slack: bp added to the max insert size before two placed mates count as discordant
-	int32_t max_locate;    // refmap: occurrences of a read located per read (the rest are not sampled) [256]
+	int32_t max_locate;    // refmap: occurrences of a read located per read (the rest are not sampled) [max(256, 2*#taxa)]
+	int8_t max_locate_set; // --max-locate given explicitly
+	int8_t ed_max_loc_set; // --ed-max-loc given explicitly
 	int8_t pe_slack_set;   // --pe-slack given explicitly (else mem uses 0: SMEM positions are exact)
 	int64_t pe_near_win;   // --pe-near-win: a rescued mate keeps founders whose own projection is within this
 	                       // many bp of the anchor, same contig (0 = the concordance window) [100000]
@@ -1709,17 +1711,27 @@ static void refmap_query_post(void *km, const pipeline_t *p, const m_seq_t *s, r
 		}
 	}
 	r->assemblies = RB3_CALLOC(rb3_pos_t, L);
-	asm_seen = Kmalloc(km, int32_t, L);
-	for (i = 0; i < np && n_asm < L; ++i) { // keep distinct assembly sequences for reporting
-		int32_t j, dup = 0;
-		for (j = 0; j < n_asm; ++j)
-			if (asm_seen[j] == (int)(pos[i].sid>>1)) { dup = 1; break; }
-		if (dup) continue;
-		asm_seen[n_asm] = pos[i].sid>>1;
-		r->assemblies[n_asm++] = pos[i];
+	if (p->opt->sorted_hits) { // pos[] is sorted by (sid, pos): O(n) dedup on sid>>1
+		int64_t prev_sx = -1;
+		for (i = 0; i < np && n_asm < L; ++i) {
+			int64_t sx = pos[i].sid >> 1;
+			if (sx == prev_sx) continue;
+			prev_sx = sx;
+			r->assemblies[n_asm++] = pos[i];
+		}
+	} else {
+		asm_seen = Kmalloc(km, int32_t, L);
+		for (i = 0; i < np && n_asm < L; ++i) { // keep distinct assembly sequences for reporting
+			int32_t j, dup = 0;
+			for (j = 0; j < n_asm; ++j)
+				if (asm_seen[j] == (int)(pos[i].sid>>1)) { dup = 1; break; }
+			if (dup) continue;
+			asm_seen[n_asm] = pos[i].sid>>1;
+			r->assemblies[n_asm++] = pos[i];
+		}
+		kfree(km, asm_seen);
 	}
 	r->n_asm_list = n_asm, r->n_assembly = n_asm;
-	kfree(km, asm_seen);
 	kfree(km, pos);
 	if (p->gtab && n_asm > 0) { // PS4G/npy: assembly samples backing a (possible) PLACED call below
 		int32_t k;
@@ -3803,9 +3815,9 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 		else if (c == 403) opt.ed_tiles = atoi(o.arg);               // refmap: exact tiles per read
 		else if (c == 404) opt.ed_max_occ = rb3_parse_num(o.arg);    // refmap: repetitive-tile cutoff
 		else if (c == 405) opt.ed_budget = rb3_parse_num(o.arg);     // refmap: search states per tile
-		else if (c == 406) opt.ed_max_loc = atoi(o.arg);             // refmap: rows located per aligned interval
+		else if (c == 406) opt.ed_max_loc = atoi(o.arg), opt.ed_max_loc_set = 1; // refmap: rows located per aligned interval
 		else if (c == 407) opt.ed_frac = atof(o.arg);                // refmap: subsample fraction
-		else if (c == 374) opt.max_locate = atoi(o.arg);             // refmap: occurrences located per read
+		else if (c == 374) opt.max_locate = atoi(o.arg), opt.max_locate_set = 1; // refmap: occurrences located per read
 		else if (c == 373) opt.pe_trust_exact = 1;                   // --paired: move unrescuable PLACED mates onto EXACT ones
 		else if (c == 390) opt.placed_min_chr_agree = atof(o.arg);
 		else if (c == 391) opt.placed_min_proj = atoi(o.arg);
@@ -4224,11 +4236,15 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 				if (rb3_verbose >= 3)
 					fprintf(stderr, "[M::%s] auto --max-occ = %ld (distinct taxa)\n", __func__, (long)opt.max_occ);
 			}
+			if (opt.algo == RB3_SA_REFMAP && !opt.max_locate_set && 2 * n_taxa > opt.max_locate)
+				opt.max_locate = (int32_t)(2 * n_taxa);
+			if (opt.algo == RB3_SA_REFMAP && !opt.ed_max_loc_set && 2 * n_taxa > opt.ed_max_loc)
+				opt.ed_max_loc = (int32_t)(2 * n_taxa);
 			if (opt.algo == RB3_SA_CHAIN) { // sample-relative caps: an FM interval counts BOTH strands, so
-				// sequence present once per taxon has size ~2N; admit that (cap 256 to stay byte-sized).
+				// sequence present once per taxon has size ~2N; admit that (cap 1024).
 				if (opt.chain_max_occ < 0) {
 					int64_t c = 2 * n_taxa;
-					opt.chain_max_occ = c < 256? (int32_t)c : 256;
+					opt.chain_max_occ = c < 1024? (int32_t)c : 1024;
 				}
 				if (opt.max_pos < opt.chain_max_occ) // locate all occurrences the filter admits
 					opt.max_pos = opt.swo.max_pos = opt.chain_max_occ;

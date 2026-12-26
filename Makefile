@@ -54,25 +54,25 @@ test/test_ps4g.o:test/test_ps4g.c
 # symbols. lift.o pulls in the FM-index/SSA/kalloc/kthread objects transitively
 # (see test/test_lift's own link line below).
 test/test_ps4g:test/test_ps4g.o ps4g.o misc.o lift.o fm-index.o ssa.o kalloc.o kthread.o io.o rld0.o bre.o rle.o rope.o mrope.o
-		$(CC) $(CFLAGS) $^ -o $@ -lpthread -lz -lm
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test/test_hitcount.o:test/test_hitcount.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 test/test_hitcount:test/test_hitcount.o hitcount.o
-		$(CC) $(CFLAGS) $^ -o $@ -lpthread
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test/test_lift.o:test/test_lift.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 test/test_lift:test/test_lift.o lift.o ps4g.o fm-index.o ssa.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o
-		$(CC) $(CFLAGS) $^ -o $@ -lpthread -lz -lm
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test/test_pairing.o:test/test_pairing.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 test/test_pairing:test/test_pairing.o pairing.o
-		$(CC) $(CFLAGS) $^ -o $@ -lm
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test/test_extract.o:test/test_extract.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
@@ -84,20 +84,20 @@ test/test_errprof.o:test/test_errprof.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 test/test_errprof:test/test_errprof.o errprof.o
-		$(CC) $(CFLAGS) $^ -o $@ -lm
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test/test_asmqc.o:test/test_asmqc.c asmqc.c ksw2.h lift.h io.h
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 # test_asmqc includes asmqc.c itself (its helpers are static), so it links asmqc.o's dependencies, not asmqc.o
 test/test_asmqc:test/test_asmqc.o ksw2_extd2_sse.o isa.o dawg.o libsais.o lift.o ps4g.o fm-index.o ssa.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o
-		$(CC) $(CFLAGS) $^ -o $@ -lpthread -lz -lm
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test/test_edstats.o:test/test_edstats.c
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -I. $< -o $@
 
 test/test_edstats:test/test_edstats.o edstats.o errprof.o
-		$(CC) $(CFLAGS) $^ -o $@ -lm
+		$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
 
 test:$(PROG) test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats test/test_asmqc
 		@mkdir -p test/output

@@ -168,7 +168,7 @@ static void test_finalize(const char *outdir)
 	rb3_ps4g_acc_add(acc, 0, 150, g3, 1);
 	rb3_ps4g_acc_add(acc, 1, 50,  g4, 1);
 	rb3_ps4g_acc_add(acc, 0, 210, g5, 1);
-	CHECK(acc->n_ev == 5, "finalize: 5 events accumulated before aggregation");
+	CHECK(acc->n_ev == 4, "finalize: 5 events online-aggregated to 4 unique (ref_sid,bin,gameteSet) rows");
 
 	bed = rb3_bed_read(bed_fn, g, sid, "B73"); // no trailing '_': the real-world convention (see test_bed_contig_resolution)
 	CHECK(bed != 0, "finalize: BED fixture parsed");

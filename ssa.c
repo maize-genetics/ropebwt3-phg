@@ -325,7 +325,7 @@ void rb3_ssa_multi_batch(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int
  * result is the same for any `ssa -s`. Larger intervals fall back to rb3_ssa_multi() (which
  * samples max_sa of the rows) and are sorted as well.
  */
-#define SSA_SET_MAX 256
+#define SSA_SET_MAX 1024
 
 typedef struct {
 	int64_t lo, hi, off;
