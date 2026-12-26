@@ -50,7 +50,7 @@ typedef struct {
 
 typedef struct {
 	int32_t n_threads, line_width, clamp, project_only, use_mmap, min_support, lift_k, lift_k_set;
-	int32_t snap, snap_flank;
+	int32_t snap, snap_flank, include_ref, bed_out;
 	int64_t snap_r1, snap_r2;
 	rb3_snap_opt_t sopt;
 	char *lift_fn, *ref_prefix, *to_asm, *isa_fn, *tsv_fn;
@@ -68,6 +68,9 @@ typedef struct {
 	rb3_lift_t *lift;
 	rb3_lift_ridx_t *ridx;
 	rb3_gtab_t *gtab;
+	char **to_list;     // parsed --to list (ALL or comma-separated)
+	int32_t n_to;
+	int32_t ref_gamete;
 	void **km;          // per-thread arena for the projection
 	ext_query_t *q;     // current batch
 } ext_ctx_t;
@@ -638,7 +641,11 @@ static void ext_worker(void *data, long i, int tid)
 	ext_ctx_t *c = (ext_ctx_t*)data;
 	ext_query_t *q = &c->q[i];
 	if (q->status != ST_OK) return;
-	if (c->lift) q_project(c, q, c->km[tid]);
+	if (c->lift && q->asm_name && strcmp(q->asm_name, "__REF__") == 0) {
+		q->tsid = q->rsid, q->st = q->rst, q->en = q->ren, q->strand = 1;
+		q->meth[0] = q->meth[1] = 5;
+		q->snap[0] = q->snap[1] = SNAP_IDENTITY;
+	} else if (c->lift) q_project(c, q, c->km[tid]);
 	if (q->status != ST_OK || c->opt->project_only) return;
 	q_extract(c, q);
 }
@@ -668,6 +675,11 @@ static void print_raw(const ext_ctx_t *c, const ext_query_t *q, int i)
 static void print_proj_row(const ext_ctx_t *c, const ext_query_t *q)
 {
 	const char *ref = q->rsid >= 0? c->sid->name[q->rsid] : ".";
+	if (c->opt->bed_out) {
+		if (q->status == ST_OK)
+			printf("%s\t%ld\t%ld\t%s\t0\t%c\n", c->sid->name[q->tsid], (long)q->st, (long)q->en, q->qid, q->strand > 0? '+' : '-');
+		return;
+	}
 	printf("%s\t%s\t", q->qid, ref);
 	if (q->rsid >= 0 && q->status != ST_INPUT_ERR) printf("%ld\t%ld\t", (long)q->rst, (long)q->ren);
 	else printf(".\t.\t");
@@ -728,9 +740,11 @@ static int usage_extract(FILE *fp, const ext_opt_t *o)
 	fprintf(fp, "Projection (reference interval -> founder assembly, the refmap liftover):\n");
 	fprintf(fp, "  --lift=FILE    `ropebwt3 lift` map; queries are then REFERENCE intervals\n");
 	fprintf(fp, "  --ref-prefix=STR  reference contig name prefix, e.g. B73 (validates ref contigs)\n");
-	fprintf(fp, "  --to=ASM       target assembly (name prefix before '_') for region queries / TSV rows\n");
-	fprintf(fp, "                 without an assembly column\n");
+	fprintf(fp, "  --to=ASM       target assembly (name prefix before '_'), comma-separated list (Oh43,Mo17),\n");
+	fprintf(fp, "                 or ALL for every non-reference assembly\n");
+	fprintf(fp, "  --include-ref  with --lift and --to=ALL/list, also emit the reference sequence first\n");
 	fprintf(fp, "  --project-only print the projected interval as TSV, do not extract\n");
+	fprintf(fp, "  --bed          with --project-only, emit 6-column BED of successful projections\n");
 	fprintf(fp, "  --lift-win=NUM, --lift-mad=NUM  projection window / max residual MAD [%ld, %ld]\n", (long)o->lift_win, (long)o->lift_mad);
 	fprintf(fp, "  --lift-local-win=NUM  nearest collinear flanking anchors within NUM bp first; 0 = off,\n");
 	fprintf(fp, "                 the wide median only (refmap's built-in default) [%ld]\n", (long)o->local_win);
@@ -763,7 +777,7 @@ int main_extract(int argc, char *argv[])
 	int c, ret = 0, i;
 	char *buf;
 	ext_query_t *qs = 0;
-	int64_t n_q = 0, m_q = 0, k, n_input_err = 0, n_proj_fail = 0, tot_steps = 0, tot_bases = 0;
+	int64_t n_q = 0, k, n_input_err = 0, n_proj_fail = 0, tot_steps = 0, tot_bases = 0;
 	double t_load, t0;
 	static ko_longopt_t lo[] = {
 		{ "lift",             ko_required_argument, 401 },
@@ -786,6 +800,8 @@ int main_extract(int argc, char *argv[])
 		{ "snap-margin",      ko_required_argument, 418 },
 		{ "max-span-excess",  ko_required_argument, 419 },
 		{ "max-span-ratio",   ko_required_argument, 420 },
+		{ "include-ref",      ko_no_argument,       421 },
+		{ "bed",              ko_no_argument,       422 },
 		{ 0, 0, 0 }
 	};
 
@@ -824,6 +840,8 @@ int main_extract(int argc, char *argv[])
 		else if (c == 418) opt.sopt.margin = atoi(o.arg);
 		else if (c == 419) opt.max_span_excess = rb3_parse_num(o.arg);
 		else if (c == 420) opt.max_span_ratio = atof(o.arg);
+		else if (c == 421) opt.include_ref = 1;
+		else if (c == 422) opt.bed_out = 1;
 		else if (c == '?' || c == ':') {
 			fprintf(stderr, "ERROR: unknown or incomplete option '%s'\n", argv[o.i - 1]);
 			return 1;
@@ -922,61 +940,140 @@ int main_extract(int argc, char *argv[])
 		}
 		ctx.gtab = rb3_gtab_build(ctx.sid);
 		ctx.ridx = rb3_lift_ridx_build_mt(ctx.lift, ctx.gtab->sid2g, ctx.gtab->n_gamete, opt.n_threads);
-		if (opt.to_asm && rb3_gtab_find(ctx.gtab, opt.to_asm) < 0) {
-			fprintf(stderr, "ERROR: --to '%s' is not an assembly in the index\n", opt.to_asm);
-			ret = 1; goto end_extract;
+		ctx.ref_gamete = -1;
+		for (k = 0; k < ctx.sid->n_seq; ++k)
+			if (strncmp(ctx.sid->name[k], opt.ref_prefix, strlen(opt.ref_prefix)) == 0) { ctx.ref_gamete = ctx.gtab->sid2g[k]; break; }
+		if (opt.to_asm) {
+			if (strcmp(opt.to_asm, "ALL") == 0) {
+				int32_t g;
+				ctx.to_list = RB3_CALLOC(char*, ctx.gtab->n_gamete);
+				for (g = 0; g < ctx.gtab->n_gamete; ++g)
+					if (g != ctx.ref_gamete) ctx.to_list[ctx.n_to++] = rb3_strdup(ctx.gtab->name[g]);
+			} else if (strchr(opt.to_asm, ',') != 0) {
+				char *dup = rb3_strdup(opt.to_asm), *tok = strtok(dup, ",");
+				int32_t m_to = 0;
+				while (tok) {
+					if (rb3_gtab_find(ctx.gtab, tok) < 0) {
+						fprintf(stderr, "ERROR: --to '%s' is not an assembly in the index\n", tok);
+						free(dup); ret = 1; goto end_extract;
+					}
+					if (ctx.n_to == m_to) { m_to = m_to? m_to << 1 : 8; ctx.to_list = RB3_REALLOC(char*, ctx.to_list, m_to); }
+					ctx.to_list[ctx.n_to++] = rb3_strdup(tok);
+					tok = strtok(0, ",");
+				}
+				free(dup);
+			} else {
+				if (rb3_gtab_find(ctx.gtab, opt.to_asm) < 0) {
+					fprintf(stderr, "ERROR: --to '%s' is not an assembly in the index\n", opt.to_asm);
+					ret = 1; goto end_extract;
+				}
+			}
 		}
 		if (rb3_verbose >= 3) fprintf(stderr, "[M::%s] loaded + indexed the liftover in %.3f sec\n", __func__, rb3_realtime() - t_load);
 	}
 	ctx.km = RB3_CALLOC(void*, opt.n_threads);
 	for (i = 0; i < opt.n_threads; ++i) ctx.km[i] = km_init();
 
-	// read the queries (parsing is cheap; extraction below runs in bounded batches)
-	for (i = o.ind + 1; i < argc; ++i) {
-		RB3_GROW(ext_query_t, qs, n_q, m_q);
-		q_from_region(&ctx, &qs[n_q++], argv[i]);
-	}
-	if (opt.tsv_fn) {
-		FILE *fp = strcmp(opt.tsv_fn, "-")? fopen(opt.tsv_fn, "r") : stdin;
-		char *line = 0;
-		size_t cap = 0;
-		ssize_t l;
-		int first = 1;
-		if (fp == 0) { fprintf(stderr, "ERROR: cannot open '%s'\n", opt.tsv_fn); ret = 1; goto end_extract; }
-		while ((l = getline(&line, &cap, fp)) >= 0) {
-			while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = 0;
-			if (l == 0 || line[0] == '#') continue;
-			RB3_GROW(ext_query_t, qs, n_q, m_q);
-			if (q_from_tsv(&ctx, &qs[n_q], line, first)) q_free(&qs[n_q]);
-			else ++n_q;
-			first = 0;
-		}
-		free(line);
-		if (fp != stdin) fclose(fp);
-	}
-
 	t0 = rb3_realtime();
-	if (opt.project_only) print_proj_header();
-	for (k = 0; k < n_q; k += EXT_BATCH) {
-		int64_t j, nb = n_q - k < EXT_BATCH? n_q - k : EXT_BATCH;
-		ctx.q = qs + k;
-		kt_for(opt.n_threads, ext_worker, &ctx, nb);
-		for (j = 0; j < nb; ++j) {
-			ext_query_t *q = &ctx.q[j];
-			if (q->status == ST_INPUT_ERR) {
-				++n_input_err;
-				fprintf(stderr, "[E::%s] query '%s': %s\n", __func__, q->region, q->msg);
-			} else if (q->status == ST_PROJ_FAIL) {
-				++n_proj_fail;
-				fprintf(stderr, "[W::%s] query '%s': projection failed: %s\n", __func__, q->qid, q->msg);
-			}
-			if (opt.project_only) print_proj_row(&ctx, q);
-			else if (q->status == ST_OK) {
-				print_fasta(&ctx, q);
-				tot_steps += q->steps, tot_bases += q->en - q->st;
-			}
-			q_free(q);
+	if (opt.project_only && !opt.bed_out) print_proj_header();
+	{
+		ext_query_t *batch = RB3_CALLOC(ext_query_t, EXT_BATCH);
+		int64_t nb = 0;
+		// Helper macro to flush a batch of EXT_BATCH queries
+		#define EXT_FLUSH() do { \
+			int64_t _j; \
+			if (nb > 0) { \
+				ctx.q = batch; \
+				kt_for(opt.n_threads, ext_worker, &ctx, nb); \
+				for (_j = 0; _j < nb; ++_j) { \
+					ext_query_t *_q = &batch[_j]; \
+					if (_q->status == ST_INPUT_ERR) { ++n_input_err; fprintf(stderr, "[E::%s] query '%s': %s\n", __func__, _q->region, _q->msg); } \
+					else if (_q->status == ST_PROJ_FAIL) { ++n_proj_fail; fprintf(stderr, "[W::%s] query '%s': projection failed: %s\n", __func__, _q->qid, _q->msg); } \
+					if (opt.project_only) print_proj_row(&ctx, _q); \
+					else if (_q->status == ST_OK) { print_fasta(&ctx, _q); tot_steps += _q->steps, tot_bases += _q->en - _q->st; } \
+					q_free(_q); \
+				} \
+				n_q += nb; nb = 0; \
+			} \
+		} while (0)
+		// Helper to push one query (expanding multi-assembly --to=ALL/list when active)
+		#define EXT_PUSH_EXPAND(qsrc) do { \
+			if (ctx.lift && ctx.n_to > 0 && (qsrc).status == ST_OK) { \
+				int32_t _t; \
+				if (opt.include_ref) { \
+					ext_query_t _rq; memset(&_rq, 0, sizeof(_rq)); \
+					_rq.qid = RB3_MALLOC(char, strlen((qsrc).qid) + strlen(opt.ref_prefix) + 2); \
+					sprintf(_rq.qid, "%s|%s", (qsrc).qid, opt.ref_prefix); \
+					_rq.region = rb3_strdup((qsrc).region); _rq.rsid = (qsrc).rsid; _rq.rst = (qsrc).rst; _rq.ren = (qsrc).ren; \
+					_rq.tsid = (qsrc).rsid; _rq.clamped = (qsrc).clamped; _rq.asm_name = rb3_strdup("__REF__"); \
+					batch[nb++] = _rq; if (nb == EXT_BATCH) EXT_FLUSH(); \
+				} \
+				for (_t = 0; _t < ctx.n_to; ++_t) { \
+					ext_query_t _aq; memset(&_aq, 0, sizeof(_aq)); \
+					_aq.qid = RB3_MALLOC(char, strlen((qsrc).qid) + strlen(ctx.to_list[_t]) + 2); \
+					sprintf(_aq.qid, "%s|%s", (qsrc).qid, ctx.to_list[_t]); \
+					_aq.region = rb3_strdup((qsrc).region); _aq.rsid = (qsrc).rsid; _aq.rst = (qsrc).rst; _aq.ren = (qsrc).ren; \
+					_aq.tsid = -1; _aq.clamped = (qsrc).clamped; _aq.asm_name = rb3_strdup(ctx.to_list[_t]); \
+					batch[nb++] = _aq; if (nb == EXT_BATCH) EXT_FLUSH(); \
+				} \
+				q_free(&(qsrc)); \
+			} else { \
+				batch[nb++] = (qsrc); if (nb == EXT_BATCH) EXT_FLUSH(); \
+			} \
+		} while (0)
+
+		for (i = o.ind + 1; i < argc; ++i) {
+			ext_query_t tmp;
+			if (ctx.lift && ctx.n_to > 0) {
+				char *contig = 0; int64_t st, en; int strand;
+				memset(&tmp, 0, sizeof(tmp)); tmp.qid = rb3_strdup(argv[i]); tmp.region = rb3_strdup(argv[i]); tmp.tsid = tmp.rsid = -1;
+				if (parse_region(argv[i], &contig, &st, &en, &strand) < 0) q_fail(&tmp, ST_INPUT_ERR, "cannot parse region (want CONTIG:START-END, 0-based half-open)");
+				else if (strand != 0) q_fail(&tmp, ST_INPUT_ERR, "a strand suffix is not allowed with --lift");
+				else q_set_ref(&ctx, &tmp, contig, st, en, ctx.to_list[0]);
+				free(contig);
+			} else q_from_region(&ctx, &tmp, argv[i]);
+			EXT_PUSH_EXPAND(tmp);
 		}
+		if (opt.tsv_fn) {
+			FILE *fp = strcmp(opt.tsv_fn, "-")? fopen(opt.tsv_fn, "r") : stdin;
+			char *line = 0;
+			size_t cap = 0;
+			ssize_t l;
+			int first = 1;
+			if (fp == 0) { fprintf(stderr, "ERROR: cannot open '%s'\n", opt.tsv_fn); free(batch); ret = 1; goto end_extract; }
+			while ((l = getline(&line, &cap, fp)) >= 0) {
+				ext_query_t tmp;
+				while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = 0;
+				if (l == 0 || line[0] == '#') continue;
+				if (ctx.lift && ctx.n_to > 0) {
+					char *col[8]; int n_col; int64_t st, en;
+					char *lcpy = rb3_strdup(line);
+					memset(&tmp, 0, sizeof(tmp)); tmp.region = lcpy; tmp.tsid = tmp.rsid = -1;
+					split_tabs(line, col, &n_col, 8);
+					tmp.qid = rb3_strdup(col[0]);
+					if (n_col < 4) q_fail(&tmp, ST_INPUT_ERR, "TSV line has fewer than 4 columns");
+					else if (parse_coord(col[2], &st) < 0 || parse_coord(col[3], &en) < 0) {
+						if (first) { q_free(&tmp); first = 0; continue; }
+						q_fail(&tmp, ST_INPUT_ERR, "start/end is not a non-negative integer");
+					} else if (n_col >= 5 && *col[4] && strcmp(col[4], "ALL") != 0) {
+						q_set_ref(&ctx, &tmp, col[1], st, en, col[4]);
+						batch[nb++] = tmp; if (nb == EXT_BATCH) EXT_FLUSH();
+						first = 0; continue;
+					} else q_set_ref(&ctx, &tmp, col[1], st, en, ctx.to_list[0]);
+					EXT_PUSH_EXPAND(tmp);
+				} else {
+					if (q_from_tsv(&ctx, &tmp, line, first)) q_free(&tmp);
+					else { batch[nb++] = tmp; if (nb == EXT_BATCH) EXT_FLUSH(); }
+				}
+				first = 0;
+			}
+			free(line);
+			if (fp != stdin) fclose(fp);
+		}
+		EXT_FLUSH();
+		#undef EXT_PUSH_EXPAND
+		#undef EXT_FLUSH
+		free(batch);
 	}
 	fflush(stdout);
 	if (rb3_verbose >= 3)
@@ -985,6 +1082,7 @@ int main_extract(int argc, char *argv[])
 	if (n_input_err > 0) ret = 1;
 
 end_extract:
+	if (ctx.to_list) { for (i = 0; i < ctx.n_to; ++i) free(ctx.to_list[i]); free(ctx.to_list); }
 	if (ctx.km) { for (i = 0; i < opt.n_threads; ++i) km_destroy(ctx.km[i]); free(ctx.km); }
 	free(qs);
 	free(buf);

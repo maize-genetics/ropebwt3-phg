@@ -42,6 +42,7 @@
 #include "rb3priv.h"
 #include "io.h"
 #include "lift.h"
+#include "asmvar.h"
 #include <unistd.h>
 #include "ketopt.h"
 #include "kthread.h"
@@ -2433,6 +2434,66 @@ int main_asmqc_fa(int argc, char *argv[])
 	qf_finish(&T, &ref, any, t0);
 	free(ref_taxon); free(ref_pfx);
 	return ret;
+}
+
+/* Public thread-safe wrapper for `ropebwt3 var`: aligns oriented assembly segment A[0..la)
+ * against reference segment R[0..lr) (both nt6-encoded) using the same AnchorWave-scored
+ * 2-piece affine gap model and local k-mer seeding as asmqc-fa. */
+void rb3_asm_align_segment(const uint8_t *R, int64_t lr, const uint8_t *A, int64_t la,
+						   int32_t anchor_k, uint8_t *gst,
+						   rb3_var_ins_t **ins_out, int64_t *n_ins_out)
+{
+	qa_buf_t qb;
+	qa_stat_t st;
+	int64_t i;
+	if (ins_out) *ins_out = 0;
+	if (n_ins_out) *n_ins_out = 0;
+	if (lr <= 0 || gst == 0) return;
+	memset(gst, 0, (size_t)lr);
+	if (la <= 0) return;
+	memset(&qb, 0, sizeof(qb));
+	memset(&st, 0, sizeof(st));
+	qb.gst = gst, qb.gst_len = lr;
+	qb.ga_base = A, qb.ga_c0 = 0, qb.ga_dir = 1;
+	if (lr > 16384 && la > 16384) {
+		int64_t *sr = 0, *sa = 0, na, r0 = 0, a0 = 0;
+		int32_t ck = anchor_k >= 19 && anchor_k <= 31? anchor_k : 25;
+		na = qa_chain_kmers_p(R, lr, A, la, &qb, ck, 8, 0.0, &sr, &sa);
+		if (na > 0) {
+			for (i = 0; i < na; ++i) {
+				int64_t rl = sr[i] - r0, al = sa[i] - a0;
+				if (rl > 0 || al > 0) {
+					qb.ga_base = A, qb.ga_c0 = 0, qb.ga_dir = 1;
+					qa_align(R + r0, rl, A + a0, al, 0, &qb, &st, r0);
+				}
+				qa_gset_match(&qb, sr[i], ck, sa[i], 1);
+				r0 = sr[i] + ck, a0 = sa[i] + ck;
+			}
+			if (r0 < lr || a0 < la) {
+				qb.ga_base = A, qb.ga_c0 = 0, qb.ga_dir = 1;
+				qa_align(R + r0, lr - r0, A + a0, la - a0, 0, &qb, &st, r0);
+			}
+			free(sr); free(sa);
+		} else {
+			qa_align(R, lr, A, la, 0, &qb, &st, 0);
+		}
+	} else {
+		qa_align(R, lr, A, la, 0, &qb, &st, 0);
+	}
+	for (i = 0; i < lr; ++i) gst[i] &= 7; /* strip chain orientation bits */
+	if (ins_out && n_ins_out && qb.n_gi > 0) {
+		rb3_var_ins_t *out = (rb3_var_ins_t*)malloc((size_t)qb.n_gi * sizeof(rb3_var_ins_t));
+		for (i = 0; i < qb.n_gi; ++i) {
+			out[i].pos = qb.gi[i].pos;
+			out[i].len = qb.gi[i].len;
+			out[i].seq = (uint8_t*)malloc((size_t)qb.gi[i].len);
+			memcpy(out[i].seq, qb.gpool + qb.gi[i].off, (size_t)qb.gi[i].len);
+		}
+		*ins_out = out;
+		*n_ins_out = qb.n_gi;
+	}
+	free(qb.gi); free(qb.gpool);
+	qa_buf_free(&qb);
 }
 
 /* ---- asmqc-idx: the same caller, sequences pulled from a ropebwt3 index (no FASTA) ----

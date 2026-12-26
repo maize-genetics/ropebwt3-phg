@@ -24,6 +24,8 @@ int main_plain2fmd(int argc, char *argv[]);
 int main_stat(int argc, char *argv[]);
 int main_isa(int argc, char *argv[]);
 int main_extract(int argc, char *argv[]);
+int main_var(int argc, char *argv[]);
+int main_hapshare(int argc, char *argv[]);
 
 static int usage(FILE *fp)
 {
@@ -49,6 +51,8 @@ static int usage(FILE *fp)
 	fprintf(fp, "  Miscellaneous:\n");
 	fprintf(fp, "    get        retrieve the i-th sequence from BWT\n");
 	fprintf(fp, "    extract    extract sequence by coordinate (optionally projected from a reference)\n");
+	fprintf(fp, "    var        on-demand multi-sample variant calling (VCF, HapMap, GWAS dosage)\n");
+	fprintf(fp, "    hapshare   read-free assembly haplotype sharing windows from the index\n");
 	fprintf(fp, "    stat       basic statistics of BWT\n");
 	fprintf(fp, "    kount      count (high-occurrence) k-mers\n");
 	fprintf(fp, "    fa2line    convert FASTX to lines\n");
@@ -80,6 +84,8 @@ int main(int argc, char *argv[])
 	else if (strcmp(argv[1], "get") == 0) ret = main_get(argc-1, argv+1);
 	else if (strcmp(argv[1], "isa") == 0) ret = main_isa(argc-1, argv+1);
 	else if (strcmp(argv[1], "extract") == 0) ret = main_extract(argc-1, argv+1);
+	else if (strcmp(argv[1], "var") == 0) ret = main_var(argc-1, argv+1);
+	else if (strcmp(argv[1], "hapshare") == 0) ret = main_hapshare(argc-1, argv+1);
 	else if (strcmp(argv[1], "kount") == 0) ret = main_kount(argc-1, argv+1);
 	else if (strcmp(argv[1], "fa2line") == 0) ret = main_fa2line(argc-1, argv+1);
 	else if (strcmp(argv[1], "fa2kmer") == 0) ret = main_fa2kmer(argc-1, argv+1);

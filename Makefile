@@ -3,7 +3,7 @@ CFLAGS=		-g -Wall -Wc++-compat -O3
 CPPFLAGS=
 INCLUDES=
 OBJS=		libsais.o libsais64.o kalloc.o kthread.o misc.o io.o rld0.o bre.o rle.o rope.o mrope.o \
-			dawg.o fm-index.o ssa.o sais-ss.o build.o search.o bwa-sw.o lift.o ps4g.o hitcount.o pairing.o isa.o extract.o snap.o errprof.o edstats.o asmqc.o ksw2_extd2_sse.o
+			dawg.o fm-index.o ssa.o sais-ss.o build.o search.o bwa-sw.o lift.o ps4g.o hitcount.o pairing.o isa.o extract.o snap.o errprof.o edstats.o asmqc.o ksw2_extd2_sse.o var.o
 PROG=		ropebwt3
 LIBS=		-lpthread -lz -lm
 
@@ -124,6 +124,8 @@ depend:
 
 # DO NOT DELETE
 
+asmqc.o: asmqc.c rb3priv.h io.h lift.h asmvar.h ketopt.h kthread.h ksw2.h \
+ kalloc.h fm-index.h rld0.h mrope.h rope.h isa.h
 bre.o: bre.c bre.h
 build.o: build.c rb3priv.h fm-index.h rld0.h mrope.h rope.h io.h rle.h \
  bre.h ketopt.h kthread.h
@@ -141,6 +143,7 @@ io.o: io.c rb3priv.h io.h kseq.h
 isa.o: isa.c rb3priv.h fm-index.h rld0.h mrope.h rope.h io.h ketopt.h \
  isa.h
 kalloc.o: kalloc.c kalloc.h
+ksw2_extd2_sse.o: ksw2_extd2_sse.c ksw2.h
 kthread.o: kthread.c kthread.h
 libsais.o: libsais.c libsais.h
 libsais64.o: libsais64.c libsais.h libsais64.h
@@ -150,8 +153,8 @@ main.o: main.c rb3priv.h fm-index.h rld0.h mrope.h rope.h io.h ketopt.h
 misc.o: misc.c rb3priv.h
 mrope.o: mrope.c mrope.h rope.h rle.h
 pairing.o: pairing.c pairing.h
-ps4g.o: ps4g.c rb3priv.h ps4g.h io.h lift.h kseq.h
-rld0.o: rld0.c rld0.h bre.h
+ps4g.o: ps4g.c rb3priv.h ps4g.h io.h lift.h kseq.h kthread.h
+rld0.o: rld0.c rld0.h kthread.h bre.h
 rle.o: rle.c rle.h
 rope.o: rope.c rle.h rope.h
 sais-ss.o: sais-ss.c rb3priv.h libsais.h libsais64.h
@@ -161,6 +164,12 @@ search.o: search.c fm-index.h rb3priv.h rld0.h mrope.h rope.h io.h \
 snap.o: snap.c rb3priv.h snap.h
 ssa.o: ssa.c rb3priv.h fm-index.h rld0.h mrope.h rope.h io.h kalloc.h \
  kthread.h ketopt.h ksort.h
+var.o: var.c rb3priv.h fm-index.h rld0.h mrope.h rope.h io.h ketopt.h \
+ kalloc.h kthread.h lift.h ps4g.h isa.h snap.h asmvar.h
+test/test_asmqc.o: test/test_asmqc.c test/../asmqc.c test/../rb3priv.h \
+ test/../io.h test/../lift.h test/../asmvar.h test/../ketopt.h \
+ test/../kthread.h test/../ksw2.h test/../kalloc.h test/../fm-index.h \
+ test/../rld0.h test/../mrope.h test/../rope.h test/../isa.h
 test/test_edstats.o: test/test_edstats.c edstats.h
 test/test_errprof.o: test/test_errprof.c errprof.h
 test/test_extract.o: test/test_extract.c rb3priv.h fm-index.h rb3priv.h \
