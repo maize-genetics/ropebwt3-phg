@@ -4458,15 +4458,8 @@ int main_search(int argc, char *argv[]) // "sw" and "mem" share the same CLI
 	if (opt.err_max_ev != -1 || opt.err_hist_fn || opt.err_stats || opt.err_noclip || opt.err_clip_rej || opt.err_cigar || opt.min_match_frac > 0.0)
 		p.err_on = 1;
 	p.err_edit = (opt.err_noclip || opt.err_clip_rej || opt.err_cigar || opt.min_match_frac > 0.0);
-	if (opt.header && !opt.no_tsv && !opt.paf) {
-		if (opt.algo == RB3_SA_REFMAP) write_refmap_header(&opt, p.err_edit);
-		else if (opt.algo == RB3_SA_CHAIN) {
-			printf("qname\trefContig\trefPos\tgameteSet");
-			if (opt.lift_fn) printf("\tpavClass");
-			if (opt.paired) printf("\tpeClass");
-			putchar('\n');
-		}
-	}
+	if (opt.header && !opt.no_tsv && !opt.paf && opt.algo == RB3_SA_REFMAP)
+		write_refmap_header(&opt, p.err_edit);
 	p.err_on = (opt.err_max_ev != -1 || opt.err_hist_fn || opt.err_stats || p.err_edit);
 	p.err_cut = opt.err_max_ev >= 0? opt.err_max_ev : -1;
 	memset(p.err_nfilt, 0, sizeof(p.err_nfilt));

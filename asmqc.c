@@ -2492,7 +2492,6 @@ void rb3_asm_align_segment(const uint8_t *R, int64_t lr, const uint8_t *A, int64
 		*ins_out = out;
 		*n_ins_out = qb.n_gi;
 	}
-	free(qb.gi); free(qb.gpool);
 	free(st.hist);
 	qa_buf_free(&qb);
 }

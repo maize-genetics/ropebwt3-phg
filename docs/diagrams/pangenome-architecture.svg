@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" width="980" height="420" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  <rect width="980" height="420" fill="#f8fafc" rx="12"/>
+  <text x="490" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#0f172a">PHG-Ropewalk Architecture: One Index Replaces FASTAs and Static VCFs</text>
+  <text x="490" y="54" text-anchor="middle" font-size="12" fill="#475569">Build once from genome assemblies, then query sequence, variants, haplotype sharing, DNA reads, and RNA-seq directly from memory-mapped files</text>
+
+  <!-- Column 1: Input Assemblies -->
+  <rect x="28" y="88" width="186" height="270" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#sh)"/>
+  <rect x="28" y="88" width="186" height="34" rx="10" fill="#1e293b"/>
+  <rect x="28" y="106" width="186" height="16" fill="#1e293b"/>
+  <text x="121" y="110" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">1. Genome Assemblies</text>
+
+  <rect x="44" y="138" width="154" height="34" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+  <text x="121" y="159" text-anchor="middle" font-size="12" font-weight="600" fill="#1e3a8a">Reference (B73_chr*)</text>
+
+  <rect x="44" y="182" width="154" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="121" y="200" text-anchor="middle" font-size="11.5" fill="#334155">Founder 1 (Mo17_chr*)</text>
+  <rect x="44" y="218" width="154" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="121" y="236" text-anchor="middle" font-size="11.5" fill="#334155">Founder 2 (Oh43_chr*)</text>
+  <rect x="44" y="254" width="154" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="121" y="272" text-anchor="middle" font-size="11.5" fill="#334155">Founder N (Ki3_chr* ...)</text>
+
+  <rect x="44" y="298" width="154" height="44" rx="6" fill="#fef3c7" stroke="#d97706" stroke-dasharray="4 3"/>
+  <text x="121" y="317" text-anchor="middle" font-size="10.5" font-weight="600" fill="#92400e">Pre-screen with asmqc-fa</text>
+  <text x="121" y="332" text-anchor="middle" font-size="10" fill="#92400e">Archive FASTAs after build</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="214" y1="223" x2="264" y2="223" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="239" y="205" text-anchor="middle" font-size="9.5" font-weight="600" fill="#475569">build</text>
+  <text x="239" y="216" text-anchor="middle" font-size="9.5" fill="#475569">ssa, lift</text>
+
+  <!-- Column 2: Compressed Pangenome Index -->
+  <rect x="268" y="88" width="236" height="270" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="2" filter="url(#sh)"/>
+  <rect x="268" y="88" width="236" height="34" rx="10" fill="#0f766e"/>
+  <rect x="268" y="106" width="236" height="16" fill="#0f766e"/>
+  <text x="386" y="110" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">2. Shared mmap Index (-M)</text>
+
+  <rect x="284" y="138" width="204" height="38" rx="6" fill="#ccfbf1" stroke="#0d9488"/>
+  <text x="294" y="154" font-size="11.5" font-weight="700" fill="#134e4a">pan.fmd</text>
+  <text x="294" y="169" font-size="10" fill="#115e59">RL-BWT of all genomes (both strands)</text>
+
+  <rect x="284" y="184" width="204" height="38" rx="6" fill="#ccfbf1" stroke="#0d9488"/>
+  <text x="294" y="200" font-size="11.5" font-weight="700" fill="#134e4a">pan.fmd.ssa  (SSA\2)</text>
+  <text x="294" y="215" font-size="10" fill="#115e59">8-byte aligned sampled SA (mmap)</text>
+
+  <rect x="284" y="230" width="204" height="38" rx="6" fill="#ccfbf1" stroke="#0d9488"/>
+  <text x="294" y="246" font-size="11.5" font-weight="700" fill="#134e4a">pan.lift  (LIFT\2)</text>
+  <text x="294" y="261" font-size="10" fill="#115e59">16-byte anchors + k/stride/hash (mmap)</text>
+
+  <rect x="284" y="276" width="204" height="34" rx="6" fill="#e0f2fe" stroke="#0284c7"/>
+  <text x="294" y="292" font-size="11.5" font-weight="700" fill="#0c4a6e">pan.fmd.isa</text>
+  <text x="294" y="305" font-size="10" fill="#0369a1">4 kb entry points for fast extraction</text>
+
+  <rect x="284" y="318" width="204" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="294" y="336" font-size="10.5" fill="#334155">pan.fmd.len.gz  (names + lengths)</text>
+
+  <!-- Arrows 2 -> 3 -->
+  <path d="M 504 148 L 548 112" stroke="#475569" stroke-width="1.7" fill="none" marker-end="url(#arr)"/>
+  <path d="M 504 185 L 548 168" stroke="#475569" stroke-width="1.7" fill="none" marker-end="url(#arr)"/>
+  <path d="M 504 223 L 548 223" stroke="#475569" stroke-width="1.7" fill="none" marker-end="url(#arr)"/>
+  <path d="M 504 261 L 548 279" stroke="#475569" stroke-width="1.7" fill="none" marker-end="url(#arr)"/>
+  <path d="M 504 298 L 548 334" stroke="#475569" stroke-width="1.7" fill="none" marker-end="url(#arr)"/>
+
+  <!-- Column 3: 5 Direct Query Paths -->
+  <rect x="554" y="88" width="398" height="48" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5" filter="url(#sh)"/>
+  <rect x="554" y="88" width="98" height="48" rx="8" fill="#2563eb"/>
+  <rect x="640" y="88" width="12" height="48" fill="#2563eb"/>
+  <text x="603" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">extract</text>
+  <text x="603" y="124" text-anchor="middle" font-size="9.5" fill="#dbeafe">--to=ALL</text>
+  <text x="666" y="109" font-size="11.5" font-weight="600" fill="#0f172a">Sequence on Demand (No FASTAs)</text>
+  <text x="666" y="125" font-size="10.5" fill="#475569">FASTA across any/all founders, or 6-col BED projections</text>
+
+  <rect x="554" y="144" width="398" height="48" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5" filter="url(#sh)"/>
+  <rect x="554" y="144" width="98" height="48" rx="8" fill="#7c3aed"/>
+  <rect x="640" y="144" width="12" height="48" fill="#7c3aed"/>
+  <text x="603" y="165" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">var / asmqc-idx</text>
+  <text x="603" y="180" text-anchor="middle" font-size="9.5" fill="#ede9fe">stream stdout</text>
+  <text x="666" y="165" font-size="11.5" font-weight="600" fill="#0f172a">SNPs &amp; Indels → Direct to GWAS</text>
+  <text x="666" y="181" font-size="10.5" fill="#475569">Multi-sample VCFv4.2, TASSEL HapMap, dosage (0/1/2/NA)</text>
+
+  <rect x="554" y="200" width="398" height="48" rx="8" fill="#ffffff" stroke="#0891b2" stroke-width="1.5" filter="url(#sh)"/>
+  <rect x="554" y="200" width="98" height="48" rx="8" fill="#0891b2"/>
+  <rect x="640" y="200" width="12" height="48" fill="#0891b2"/>
+  <text x="603" y="221" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">hapshare</text>
+  <text x="603" y="236" text-anchor="middle" font-size="9.5" fill="#cffafe">read-free</text>
+  <text x="666" y="221" font-size="11.5" font-weight="600" fill="#0f172a">Assembly Haplotype Sharing</text>
+  <text x="666" y="237" font-size="10.5" fill="#475569">Cluster IDs across founders: compact TSV, --matrix, --npy</text>
+
+  <rect x="554" y="256" width="398" height="48" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.5" filter="url(#sh)"/>
+  <rect x="554" y="256" width="98" height="48" rx="8" fill="#059669"/>
+  <rect x="640" y="256" width="12" height="48" fill="#059669"/>
+  <text x="603" y="277" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">refmap</text>
+  <text x="603" y="292" text-anchor="middle" font-size="9.5" fill="#d1fae5">--preset grits</text>
+  <text x="666" y="277" font-size="11.5" font-weight="600" fill="#0f172a">DNA Read Placement &amp; Imputation</text>
+  <text x="666" y="293" font-size="10.5" fill="#475569">PS4G v2.0, ternary .npy (GRITS), PAF, headered TSV</text>
+
+  <rect x="554" y="312" width="398" height="48" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.5" filter="url(#sh)"/>
+  <rect x="554" y="312" width="98" height="48" rx="8" fill="#d97706"/>
+  <rect x="640" y="312" width="12" height="48" fill="#d97706"/>
+  <text x="603" y="333" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">chain</text>
+  <text x="603" y="348" text-anchor="middle" font-size="9.5" fill="#fef3c7">RNA-seq</text>
+  <text x="666" y="333" font-size="11.5" font-weight="600" fill="#0f172a">Spliced Chaining &amp; PAV Anchoring</text>
+  <text x="666" y="349" font-size="10.5" fill="#475569">Exon SMEM chains, founder intersection, breakpoint PAVs</text>
+
+  <!-- Footer -->
+  <text x="490" y="394" text-anchor="middle" font-size="10.5" fill="#64748b">Also includes original ropebwt3 search commands: mem, sw (paired-end enabled), hapdiv, suffix, kount, get</text>
+</svg>

@@ -1,4 +1,12 @@
-# SNP and indel calls for assemblies: `asmqc-fa --gvcf`, `asmqc-idx`, and the SNP-run screen
+# SNP and indel calls for assemblies: `var`, `asmqc-fa --gvcf`, `asmqc-idx`, and the SNP-run screen
+
+![On-demand variant calling and direct streaming to GWAS](diagrams/varcall-to-gwas.svg)
+
+> **Multi-sample / GWAS streaming?** Use [`ropebwt3 var`](var.md) to query any region (or whole genome) straight
+> from the index and stream VCFv4.2, TASSEL HapMap, or numeric dosage directly to stdout. This page covers full
+> per-assembly gVCFs (`asmqc-fa --gvcf` / `asmqc-idx --gvcf`) and the SNP-run screen.
+>
+> Note: `--variants` now emits a consistent **7-column** TSV (`#asm_seq  ref_seq  pos(1-based)  type  ref|ref_len  alt|asm_len  extra`, with `.` for `SNP`/`DEL`/`INS` and the replacement reason code for `REP`).
 
 Two things, both built on the assembly-QC alignment ([asmqc-guide.md](asmqc-guide.md)):
 

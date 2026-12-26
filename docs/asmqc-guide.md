@@ -34,8 +34,11 @@ These are the same kinds of numbers PHGv2 computes from an AnchorWave alignment
 - **To rank assemblies by divergence** (SNP and indel load) when AnchorWave would be too slow for the
   number of candidates.
 
-It is **not** a replacement for AnchorWave when you need the alignment itself (gVCF / MAF) for
-downstream work.
+For **per-assembly gVCFs** from the same alignment engine, pass `--gvcf DIR` (or run `ropebwt3 asmqc-idx --gvcf`
+straight from an index; see [variant-calls.md](variant-calls.md)). For **multi-sample SNPs/deletions streamed
+directly to GWAS** (VCFv4.2, HapMap, dosage), see [`ropebwt3 var`](var.md). AnchorWave remains the reference
+gold standard for full whole-genome gVCF/MAF validation in highly repetitive regions (see
+[asmqc.md](asmqc.md#agreement-with-anchorwave)).
 
 ## How it works, in one picture
 

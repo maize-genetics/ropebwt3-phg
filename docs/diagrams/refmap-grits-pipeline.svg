@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="s3" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  <rect width="960" height="360" fill="#f8fafc" rx="12"/>
+  <text x="480" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">refmap (--preset grits): Read Placement &amp; Imputation Matrix Pipeline</text>
+  <text x="480" y="51" text-anchor="middle" font-size="11.5" fill="#475569">Places both reference-present (EXACT) and non-reference insertion reads (PLACED) using joint copy walking + LIFT\2 projection</text>
+
+  <!-- Box 1: Reads -->
+  <rect x="26" y="88" width="136" height="114" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5" filter="url(#s3)"/>
+  <text x="94" y="112" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">DNA Reads</text>
+  <text x="94" y="130" text-anchor="middle" font-size="10.5" fill="#475569">FASTQ / FASTA</text>
+  <text x="94" y="146" text-anchor="middle" font-size="10" fill="#64748b">SE or --paired</text>
+  <rect x="40" y="160" width="108" height="28" rx="5" fill="#e2e8f0"/>
+  <text x="94" y="178" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">Batch dedup + prefetch</text>
+
+  <line x1="162" y1="145" x2="196" y2="145" stroke="#475569" stroke-width="1.8" marker-end="url(#a3)"/>
+
+  <!-- Box 2: BWT search & joint walk -->
+  <rect x="200" y="88" width="174" height="114" rx="8" fill="#ffffff" stroke="#0f766e" stroke-width="1.6" filter="url(#s3)"/>
+  <text x="287" y="112" text-anchor="middle" font-size="12" font-weight="700" fill="#0f766e">FM-Index Locate</text>
+  <text x="287" y="130" text-anchor="middle" font-size="10" fill="#334155">Whole-read match</text>
+  <text x="287" y="145" text-anchor="middle" font-size="10" fill="#334155">or longest SMEM core</text>
+  <rect x="214" y="158" width="146" height="30" rx="5" fill="#ccfbf1"/>
+  <text x="287" y="171" text-anchor="middle" font-size="9.5" font-weight="600" fill="#134e4a">Joint copy walk (SSA\2)</text>
+  <text x="287" y="183" text-anchor="middle" font-size="9" fill="#115e59">auto max_locate = 2N</text>
+
+  <line x1="374" y1="145" x2="408" y2="145" stroke="#475569" stroke-width="1.8" marker-end="url(#a3)"/>
+
+  <!-- Box 3: Classify + Lift + Filters -->
+  <rect x="412" y="76" width="212" height="138" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.6" filter="url(#s3)"/>
+  <text x="518" y="99" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">Classify, Lift &amp; Filter</text>
+  <rect x="426" y="110" width="88" height="28" rx="5" fill="#dbeafe" stroke="#3b82f6"/>
+  <text x="470" y="128" text-anchor="middle" font-size="10" font-weight="700" fill="#1e3a8a">EXACT</text>
+  <rect x="522" y="110" width="88" height="28" rx="5" fill="#d1fae5" stroke="#10b981"/>
+  <text x="566" y="128" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">PLACED (lift)</text>
+  <text x="518" y="156" text-anchor="middle" font-size="9.5" fill="#334155">chain-nb=3, local-win=20 kb, interp</text>
+  <rect x="426" y="166" width="184" height="36" rx="5" fill="#fef3c7" stroke="#d97706"/>
+  <text x="518" y="181" text-anchor="middle" font-size="9.5" font-weight="600" fill="#92400e">MULTI / FILTERED / UNPLACED</text>
+  <text x="518" y="195" text-anchor="middle" font-size="9" fill="#92400e">chr-agree=1, spread≤1Mb, edit≤1</text>
+
+  <line x1="624" y1="145" x2="658" y2="145" stroke="#475569" stroke-width="1.8" marker-end="url(#a3)"/>
+
+  <!-- Box 4: Online PS4G + Outputs -->
+  <rect x="662" y="76" width="272" height="138" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.6" filter="url(#s3)"/>
+  <text x="798" y="99" text-anchor="middle" font-size="12" font-weight="700" fill="#5b21b6">Online Hash Aggregator</text>
+  <text x="798" y="115" text-anchor="middle" font-size="9.5" fill="#475569">64-bit offsets, no 256-gamete cap, low RAM</text>
+  <rect x="676" y="126" width="244" height="24" rx="4" fill="#ede9fe"/>
+  <text x="798" y="142" text-anchor="middle" font-size="10" font-weight="600" fill="#4c1d95">sample.ps4g  (PS4G v2.0 counts)</text>
+  <rect x="676" y="155" width="244" height="24" rx="4" fill="#ede9fe"/>
+  <text x="798" y="171" text-anchor="middle" font-size="10" font-weight="600" fill="#4c1d95">sample.npy  (streamed in 8k-row blocks)</text>
+  <rect x="676" y="184" width="244" height="22" rx="4" fill="#f1f5f9"/>
+  <text x="798" y="199" text-anchor="middle" font-size="9.5" fill="#334155">--header TSV  |  --paf  |  --no-tsv</text>
+
+  <!-- Bottom diagram: widened .npy column layout -->
+  <text x="480" y="250" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Widened --anchor-dist-npy Matrix Layout: int32 shape (n_rows, 3 × N + 2)</text>
+  <rect x="60" y="264" width="240" height="44" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="180" y="283" text-anchor="middle" font-size="11" font-weight="700" fill="#1e3a8a">Read Counts / Presence</text>
+  <text x="180" y="299" text-anchor="middle" font-size="9.5" fill="#1e40af">cols 0 .. N-1</text>
+
+  <rect x="306" y="264" width="250" height="44" rx="5" fill="#d1fae5" stroke="#059669" stroke-width="1.4"/>
+  <text x="431" y="283" text-anchor="middle" font-size="11" font-weight="700" fill="#065f46">Ternary Read Sharing</text>
+  <text x="431" y="299" text-anchor="middle" font-size="9.5" fill="#047857">1=match, 0=diverged, -1=deletion</text>
+
+  <rect x="562" y="264" width="240" height="44" rx="5" fill="#fef3c7" stroke="#d97706" stroke-width="1.4"/>
+  <text x="682" y="283" text-anchor="middle" font-size="11" font-weight="700" fill="#92400e">Nearest Anchor Dist (bp)</text>
+  <text x="682" y="299" text-anchor="middle" font-size="9.5" fill="#b45309">cols 2N .. 3N-1 (-1 = none)</text>
+
+  <rect x="808" y="264" width="92" height="44" rx="5" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="854" y="283" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">Labels</text>
+  <text x="854" y="299" text-anchor="middle" font-size="9.5" fill="#475569">gA, gB</text>
+
+  <text x="480" y="334" text-anchor="middle" font-size="10" fill="#64748b">Accompanied by .bins.tsv, .gametes.tsv, and .layout.tsv sidecars — one row per unique (contig, bin, gameteSet)</text>
+</svg>

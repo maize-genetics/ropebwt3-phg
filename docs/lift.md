@@ -23,8 +23,13 @@ ropebwt3 lift --ref-prefix=B73 -k 50 -s 200 -t 16 -o pan.k50_s200.lift pan.fmd B
 - **Inputs:** the index `pan.fmd` with `pan.fmd.ssa` and `pan.fmd.len.gz` beside it, and the reference FASTA(s),
   with the same contig names as in the index (the renamed `B73_chr1`... file). It stops with
   `ERROR: lift needs .ssa and .len.gz` or `ERROR: no sequence starts with '<prefix>'` otherwise.
-- **Output:** one binary file (`-o`, standard output by default). `k` and `s` are **not stored in the file**: put
-  them in the file name, and pass the same values to `asmqc` (`-k`, `-s`) and `extract` (`--lift-k`).
+- **Output:** one binary file (`-o`, standard output by default) in **`LIFT\2`** format: 16-byte compact records
+  (`uint32_t cpos, rpos; int32_t csid, rsid` — 33% smaller than `LIFT\1`), 8-byte aligned for zero-copy `mmap`
+  (`-M`), and storing `k`, `stride`, `ref_prefix`, and a sequence-table checksum in the header. `extract`, `refmap`,
+  and `asmqc` read `LIFT\2` metadata automatically (and remain backwards-compatible with legacy `LIFT\1` files).
+  The builder uses batched joint copy walking with no 64-assembly cap (previously truncated above 64 taxa).
+- **Companion `SSA\2`:** `ropebwt3 ssa` now writes 8-byte aligned `SSA\2` for shared `mmap` (`--v1` writes legacy
+  `SSA\1`); all readers accept both.
 
 ## Options
 

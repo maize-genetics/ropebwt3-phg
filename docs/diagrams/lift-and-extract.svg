@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 350" width="920" height="350" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="a2g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <rect width="920" height="350" fill="#f8fafc" rx="12"/>
+  <text x="460" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">How lift ("Second SSA") + isa + Boundary Snapping Extracts Any Founder</text>
+  <text x="460" y="51" text-anchor="middle" font-size="11.5" fill="#475569">Project reference interval [start, end) through LIFT\2 anchors, snap 64-bp flanks to exact bases, then LF-walk from 4 kb .isa entry points</text>
+
+  <!-- Step 1: Reference -->
+  <text x="40" y="92" font-size="12" font-weight="700" fill="#1e3a8a">Reference (B73_chr1)</text>
+  <rect x="40" y="102" width="840" height="24" rx="5" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <!-- Requested interval -->
+  <rect x="250" y="99" width="380" height="30" rx="4" fill="#93c5fd" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="440" y="118" text-anchor="middle" font-size="11" font-weight="700" fill="#1e3a8a">Requested interval [start, end)</text>
+  <!-- Unique k-mer anchors on ref -->
+  <rect x="145" y="102" width="16" height="24" fill="#0f766e"/>
+  <rect x="220" y="102" width="16" height="24" fill="#0f766e"/>
+  <rect x="330" y="102" width="16" height="24" fill="#0f766e"/>
+  <rect x="520" y="102" width="16" height="24" fill="#0f766e"/>
+  <rect x="645" y="102" width="16" height="24" fill="#0f766e"/>
+  <rect x="745" y="102" width="16" height="24" fill="#0f766e"/>
+
+  <!-- Projection arrows -->
+  <line x1="228" y1="126" x2="210" y2="188" stroke="#0d9488" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <line x1="338" y1="126" x2="310" y2="188" stroke="#0d9488" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <line x1="528" y1="126" x2="590" y2="188" stroke="#0d9488" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <line x1="653" y1="126" x2="725" y2="188" stroke="#0d9488" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="455" y="160" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f766e">LIFT\2 unique anchors (16 B each, mmap'd, k &amp; stride stored in header)</text>
+
+  <!-- Step 2: Boundary arrows -->
+  <line x1="250" y1="129" x2="240" y2="188" stroke="#2563eb" stroke-width="2" marker-end="url(#a2)"/>
+  <line x1="630" y1="129" x2="695" y2="188" stroke="#2563eb" stroke-width="2" marker-end="url(#a2)"/>
+
+  <!-- Founder chromosome (with insertion!) -->
+  <text x="40" y="180" font-size="12" font-weight="700" fill="#065f46">Founder (Oh43_chr1 — with insertion inside interval)</text>
+  <rect x="40" y="190" width="840" height="24" rx="5" fill="#d1fae5" stroke="#10b981" stroke-width="1.2"/>
+  <rect x="240" y="187" width="455" height="30" rx="4" fill="#a7f3d0" stroke="#059669" stroke-width="2"/>
+  <!-- Insertion block -->
+  <rect x="420" y="189" width="110" height="26" fill="#fde68a" stroke="#d97706"/>
+  <text x="475" y="206" text-anchor="middle" font-size="10" font-weight="600" fill="#92400e">novel insertion</text>
+  <!-- Corresponding anchors -->
+  <rect x="202" y="190" width="16" height="24" fill="#0f766e"/>
+  <rect x="302" y="190" width="16" height="24" fill="#0f766e"/>
+  <rect x="582" y="190" width="16" height="24" fill="#0f766e"/>
+  <rect x="717" y="190" width="16" height="24" fill="#0f766e"/>
+
+  <!-- Snap callouts -->
+  <rect x="196" y="228" width="142" height="40" rx="6" fill="#eff6ff" stroke="#3b82f6"/>
+  <text x="267" y="245" text-anchor="middle" font-size="10" font-weight="700" fill="#1e40af">64-bp flank snap</text>
+  <text x="267" y="259" text-anchor="middle" font-size="9.5" fill="#1e3a8a">exact homologous start</text>
+  <rect x="598" y="228" width="142" height="40" rx="6" fill="#eff6ff" stroke="#3b82f6"/>
+  <text x="669" y="245" text-anchor="middle" font-size="10" font-weight="700" fill="#1e40af">64-bp flank snap</text>
+  <text x="669" y="259" text-anchor="middle" font-size="9.5" fill="#1e3a8a">exact homologous end</text>
+
+  <!-- Step 3: ISA extraction + multi-founder output -->
+  <rect x="40" y="286" width="405" height="46" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.4"/>
+  <text x="58" y="305" font-size="11" font-weight="700" fill="#0c4a6e">Fast extraction via pan.fmd.isa</text>
+  <text x="58" y="321" font-size="10" fill="#475569">Nearest 4 kb entry point → short backward LF-walk (no full-chr scan)</text>
+
+  <line x1="445" y1="309" x2="480" y2="309" stroke="#059669" stroke-width="2" marker-end="url(#a2g)"/>
+
+  <rect x="486" y="286" width="394" height="46" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.4"/>
+  <text x="504" y="305" font-size="11" font-weight="700" fill="#065f46">Output: --to=ALL --include-ref  |  --project-only --bed</text>
+  <text x="504" y="321" font-size="10" fill="#475569">Reverse-complements inverted loci automatically; joins adjacent tiles cleanly</text>
+</svg>

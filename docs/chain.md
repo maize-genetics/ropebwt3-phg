@@ -1,5 +1,10 @@
 # RNA-seq reads: colinear chaining and PAV placement with `chain`
 
+![RNA-seq colinear chaining and PAV breakpoint anchoring](diagrams/chain-rnaseq-pav.svg)
+
+Pass `--header` to print column names on stdout, and `-M` to share `.fmd`, `.ssa` (`SSA\2`), and `.lift` (`LIFT\2`)
+pages across processes. Auto `--chain-max-occ` now scales up to 1,024 (previously capped at 256).
+
 
 `refmap` places a read as a whole, which suits DNA. An RNAseq read is different:
 splicing and sequencing error both **fragment** it into several exact matches, so

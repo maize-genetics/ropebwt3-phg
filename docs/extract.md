@@ -1,12 +1,23 @@
 # Reading sequence out of an index: `isa` and `extract`
 
-`ropebwt3 extract` returns the sequence of any stretch of any genome in the index, read straight from the index,
-so the FASTA files are not needed. You can ask in two ways:
+`ropebwt3 extract` returns the sequence of any stretch of any (or all) genomes in the index, read straight from
+the index, so the FASTA files are not needed. You can ask in two ways:
 
 1. **In the genome's own coordinates**: "give me `Oh43_chr1` from 1,000,000 to 1,008,000".
-2. **In reference coordinates, from another genome** (`--lift`): "give me the part of Oh43 that corresponds to
-   B73 `chr1:1,000,000-1,008,000`". `extract` translates the reference interval into Oh43 with the same lift file
-   that `refmap` uses, then returns Oh43's sequence.
+2. **In reference coordinates, from another genome or all founders** (`--lift`): "give me the part of `Oh43` (or
+   `--to=ALL --include-ref`) that corresponds to B73 `chr1:1,000,000-1,008,000`". `extract` translates the reference
+   interval with the same lift file that `refmap` uses, snaps the boundaries, and returns the sequence (or a
+   6-column BED with `--project-only --bed`).
+
+![How lift + isa + boundary snapping extracts any founder](diagrams/lift-and-extract.svg)
+
+> **New in `LIFT\2` & `extract`:**
+> - `--to=ALL` or comma-separated `--to=Oh43,Mo17,Ki3` extracts multiple founders in one command (headers `><qid>|<assembly>`).
+> - `--include-ref` prepends the reference sequence when using `--to=ALL` or a list.
+> - `--bed` (with `--project-only`) outputs standard 6-column BED for direct `bedtools` piping.
+> - `LIFT\2` stores `k` automatically (so `--lift-k` is optional for `LIFT\2` files), and `-M` mmaps both `.fmd` and `.lift`.
+> - `-f -` streams stdin queries in 4,096-row batches without buffering all of stdin in memory.
+> - Reference-position indexing uses all `-t` threads (`rb3_lift_ridx_build_mt`).
 
 The exact coordinate rules, how entry points are chosen, how ends are snapped, every `--project-only` code and the
 full measurements are in [extract/DETAILS.md](extract/DETAILS.md).

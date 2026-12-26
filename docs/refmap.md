@@ -15,6 +15,15 @@ Contents: [Quick start](#quick-start) · [Walk-through](#walk-through-a-toy-pang
 [Paired-end](#paired-end-reads---paired) · [GRITS](#grits) · [Speed](#speed-and-memory) ·
 [Accuracy](#accuracy) · [All options](#all-options) · [Deprecated](#deprecated)
 
+![refmap --preset grits pipeline](diagrams/refmap-grits-pipeline.svg)
+
+> **New flags & scale upgrades:**
+> - `--preset=grits` applies the full validated GRITS option bundle in one flag (subsequent flags override).
+> - `--header` prints a matching tab-separated column header line reflecting all active flags.
+> - `--paf` emits standard 12-column PAF for `EXACT` and `PLACED` reads.
+> - `-M` now memory-maps `.fmd`, `.ssa` (`SSA\2`), and `.lift` (`LIFT\2`), sharing pages across processes.
+> - `max_locate` and `ed_max_loc` auto-scale to `>= 2 * #taxa`, and PS4G uses online hash aggregation with 64-bit offsets and no 256-gamete cap.
+
 ## Quick start
 
 ```sh

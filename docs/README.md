@@ -6,10 +6,13 @@ Start with the repository [README](../README.md). The pages below go into depth;
 
 | Section | Page | What it covers |
 |---|---|---|
-| 1. Index | [build.md](build.md) | `build`, `ssa`, `.len.gz`, adding assemblies, `merge`, `check_index.sh`, file formats, every option, measured build times and disk |
-| | [lift.md](lift.md) | `lift`: anchors, `-k 50 -s 200` for read placement, every option, run times |
-| 2. Getting things out | [extract.md](extract.md) | `isa` and `extract`: coordinates, translation through the lift, every option, accuracy and speed |
-| | [variant-calls.md](variant-calls.md) | SNP/indel gVCFs with `asmqc-fa --gvcf` and `asmqc-idx`, the SNP-run screen, options, accuracy against AnchorWave, cost |
+| **Start here** | [cookbook.md](cookbook.md) | **PHG-Ropewalk Cookbook**: end-to-end recipes replacing FASTAs & static VCFs, piping SNPs directly to GWAS |
+| 1. Index | [build.md](build.md) | `build`, `ssa` (`SSA\2`), `.len.gz`, adding assemblies, `merge`, `check_index.sh`, file formats, every option |
+| | [lift.md](lift.md) | `lift` (`LIFT\2`, 16-byte mmap anchors): `-k 50 -s 200` for read placement, metadata, every option, run times |
+| 2. Getting things out | [extract.md](extract.md) | `isa` and `extract` (incl. `--to=ALL`, `--include-ref`, `--bed`, streaming stdin) |
+| | [var.md](var.md) | **`var`**: on-demand multi-sample variant calling streamed to VCFv4.2, TASSEL HapMap, or GWAS dosage |
+| | [hapshare.md](hapshare.md) | **`hapshare`**: read-free assembly haplotype sharing windows (compact TSV, `--matrix`, `--npy`) |
+| | [variant-calls.md](variant-calls.md) | per-assembly gVCFs with `asmqc-fa --gvcf` and `asmqc-idx`, the SNP-run screen, accuracy vs AnchorWave |
 | | [asmqc-guide.md](asmqc-guide.md) | assembly QC user guide: what it reports, quick start, reading the output, the gVCF format, review workflow, FAQ |
 | | [asmqc.md](asmqc.md) | assembly QC technical reference: method, every column, `asmqc` options, agreement with AnchorWave, experimental switches |
 | 3. Read alignment | [refmap.md](refmap.md) | `refmap`: walk-through on the toy pangenome in [examples/](examples/), statuses, output table, PS4G/npy, paired-end, the GRITS option set and what it is worth, speed, accuracy, every option, deprecated modes |
@@ -24,6 +27,16 @@ Scripts with their own documentation: [../scripts/genic-prescreen/README.md](../
 (SNP-run screen; [VALIDATION.md](../scripts/genic-prescreen/VALIDATION.md)), and the Claude Code skill
 [../.claude/skills/ropebwt3-phg/SKILL.md](../.claude/skills/ropebwt3-phg/SKILL.md) (index build, check and extension
 scripts).
+
+## Feature Diagrams
+
+| Diagram | Shows |
+|---|---|
+| [diagrams/pangenome-architecture.svg](diagrams/pangenome-architecture.svg) | End-to-end PHG-Ropewalk architecture (one shared index → 5 query workflows) |
+| [diagrams/lift-and-extract.svg](diagrams/lift-and-extract.svg) | How `lift` + `isa` + 64-bp flank snapping extracts any or all founders |
+| [diagrams/varcall-to-gwas.svg](diagrams/varcall-to-gwas.svg) | How `var` / `asmqc-idx` align from the index and stream VCF / HapMap / dosage to GWAS |
+| [diagrams/refmap-grits-pipeline.svg](diagrams/refmap-grits-pipeline.svg) | How `refmap --preset grits` builds PS4G v2.0 and the widened ternary `.npy` matrix |
+| [diagrams/chain-rnaseq-pav.svg](diagrams/chain-rnaseq-pav.svg) | How `chain` handles spliced exon SMEMs and non-reference PAV breakpoint reads |
 
 ## Design notes and history (background only)
 

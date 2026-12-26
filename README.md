@@ -2,14 +2,18 @@
 
 A fork of [ropebwt3](https://github.com/lh3/ropebwt3) by Heng Li (MIT licence) for plant pangenomes. Many genome
 assemblies of a species go into one compressed FM-index; one of them is the **reference**. On top of the original
-commands, the fork adds a map from every assembly to the reference (`lift`), read placement on the reference
-through the pangenome (`refmap`, `chain`), fast assembly QC and SNP/indel calls (`asmqc-fa`, `asmqc-idx`,
-`asmqc`), and sequence extraction by coordinate (`isa`, `extract`). It produces the read matrices used by the
-GRITS founder-imputation pipeline. The original code, licence and attribution are kept: see
-[`LICENSE.txt`](LICENSE.txt), [`NOTICE`](NOTICE) and [Citation](#cite).
+commands, the fork adds a compact, memory-mappable map from every assembly to the reference (`lift`, `LIFT\2`),
+sequence extraction across any or all founders (`isa`, `extract --to=ALL`), **on-demand multi-sample variant calling
+streamed straight to GWAS** (`var`: VCFv4.2, TASSEL HapMap, dosage), **read-free assembly haplotype sharing**
+(`hapshare`), fast assembly QC and gVCF calls (`asmqc-fa`, `asmqc-idx`, `asmqc`), and read placement through the
+pangenome (`refmap --preset grits`, `chain`). It produces the read matrices used by the GRITS founder-imputation
+pipeline. The original code, licence and attribution are kept: see [`LICENSE.txt`](LICENSE.txt), [`NOTICE`](NOTICE)
+and [Citation](#cite).
 
-The binary is still called `ropebwt3`. Every command prints its options when run with no arguments; the
-[documentation index](docs/README.md) lists every page.
+![PHG-Ropewalk Architecture](docs/diagrams/pangenome-architecture.svg)
+
+Start with the [PHG-Ropewalk Cookbook](docs/cookbook.md) for end-to-end recipes, or browse the
+[documentation index](docs/README.md).
 
 ## Contents
 
@@ -66,14 +70,17 @@ ropebwt3 isa pan.fmd
 
 | Task | Command | Page |
 |---|---|---|
-| Sequence of any stretch of any genome, by its own coordinates or by reference coordinates through the lift | `isa`, then `extract` | [docs/extract.md](docs/extract.md) |
-| SNP and indel calls (gVCF) for assemblies, from FASTA or straight from an index | `asmqc-fa --gvcf`, `asmqc-idx --gvcf` | [docs/variant-calls.md](docs/variant-calls.md) |
+| Sequence of any stretch of any or all genomes, by own coordinates or projected from reference | `isa`, then `extract --to=ALL` | [docs/extract.md](docs/extract.md) |
+| **On-demand multi-sample SNPs/deletions streamed to GWAS** (VCFv4.2, TASSEL HapMap, numeric dosage) | `var` | [docs/var.md](docs/var.md) |
+| **Read-free assembly haplotype sharing** across windows (compact TSV, `--matrix`, `--npy`) | `hapshare` | [docs/hapshare.md](docs/hapshare.md) |
+| Full per-assembly gVCFs (reference blocks, insertions, `INV` flags), from FASTA or index | `asmqc-fa --gvcf`, `asmqc-idx --gvcf` | [docs/variant-calls.md](docs/variant-calls.md) |
 | Assembly QC against the reference before indexing (mapped, inverted, other-chromosome and scaffold bp, SNP/indel load) | `asmqc-fa`, then `scripts/asmqc_summary.py`; structure only from a lift: `asmqc` | [docs/asmqc-guide.md](docs/asmqc-guide.md) (user guide), [docs/asmqc.md](docs/asmqc.md) (method, columns, validation) |
 | Regions where a forced alignment gives runs of false SNPs | `scripts/genic-prescreen/` | [docs/variant-calls.md](docs/variant-calls.md#the-snp-run-screen), [scripts/genic-prescreen/README.md](scripts/genic-prescreen/README.md) |
 
 ```sh
-ropebwt3 extract pan.fmd Oh43_chr1:1000000-1008000                                   # Oh43's own coordinates
-ropebwt3 extract --lift=pan.k50_s200.lift --lift-k=50 --ref-prefix=B73 --to=Oh43 pan.fmd B73_chr1:1000000-1008000
+ropebwt3 extract -M --lift=pan.k50_s200.lift --ref-prefix=B73 --to=ALL --include-ref pan.fmd B73_chr1:1000000-1008000 > locus.fa
+ropebwt3 var -M --ref-prefix=B73 --lift=pan.k50_s200.lift --fmt=dosage --diploid-inbred --min-maf=0.05 pan.fmd chr1:1000000-5000000 > gwas.dosage.tsv
+ropebwt3 hapshare -M --ref-prefix=B73 --lift=pan.k50_s200.lift -w 10000 --matrix pan.fmd chr1:1000000-2000000 > hap.tsv
 ropebwt3 asmqc-fa -t 16 --chains batch.chains.tsv --gvcf gvcf/ B73.fa lineA.fa lineB.fa > batch.qc.tsv
 ropebwt3 asmqc-idx --ref-prefix=B73 -t 16 --gvcf gvcf/ pan.fmd Oh43 Mo17 > qc.tsv
 python3 scripts/asmqc_summary.py --qc batch.qc.tsv --chains batch.chains.tsv --out-tsv batch.summary.tsv
@@ -95,14 +102,9 @@ with a toy pangenome: [docs/refmap.md](docs/refmap.md#walk-through-a-toy-pangeno
 # general use
 ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 --lift=pan.k50_s200.lift -t 16 pan.fmd reads.fq.gz > reads.tsv
 
-# GRITS (take the exact command from the GRITS run guide; this is the set it uses)
-ropebwt3 refmap --ref-prefix=B73 --max-occ=-1 -l 19 --lift=pan.k50_s200.lift -t 16 \
-  --ps4g=raw.ps4g --npy=raw.npy --anchor-dist-npy --anchor-dist-thresh=2000 \
-  --lift-local-win=20000 --lift-chain-nb=3 --lift-chain-interp \
-  --placed-min-chr-agree=1 --exact-min-asm-agree=1 --exact-max-ref-hits=1 \
-  --placed-max-spread=1000000 --min-core-len=100 \
-  --err-noclip --err-max-events=1 \
-  --no-tsv pan.fmd reads.fq.gz 2> raw.log
+# GRITS (single --preset=grits flag applies the validated 14-option bundle; later flags override)
+ropebwt3 refmap -M --ref-prefix=B73 --lift=pan.k50_s200.lift --preset=grits -t 16 \
+  --ps4g=raw.ps4g --npy=raw.npy --no-tsv pan.fmd reads.fq.gz 2> raw.log
 ```
 
 - Each read is `EXACT` (in the reference), `PLACED` (only in other assemblies, translated through the lift),
@@ -184,9 +186,7 @@ A full ropebwt3 index consists of three files:
   is the $2i$-th sequence in the BWT and its reverse complement is the
   $(2i+1)$-th sequence. Some commands assume such ordering.
 
-* `<base>.fmd.ssa`: sampled suffix array, generated by the `ssa` command. For
-  now, it is only needed for reporting coordinates in the PAF output of the
-  `sw` command.
+* `<base>.fmd.ssa`: sampled suffix array, generated by the `ssa` command (`SSA\2`, 8-byte aligned for shared `mmap` via `-M`; reads legacy `SSA\1` too). Required for any command that reports positions (`sw` PAF, `mem -p`, `refmap`, `chain`, `lift`, `isa`, `extract`, `var`, `hapshare`, `asmqc-idx`).
 
 * `<base>.fmd.len.gz`: list of sequence names and lengths. It is generated
   with third-party tools/scripts, for example, with `seqtk comp input.fa | cut
@@ -366,7 +366,9 @@ Ropebwt3 is described in
 
 ## <a name="limit"></a>Limitations
 
-* Ropebwt3 is slow on the "locate" operation.
+* High-copy repeat `locate` remains the dominant cost of `refmap` (55–70% of runtime), though joint copy walking
+  (`SSA\2`) and `-M` shared memory mapping have cut both CPU time and per-process RAM substantially. See
+  [docs/refmap-speed.md](docs/refmap-speed.md).
 
 [grlbwt]: https://github.com/ddiazdom/grlBWT
 [movi]: https://github.com/mohsenzakeri/Movi
