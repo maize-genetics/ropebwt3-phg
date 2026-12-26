@@ -330,6 +330,44 @@ int main(int argc, char *argv[])
 
 	test_ternary_state();
 
+	// LIFT\2 metadata + 16-byte compact point round-trip + mmap load
+	{
+		char v2_fn[512];
+		FILE *fp2;
+		char magic2[8] = { 'L', 'I', 'F', 'T', 2, 0, 0, 0 };
+		int64_t n_seq2 = 6, n_pt2 = 2, off2[7] = { 0, 0, 0, 1, 1, 2, 2 };
+		int32_t hdr32[4] = { 50, 200, 3, 0 };
+		uint64_t sh2 = rb3_sid_hash(sid);
+		char pfx_pad[8] = { 'B', '7', '3', 0, 0, 0, 0, 0 };
+		rb3_liftpt_t pts2[2] = { { 100u, 100u, 2, 0 }, { 200u, 200u, 4, 0 } };
+		rb3_lift_t *lf2;
+		snprintf(v2_fn, sizeof(v2_fn), "%s/lift_v2_fixture.lift", outdir);
+		fp2 = fopen(v2_fn, "wb");
+		fwrite(magic2, 1, 8, fp2);
+		fwrite(&n_seq2, 8, 1, fp2);
+		fwrite(&n_pt2, 8, 1, fp2);
+		fwrite(hdr32, 4, 4, fp2);
+		fwrite(&sh2, 8, 1, fp2);
+		fwrite(pfx_pad, 1, 8, fp2);
+		fwrite(off2, 8, 7, fp2);
+		fwrite(pts2, sizeof(rb3_liftpt_t), 2, fp2);
+		fclose(fp2);
+		CHECK(sizeof(rb3_liftpt_t) == 16, "lift v2: rb3_liftpt_t is 16 bytes");
+		lf2 = rb3_lift_restore_mmap(v2_fn, 1);
+		CHECK(lf2 != 0, "lift v2: rb3_lift_restore_mmap loaded file");
+		if (lf2) {
+			int64_t np = 0;
+			const rb3_liftpt_t *p = rb3_lift_seq_points(lf2, 2, &np);
+			CHECK(rb3_lift_n_seq(lf2) == 6, "lift v2: n_seq == 6");
+			CHECK(rb3_lift_k(lf2) == 50, "lift v2: k == 50 round-trips");
+			CHECK(rb3_lift_stride(lf2) == 200, "lift v2: stride == 200 round-trips");
+			CHECK(rb3_lift_seq_hash(lf2) == sh2 && sh2 != 0, "lift v2: seq_hash round-trips");
+			CHECK(rb3_lift_ref_prefix(lf2) && strcmp(rb3_lift_ref_prefix(lf2), "B73") == 0, "lift v2: ref_prefix round-trips");
+			CHECK(np == 1 && p && p[0].cpos == 100 && p[0].rpos == 100 && p[0].rsid == 0, "lift v2: mmap point data matches");
+			rb3_lift_destroy(lf2);
+		}
+	}
+
 	rb3_lift_destroy(lf);
 	rb3_gtab_destroy(gtab);
 	free_sid(sid);

@@ -4,7 +4,7 @@ name: CI
 # It did -- 27 of 37 integration checks were failing on a pushed branch, unnoticed.
 on:
   push:
-    branches: [develop, master, rnaseq-imp, pav-breakpoint-anchoring]
+    branches: [develop, master, rnaseq-imp, pav-breakpoint-anchoring, docs-reorganize, phg-audit-improvements]
   pull_request:
     branches: [develop, master]
   workflow_dispatch:

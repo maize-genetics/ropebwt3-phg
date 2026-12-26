@@ -14,6 +14,8 @@ __pycache__/
 docs/examples/*.fmd
 docs/examples/*.fmd.ssa
 docs/examples/*.fmd.len.gz
+docs/examples/*.fmd.isa
+docs/examples/*.ps4g
 .DS_Store
 
 # ref-sensitivity experiment data (genomes, index, queries) — too large to commit
@@ -40,6 +42,8 @@ experiments/ref-sensitivity/e4/*.log
 /test/output/
 /test/tmp/
 /test/tmp_asmqc/
+/test/tmp_scale/
+/test/tmp_pangenome/
 test/test_pairing
 test/test_errprof
 test/test_edstats

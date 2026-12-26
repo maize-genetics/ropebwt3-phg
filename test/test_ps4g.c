@@ -306,6 +306,21 @@ static void test_bed_contig_resolution(const char *outdir)
 	free(sid->name[0]); free(sid->name[1]); free(sid->name); free(sid->len); free(sid);
 }
 
+static void test_large_gamete_set(void)
+{
+	rb3_ps4g_acc_t *acc = rb3_ps4g_acc_init(100);
+	int32_t g320[320], i;
+	for (i = 0; i < 320; ++i) g320[i] = 319 - i; // reverse sorted, >256 gametes
+	rb3_ps4g_acc_add(acc, 0, 150, g320, 320);
+	rb3_ps4g_acc_add(acc, 0, 199, g320, 320); // same bin -> online aggregates
+	CHECK(acc->n_ev == 1, "large_gamete_set: 2 identical events collapsed online to 1 row");
+	CHECK(acc->ev_w[0] == 2, "large_gamete_set: accumulated count == 2");
+	CHECK(acc->ev_glen[0] == 320, "large_gamete_set: all 320 gametes retained (no 256 truncation)");
+	CHECK(acc->garena[acc->ev_goff[0] + 0] == 0 && acc->garena[acc->ev_goff[0] + 319] == 319,
+		  "large_gamete_set: sorted ascending 0..319");
+	rb3_ps4g_acc_destroy(acc);
+}
+
 int main(int argc, char *argv[])
 {
 	const char *outdir = argc > 1? argv[1] : "test/output";
@@ -317,6 +332,7 @@ int main(int argc, char *argv[])
 	free_sid(sid);
 
 	test_acc_dedup();
+	test_large_gamete_set();
 	test_finalize(outdir);
 	test_bed_contig_resolution(outdir);
 

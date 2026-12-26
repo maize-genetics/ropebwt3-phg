@@ -111,9 +111,11 @@ test:$(PROG) test/test_ps4g test/test_hitcount test/test_lift test/test_pairing 
 		./test/test_asmqc
 		cd test && ./run_integration.sh
 		cd test && ./run_asmqc.sh
+		cd test && bash ./run_scale.sh
+		cd test && bash ./run_pangenome.sh
 
 clean:
-		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM test/*.o test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats test/test_asmqc test/output test/tmp test/tmp_asmqc
+		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM test/*.o test/test_ps4g test/test_hitcount test/test_lift test/test_pairing test/test_extract test/test_errprof test/test_edstats test/test_asmqc test/output test/tmp test/tmp_asmqc test/tmp_scale test/tmp_pangenome
 
 # Regenerate the header dependencies below (everything after "DO NOT DELETE") with the
 # compiler's -MM; run `make depend` after adding a source file or changing an #include.

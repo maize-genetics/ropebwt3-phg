@@ -7,7 +7,30 @@ make test
 ```
 
 from the repository root. This builds `ropebwt3`, `test/test_ps4g`, `test/test_hitcount`,
-`test/test_lift` and `test/test_extract`, then runs them all:
+`test/test_lift`, `test/test_pairing`, `test/test_extract`, `test/test_errprof`,
+`test/test_edstats`, and `test/test_asmqc`, then runs them along with four end-to-end
+shell suites (`run_integration.sh`, `run_asmqc.sh`, `run_scale.sh`, `run_pangenome.sh`):
+
+* **`test_pairing.c`** — unit tests for paired-end concordance, rescue, and mate
+  projection median (`pairing.c`).
+
+* **`test_errprof.c`** — unit tests for the Poisson error-profile calibrator (`errprof.c`).
+
+* **`test_edstats.c`** — unit tests for edit-distance histogram accumulation (`edstats.c`).
+
+* **`test_asmqc.c`** — unit tests for `asmqc.c` alignment, gVCF emission, left-alignment,
+  and assembly-coordinate tracking.
+
+* **`run_asmqc.sh`** — end-to-end tests for `asmqc-fa`, `asmqc-idx`, `asmqc` (lift mode),
+  `--gvcf`, `--homology`, and `scripts/asmqc_summary.py`.
+
+* **`run_scale.sh`** — 100-taxon and 280-taxon scale stress tests verifying no >64/>256
+  truncation in `lift` or `ps4g`, `LIFT\2` / `SSA\2` `mmap` (`-M`), `--preset=grits`,
+  `--header`, and `--paf`.
+
+* **`run_pangenome.sh`** — end-to-end tests for `extract --to=ALL --include-ref`,
+  `--project-only --bed`, `var --fmt vcf|hapmap|dosage`, `hapshare --matrix --npy`, and
+  `valgrind` memory-safety checks.
 
 * **`test_ps4g.c`** — unit tests for `ps4g.c` (the gamete table, event
   accumulator, BED reader, and PS4G/`.npy` writers) in isolation, with no
